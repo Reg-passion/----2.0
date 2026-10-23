@@ -56,9 +56,6 @@ export interface ReaderPage {
   updatedAt: number;
 }
 
-/** 标题还没生成（或生成失败）时的占位 */
-export const DEFAULT_BLOCK_TITLE = "文本块";
-
 export const CLOZE_MODES: readonly ClozeMode[] = ["ai", "rule", "template", "manual", "brush"];
 
 export const SPLIT_RULES: readonly SplitRule[] = ["paragraph", "blankLine", "period"];

@@ -7,7 +7,7 @@
  * 这里统一成一件事：buildAdjacency()，所有人都用它的结果。
  */
 
-import type { Link, MapDoc, Node, NodeId } from "../model/db.ts";
+import type { Link, MapDoc, Node } from "../model/db.ts";
 
 export interface Adjacency {
   /** 节点 id → 节点 */
@@ -59,43 +59,4 @@ export function buildAdjacency(map: MapDoc): Adjacency {
   }
 
   return { byId, children, parents, hasParent, links: validLinks };
-}
-
-/** 取某节点的子节点 id（已按连线顺序） */
-export function childrenOf(adj: Adjacency, id: string): string[] {
-  return adj.children.get(id) ?? [];
-}
-
-/** 某个节点是不是叶子（没有子节点） */
-export function isLeaf(adj: Adjacency, id: string): boolean {
-  const kids = adj.children.get(id);
-  return !kids || kids.length === 0;
-}
-
-/** 某个节点的父节点 id（多父时取第一个） */
-export function parentOf(adj: Adjacency, id: string): string | undefined {
-  const ps = adj.parents.get(id);
-  return ps?.[0] as NodeId | undefined;
-}
-
-/**
- * 按画布 y 坐标排序子节点
- *
- * 导图的视觉阅读顺序是「从上到下」，所以子节点按 y 排。
- * 如果 y 相同（并列），保持连线顺序（Array.prototype.sort 在现代 JS 里是稳定排序）。
- *
- * ★ 原版 data.js:241 的注释：
- *   「每个父的子节点按画布 y 坐标排（＝导图视觉的上下阅读顺序），并列保持连线顺序」
- */
-export function sortChildrenByY(adj: Adjacency): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  for (const [pid, kids] of adj.children) {
-    const sorted = kids.slice().sort((a, b) => {
-      const ya = adj.byId.get(a)?.y ?? 0;
-      const yb = adj.byId.get(b)?.y ?? 0;
-      return ya - yb;
-    });
-    out.set(pid, sorted);
-  }
-  return out;
 }

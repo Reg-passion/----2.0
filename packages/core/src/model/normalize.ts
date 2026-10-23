@@ -519,7 +519,7 @@ export function normalizeDB(input: unknown): DB {
   return db;
 }
 
-export { normalizeMap, normalizeCards };
+export { normalizeCards };
 
 /**
  * 收集旧数据里的折叠点

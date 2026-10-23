@@ -51,7 +51,6 @@
   --hl-ctl: rgba(255, 255, 255, 0.14);
   --card-inset: rgba(18, 20, 22, 0.12);
   --tab-hover: rgba(18, 20, 22, 0.05);
-  --btn-glow: rgba(37, 95, 72, 0.4);
 
   /* ── 连线：父子线一律中性，只有中心伸出的第一段带分支色 ──
      0.72 压新桌面只有 2.2:1，父子线是结构本身，压到 0.58 才迈过非文本 3:1 */
@@ -195,7 +194,6 @@
     --hl-ctl: oklch(1 0 0 / 0.14);
     --card-inset: oklch(0.19 0.006 255 / 0.12);
     --tab-hover: oklch(0.19 0.006 255 / 0.05);
-    --btn-glow: oklch(0.44 0.072 165 / 0.4);
     --edge: oklch(0.58 0.007 255);
     --edge-0: oklch(0.5 0.055 165);
     --edge-1: oklch(0.5 0.05 255);
@@ -274,7 +272,6 @@
   --hl-ctl: rgba(255, 255, 255, 0.24);
   --card-inset: rgba(237, 239, 241, 0.16);
   --tab-hover: rgba(148, 196, 174, 0.1);
-  --btn-glow: rgba(148, 196, 174, 0.3);
 
   /* 连线 */
   /* 深色里 0.44 压墨底只有 2.6:1，父子线是结构本身，提到 0.5 迈过 3:1 */
@@ -345,7 +342,6 @@
     --hl-ctl: oklch(1 0 0 / 0.24);
     --card-inset: oklch(0.95 0.004 255 / 0.16);
     --tab-hover: oklch(0.78 0.06 165 / 0.1);
-    --btn-glow: oklch(0.78 0.06 165 / 0.3);
     --edge: oklch(0.5 0.007 255);
     --edge-0: oklch(0.72 0.06 165);
     --edge-1: oklch(0.72 0.05 255);
@@ -1122,7 +1118,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-notes-list::-webkit-scrollbar,
 .mm-note-content::-webkit-scrollbar,
 .mm-flip-face::-webkit-scrollbar,
-.mm-modal-list::-webkit-scrollbar,
 .mm-paste-preview::-webkit-scrollbar,
 .mm-rail-scroll::-webkit-scrollbar {
   width: 10px;
@@ -1133,7 +1128,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-notes-list::-webkit-scrollbar-thumb,
 .mm-note-content::-webkit-scrollbar-thumb,
 .mm-flip-face::-webkit-scrollbar-thumb,
-.mm-modal-list::-webkit-scrollbar-thumb,
 .mm-paste-preview::-webkit-scrollbar-thumb,
 .mm-rail-scroll::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
@@ -1146,7 +1140,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-notes-list::-webkit-scrollbar-thumb:hover,
 .mm-note-content::-webkit-scrollbar-thumb:hover,
 .mm-flip-face::-webkit-scrollbar-thumb:hover,
-.mm-modal-list::-webkit-scrollbar-thumb:hover,
 .mm-paste-preview::-webkit-scrollbar-thumb:hover,
 .mm-rail-scroll::-webkit-scrollbar-thumb:hover {
   background: var(--thumb-hover);
@@ -1201,12 +1194,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-link-layer,
 .mm-label-layer,
 .mm-node-layer {
-  will-change: transform;
-}
-
-.mm-canvas.zooming .mm-link-layer,
-.mm-canvas.zooming .mm-label-layer,
-.mm-canvas.zooming .mm-node-layer {
   will-change: transform;
 }
 
@@ -1822,15 +1809,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-empty-text span {
   color: var(--dim);
   font-size: var(--fs-small);
-}
-
-/* 笔记列表 / 选择器的空状态 */
-.mm-note-empty {
-  color: var(--dim);
-  font-size: var(--fs-ui);
-  text-align: center;
-  padding: var(--s-8) var(--s-5);
-  line-height: var(--lh-body);
 }
 
 /* ─────────────────────────── 响应式 ─────────────────────────── */

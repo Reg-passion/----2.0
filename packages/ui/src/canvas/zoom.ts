@@ -27,9 +27,6 @@ export const DEFAULT_SPACE_H = 1800;
 /** 内容四周的呼吸缝（原版是 280） */
 export const CONTENT_PADDING = 280;
 
-/** 网格点阵间距 */
-export const GRID_SIZE = 24;
-
 /** 缩放范围 */
 export const ZOOM_MIN = 0.2;
 export const ZOOM_MAX = 1.5;

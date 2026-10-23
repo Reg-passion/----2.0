@@ -129,18 +129,6 @@ export function setBlockTitle(
   return true;
 }
 
-export function setBlockTitleStatus(
-  page: ReaderPage,
-  blockId: string,
-  status: TitleStatus,
-): boolean {
-  const block = findBlock(page, blockId);
-  if (!block) return false;
-  block.titleStatus = status;
-  page.updatedAt = Date.now();
-  return true;
-}
-
 // ─────────────────────────── 批量挖空 ───────────────────────────
 
 function applyToBlocks(

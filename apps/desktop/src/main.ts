@@ -571,7 +571,7 @@ function boot(): void {
 
   // 外观对两个模块都生效，所以放在 mapTools 外面，切到笔记页也留着
   const appearance = document.createElement("div");
-  appearance.className = "mm-tool-group mm-appearance";
+  appearance.className = "mm-tool-group";
 
   const themeBtn = document.createElement("button");
   themeBtn.type = "button";

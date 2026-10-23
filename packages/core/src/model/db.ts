@@ -18,7 +18,6 @@ import type { ReaderPage } from "../reader/model.ts";
 // 命名约定：
 //   节点 n_xxx / 笔记 nt_xxx / 块 b_xxx / 子图 f_xxx / 学科 s_xxx / 章 c_xxx
 export type NodeId = string;
-export type LinkId = string;
 export type NoteId = string;
 export type BlockId = string;
 export type SubjectId = string;
@@ -175,14 +174,6 @@ export interface Note {
   createdAt: number;
   updatedAt: number;
   tags?: string[];
-}
-
-/** @deprecated 旧结构，保留类型用于迁移 */
-export interface LegacyBlock {
-  id: BlockId;
-  text: string;
-  kind?: NodeKind;
-  star?: 1;
 }
 
 // ────────────────────────────── 章节 / 学科 ──────────────────────────────

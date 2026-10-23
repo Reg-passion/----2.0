@@ -12,8 +12,8 @@
  *   自由连线可能连成圈，DFS 要防环，且不能把折叠点自己藏掉（点谁收谁，它得留着）。
  */
 
-import type { Link, MapDoc } from "../model/db.ts";
-import { buildAdjacency, type Adjacency } from "./adjacency.ts";
+import type { MapDoc } from "../model/db.ts";
+import { buildAdjacency } from "./adjacency.ts";
 
 /**
  * 从全量画布数据计算「被折叠藏起来」的节点集合
@@ -67,17 +67,6 @@ function isCollapsed(n: { isCollapsed?: boolean }): boolean {
 }
 
 /**
- * 计算画布视图 = 原始画布 − 被折叠藏起的节点 − 超出「显示层级」的节点
- */
-export function canvasView(map: MapDoc, hidden: Set<string>): MapDoc {
-  if (hidden.size === 0) return map;
-  return {
-    nodes: map.nodes.filter((n) => !hidden.has(n.id)),
-    links: map.links.filter((L) => !hidden.has(L.from) && !hidden.has(L.to)),
-  };
-}
-
-/**
  * 计算「展开某个折叠点能露出多少张卡」
  *
  * 用于 [–] 折叠后显示 [+N] 的数字。
@@ -123,5 +112,3 @@ export function countRevealable(map: MapDoc, nodeId: string): number {
   }
   return count.size;
 }
-
-export type { Adjacency, Link };
