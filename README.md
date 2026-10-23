@@ -94,6 +94,7 @@ npm run serve
 | `npm test` | 跑全部测试（308 个） |
 | `npm run typecheck` | 类型检查 |
 | `npm run build` | 编译 + 拷贝资源到 `dist/web` |
+| `npm run sync:android` | `dist/web` → 安卓两处镜像（先删后拷、剔掉 `*.test.js`） |
 | `npm run serve` | 启动本地服务器 |
 
 ---
@@ -167,6 +168,7 @@ npm run serve
 │
 ├── scripts/
 │   ├── build-assets.mjs       # 拷贝 CSS/HTML（tsc 只管 .ts）
+│   ├── sync-android.mjs       # dist/web → 安卓两处镜像（剔掉 *.test.js）
 │   └── serve.mjs              # 零依赖静态服务器
 │
 ├── packages/
