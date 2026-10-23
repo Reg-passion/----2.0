@@ -1429,7 +1429,6 @@ function boot(): void {
       v.selectedNodeId = null;
       v.noteId = null;
       v.collapsed = collapsed;
-      v.depthLevel = 0;
       v.pane = "map";
       v.mode = "edit";
     });

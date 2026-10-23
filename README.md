@@ -144,7 +144,7 @@ npm run serve
 
 ```
 内容库  mindmap2-db-v1        导图 / 笔记 / 章（可导出备份）
-视图态  mindmap2-view-v1      折叠状态、当前章、当前模块、缩放（不进备份）
+视图态  mindmap2-view-v1      折叠状态、当前章、当前模块（不进备份）
 设置    mindmap2-settings-v1  主题、字号
 ```
 

@@ -16,26 +16,11 @@
  *   3. 删笔记要清掉所有指向它的节点引用
  */
 
-import type { Card, CardType, Chapter, DB, MapDoc, Node, Note, Subject } from "../model/db.ts";
+import type { Card, CardType, Chapter, MapDoc, Node, Note, Subject } from "../model/db.ts";
 import { makeBlockId, makeNoteId } from "../model/ids.ts";
 import { countHoles } from "../cloze/parse.ts";
 
 // ─────────────────────────── 定位 ───────────────────────────
-
-export function findChapter(db: DB, chapterId: string): Chapter | null {
-  for (const subject of Object.values(db.subjects)) {
-    const ch = subject.chapters[chapterId];
-    if (ch) return ch;
-  }
-  return null;
-}
-
-export function findSubjectOfChapter(db: DB, chapterId: string): Subject | null {
-  for (const subject of Object.values(db.subjects)) {
-    if (subject.chapters[chapterId]) return subject;
-  }
-  return null;
-}
 
 /** 遍历某一章的所有图（主图 + 所有子图） */
 export function forEachMap(chapter: Chapter, fn: (map: MapDoc) => void): void {

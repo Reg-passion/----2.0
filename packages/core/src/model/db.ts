@@ -225,16 +225,10 @@ export interface ViewState {
   };
   /** 折叠状态：nodeId -> 是否收起 */
   collapsed: Record<string, boolean>;
-  /** 显示层级：0 = 全部, 2 = 只看第1层, 3 = 看到第2层... */
-  depthLevel: number;
   /** 选中节点 */
   selectedNodeId: NodeId | null;
   /** 笔记模块当前打开的笔记 */
   noteId: NoteId | null;
-  /** 电脑端分割线位置（0-1，图的占比） */
-  splitRatio: number;
-  /** 缩放 */
-  zoom: number;
   /** 编辑 / 复习 */
   mode: "edit" | "review";
   /**
@@ -274,11 +268,8 @@ export function defaultViewState(): ViewState {
   return {
     current: { subjectId: null, chapterId: null, subMapId: null },
     collapsed: {},
-    depthLevel: 0,
     selectedNodeId: null,
     noteId: null,
-    splitRatio: 0.6,
-    zoom: 1,
     mode: "edit",
     pane: "map",
     railOpen: true,
