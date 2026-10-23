@@ -78,6 +78,81 @@
   }
 }
 
+/* ── 手机底部弹层：长按卡片、行尾 ⋯、操作条「更多」都走这里 ──
+   菜单跟着锚点走，在手机上就是挂在指尖下面的一块小方块——单手举着时
+   有一半会掉出屏幕下沿，而且拇指够不着。整宽贴底那一条才是落点。 */
+.mm-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  background: var(--veil);
+  animation: mm-scrim-in var(--d-1) var(--ease);
+}
+
+.mm-context-menu.mm-menu-sheet {
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  min-width: 0;
+  max-height: 72vh;
+  max-height: 72dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px var(--s-2) calc(var(--s-3) + env(safe-area-inset-bottom, 0px));
+  border: none;
+  border-top: 1px solid var(--line);
+  border-radius: var(--r-4) var(--r-4) 0 0;
+  box-shadow: var(--el-3);
+  animation: mm-sheet-in var(--d-2) var(--ease-pop);
+}
+
+/* 把手：明说这一条是可以往下推掉的浮层，不是页面本体 */
+.mm-context-menu.mm-menu-sheet::before {
+  content: "";
+  display: block;
+  width: 36px;
+  height: 4px;
+  margin: 2px auto 8px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+/* 一项就有 52px：弹层里的按钮是按「会不会按错相邻项」定的，不是按文字高度 */
+.mm-menu-sheet .mm-menu-item {
+  display: flex;
+  align-items: center;
+  min-height: 52px;
+  padding: 0 var(--s-3);
+  border-radius: var(--r-2);
+  font-size: var(--fs-body);
+}
+
+.mm-menu-sheet .mm-menu-item:active {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.mm-menu-sheet .mm-menu-item.danger:active {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.mm-menu-sheet .mm-menu-divider {
+  margin: var(--s-1) var(--s-2);
+}
+
+@keyframes mm-sheet-in {
+  from {
+    transform: translateY(14px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
 /* ── 模态框 ── */
 .mm-modal-mask {
   position: fixed;
@@ -290,34 +365,53 @@
   white-space: pre-line;
 }
 
-/* ── 手机端弹窗：更宽、按钮更高，必须在基础样式之后覆盖 ── */
+/* ── 手机端弹窗：整宽贴底，和菜单弹层同一个落点，必须在基础样式之后覆盖 ── */
 @media (max-width: 760px) {
   .mm-modal-mask {
-    padding: 12px;
+    align-items: flex-end;
+    padding: 0;
   }
 
   .mm-modal {
     max-width: none;
-    max-height: 86vh;
-    max-height: 86dvh;
-    padding: var(--s-3);
+    max-height: 88vh;
+    max-height: 88dvh;
+    padding: var(--s-4) var(--s-3) calc(var(--s-4) + env(safe-area-inset-bottom, 0px));
+    border-right: none;
+    border-bottom: none;
+    border-left: none;
+    border-radius: var(--r-4) var(--r-4) 0 0;
+    animation: mm-sheet-in var(--d-2) var(--ease-pop);
   }
 
+  /* 键盘会占掉半个屏幕：正文和预览各自收到一档，按钮始终留在拇指够得着的地方 */
+  .mm-paste-input {
+    max-height: 26vh;
+    max-height: 26dvh;
+  }
+
+  .mm-paste-preview {
+    max-height: 28vh;
+    max-height: 28dvh;
+  }
+
+  /* 输入框和按钮一律给到 44：手机上按不准的代价是重打一遍字 */
   .mm-input {
-    height: 40px;
+    height: 44px;
+    font-size: var(--fs-body);
   }
 
   .mm-modal-create .mm-btn {
-    height: 40px;
+    height: 44px;
+  }
+
+  .mm-modal-foot {
+    margin-top: var(--s-4);
   }
 
   .mm-modal-foot .mm-btn {
     flex: 1;
-    height: 40px;
-  }
-
-  .mm-paste-input {
-    max-height: 38vh;
-    max-height: 38dvh;
+    height: 44px;
+    font-size: var(--fs-body);
   }
 }

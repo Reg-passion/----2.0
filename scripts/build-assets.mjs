@@ -34,7 +34,12 @@ const html = `<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- viewport-fit=cover：不给它 env(safe-area-inset-*) 恒为 0，底部操作条会被全面屏的手势条压住。
+         user-scalable=no：画布自己处理双指缩放，留着页面级缩放会和拖图打架。 -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, maximum-scale=1"
+    />
     <title>思维导图 2.0</title>
     <link rel="stylesheet" href="./packages/ui/src/styles/main.css" />
     <link rel="stylesheet" href="./packages/ui/src/styles/overlay.css" />

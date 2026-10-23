@@ -1026,3 +1026,94 @@
     display: none;
   }
 }
+
+/* ─────────────────────────── 手机端（≤760px） ───────────────────────────
+   和外壳同一个断点。排版仍归上面 900 / 680 两档管，这里只管一件事：按得准不准。
+   触屏上没有 hover 兜底，36px 的按钮按错的代价是一整段答案被删掉。 */
+
+@media (max-width: 760px) {
+  .mm-notes-side {
+    max-height: 208px;
+    padding: var(--s-3) var(--s-3) var(--s-2);
+  }
+
+  .mm-notes-side-head .mm-btn,
+  .mm-notes-search {
+    height: 44px;
+    font-size: var(--fs-body);
+  }
+
+  /* 触屏滚动条常驻，会把这行封面顶掉一截 */
+  .mm-notes-list {
+    scrollbar-width: none;
+    padding-bottom: var(--s-1);
+  }
+
+  .mm-notes-list::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
+
+  .mm-notes-item {
+    flex-basis: 168px;
+    min-height: 56px;
+    padding: var(--s-2) 10px;
+  }
+
+  /* 卡片上的每一排动作都按 44 走：星标、上下移、删除都不可逆或难找回 */
+  .mm-card-icon-btn,
+  .mm-note-title-row .mm-card-icon-btn,
+  .mm-note-card-head .mm-card-icon-btn {
+    flex-basis: 44px;
+    width: 44px;
+    height: 44px;
+    font-size: var(--fs-body);
+  }
+
+  .mm-type-select {
+    height: 44px;
+    font-size: var(--fs-small);
+  }
+
+  /* 一排四个 44 的图标 + 下拉 + 序号，390 宽的屏只剩十几像素余量：把缝收到 4 */
+  .mm-note-card-head {
+    gap: var(--s-1);
+  }
+
+  .mm-note-card-num {
+    flex-basis: 32px;
+    height: 32px;
+    line-height: 30px;
+  }
+
+  .mm-note-head-actions .mm-btn,
+  .mm-note-toolbar .mm-btn,
+  .mm-study-bar .mm-btn,
+  .mm-study-bar .mm-btn-sm,
+  .mm-study-foot .mm-btn,
+  .mm-btn-sm {
+    height: 44px;
+    padding: 0 var(--s-3);
+    font-size: var(--fs-body);
+  }
+
+  .mm-field-input {
+    font-size: var(--fs-body);
+  }
+
+  .mm-card-nav {
+    flex-basis: 48px;
+    height: 48px;
+    font-size: var(--fs-lead);
+  }
+
+  /* 最后一张卡的下沿要能滚到操作条之上，而不是被它压住 */
+  .mm-note-content {
+    padding-bottom: var(--s-8);
+  }
+
+  /* 触屏上没有空格键 */
+  .mm-hint-kbd {
+    display: none;
+  }
+}

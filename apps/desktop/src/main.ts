@@ -106,6 +106,7 @@ import { PasteImport } from "../../../packages/ui/src/ui/PasteImport.ts";
 import {
   alertDialog,
   askText,
+  closeTopDialog,
   confirmDialog,
   showTextDialog,
 } from "../../../packages/ui/src/ui/dialogs.ts";
@@ -123,6 +124,7 @@ type IconName =
   | "layout"
   | "eye"
   | "rail"
+  | "center"
   | "sun"
   | "moon";
 
@@ -161,6 +163,7 @@ const ICONS: Record<IconName, string[]> = {
   ],
   moon: ["M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"],
   rail: ["M3.5 6.5A2.5 2.5 0 0 1 6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z", "M9.5 4v16"],
+  center: ["M12 3.5V6", "M12 18v2.5", "M3.5 12H6", "M18 12h2.5", "M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Z"],
 };
 
 /**
@@ -699,19 +702,37 @@ function boot(): void {
   const mobileRailBtn = mobileBtn("rail", "目录");
   const mobileUndoBtn = mobileBtn("undo", "撤销");
   const mobileRedoBtn = mobileBtn("redo", "重做");
-  const mobileAddBtn = mobileBtn("plus", "添加", "primary mm-mobile-map-only");
-  const mobileZoomBtn = mobileBtn("fit", "缩放", "mm-mobile-map-only");
+  const mobileAddBtn = mobileBtn("plus", "添加", "primary mm-mobile-fab");
+  const mobileAddLabel = mobileAddBtn.querySelector<HTMLElement>(".mm-mobile-label")!;
   const mobileMoreBtn = mobileBtn("more", "更多");
   mobileUndoBtn.disabled = true;
   mobileRedoBtn.disabled = true;
-  mobileBar.append(
-    mobileRailBtn,
-    mobileUndoBtn,
-    mobileRedoBtn,
-    mobileAddBtn,
-    mobileZoomBtn,
-    mobileMoreBtn,
+  mobileBar.append(mobileRailBtn, mobileUndoBtn, mobileAddBtn, mobileRedoBtn, mobileMoreBtn);
+
+  // 手机上图总是比屏幕大：看全局、回到正在看的那张卡，得有个常驻出口，
+  // 不能藏进菜单里（藏进去就等于没有）。
+  function phoneNavBtn(name: IconName, label: string, on: () => void): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "mm-phone-nav-btn";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.append(icon(name));
+    b.addEventListener("click", on);
+    return b;
+  }
+
+  const phoneNav = document.createElement("div");
+  phoneNav.className = "mm-phone-nav";
+  phoneNav.append(
+    phoneNavBtn("center", "回到中心", () => {
+      const id = viewStore.get().selectedNodeId;
+      if (id) canvas.centerOnNode(id);
+      else canvas.fit();
+    }),
+    phoneNavBtn("fit", "全览", () => canvas.overview()),
   );
+  mapPane.append(phoneNav);
 
   const railScrim = document.createElement("div");
   railScrim.className = "mm-rail-scrim";
@@ -1078,6 +1099,17 @@ function boot(): void {
     syncFromView();
   }
 
+  /**
+   * 菜单唯一的开口。
+   *
+   * 手机上不管锚点在哪，一律换成底部弹层：长按点弹在指尖的小方块，一半会掉出屏幕下沿，
+   * 而且单手根本按不到；底部整宽那一条才是拇指的落点。
+   */
+  function openMenu(x: number, y: number, items: MenuItem[]): void {
+    if (phoneQuery.matches) contextMenu.open(0, 0, items, { sheet: true });
+    else contextMenu.open(x, y, items);
+  }
+
   function openNodeMenu(nodeId: string, clientX: number, clientY: number): void {
     const map = mapNow();
     const node = map?.nodes.find((n) => n.id === nodeId);
@@ -1142,7 +1174,7 @@ function boot(): void {
       onClick: () => void deleteNode(nodeId),
     });
 
-    contextMenu.open(clientX, clientY, items);
+    openMenu(clientX, clientY, items);
   }
 
   /** 拖圆点 / Ctrl 批量连线：一次写入，一次撤销 */
@@ -1164,7 +1196,7 @@ function boot(): void {
     if (!link) return;
     const relation = link.kind === "relation";
 
-    contextMenu.open(clientX, clientY, [
+    openMenu(clientX, clientY, [
       {
         label: link.label ? "编辑连线标签…" : "添加连线标签…",
         onClick: () => void editLinkLabel(from, to),
@@ -1303,7 +1335,7 @@ function boot(): void {
       });
     }
 
-    contextMenu.open(rect.left, rect.bottom + 6, items);
+    openMenu(rect.left, rect.bottom + 6, items);
   }
 
   /**
@@ -1878,7 +1910,7 @@ function boot(): void {
       more.append(icon("more"));
       more.addEventListener("click", () => {
         const rect = more.getBoundingClientRect();
-        contextMenu.open(rect.left, rect.bottom + 6, menu());
+        openMenu(rect.left, rect.bottom + 6, menu());
       });
       row.append(more);
     }
@@ -2107,15 +2139,26 @@ function boot(): void {
     mapTools.style.display = showMap ? "" : "none";
     reviewBtn.style.display = showMap ? "" : "none";
 
-    reviewLabel.textContent = st.mode === "edit" ? "复习模式" : "退出复习";
+    // 顶栏在手机上只够放「印章 + 页签 + 路径」，四个字的按钮会把路径挤没，所以走短标签
+    const editing = st.mode === "edit";
+    reviewLabel.textContent = phoneQuery.matches
+      ? editing
+        ? "复习"
+        : "退出"
+      : editing
+        ? "复习模式"
+        : "退出复习";
     reviewBtn.setAttribute("aria-pressed", String(st.mode === "review"));
-    reviewBtn.classList.toggle("primary", st.mode === "edit");
+    reviewBtn.classList.toggle("primary", editing);
     undoBtn.disabled = undoStack.length === 0;
     redoBtn.disabled = redoStack.length === 0;
     mobileUndoBtn.disabled = undoBtn.disabled;
     mobileRedoBtn.disabled = redoBtn.disabled;
-    // 复习时不添卡，避免把抽背现场改成编辑现场
-    mobileAddBtn.disabled = !showMap || st.mode === "review";
+    // 中间那颗 FAB 是「就地新建」：导图态加节点，笔记态加笔记。
+    // 复习时不给加节点，避免把抽背现场改成编辑现场（笔记态仍可新建，背到一半想记下来是常事）。
+    mobileAddLabel.textContent = showMap ? "添加" : "笔记";
+    mobileAddBtn.setAttribute("aria-label", showMap ? "添加节点" : "新建笔记");
+    mobileAddBtn.disabled = showMap && st.mode === "review";
 
     renderRail();
     renderCrumb();
@@ -2208,12 +2251,11 @@ function boot(): void {
     }
   });
 
-  function openMobileMenuAbove(anchor: HTMLElement, items: MenuItem[]): void {
-    const rect = anchor.getBoundingClientRect();
-    contextMenu.open(rect.left, rect.top - 8, items, { above: anchor });
-  }
-
   mobileAddBtn.addEventListener("click", () => {
+    if (viewStore.get().pane === "note") {
+      void createNoteFlow();
+      return;
+    }
     if (viewStore.get().mode === "review") return;
     const selected = viewStore.get().selectedNodeId;
     const items: MenuItem[] = [];
@@ -2226,16 +2268,7 @@ function boot(): void {
     } else {
       items.push({ label: "在画布中央新建", onClick: () => canvas.startNewNodeAtCenter() });
     }
-    openMobileMenuAbove(mobileAddBtn, items);
-  });
-
-  mobileZoomBtn.addEventListener("click", () => {
-    openMobileMenuAbove(mobileZoomBtn, [
-      { label: "放大", onClick: () => canvas.setZoom(canvas.zoom * 1.15) },
-      { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
-      { label: "适应窗口", onClick: () => canvas.fit() },
-      { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
-    ]);
+    openMenu(0, 0, items);
   });
 
   mobileMoreBtn.addEventListener("click", () => {
@@ -2243,11 +2276,17 @@ function boot(): void {
     const settings = settingsStore.get();
     const items: MenuItem[] = [];
     if (st.pane === "map") {
-      items.push({ label: "整理排版", onClick: tidyMap });
-      items.push({
-        label: st.mode === "review" ? "退出复习模式" : "进入复习模式",
-        onClick: toggleReview,
-      });
+      items.push(
+        { label: "全览整张图", onClick: () => canvas.overview() },
+        { label: "放大", onClick: () => canvas.setZoom(canvas.zoom * 1.15) },
+        { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
+        { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
+        { label: "整理排版", divider: true, onClick: tidyMap },
+        {
+          label: st.mode === "review" ? "退出复习模式" : "进入复习模式",
+          onClick: toggleReview,
+        },
+      );
     }
     items.push({
       label: settings.theme === "dark" ? "切换到浅色" : "切换到深色",
@@ -2272,13 +2311,15 @@ function boot(): void {
         },
       });
     }
-    openMobileMenuAbove(mobileMoreBtn, items);
+    openMenu(0, 0, items);
   });
 
   // 跨断点时收起抽屉，并按另一套规则恢复导轨显隐
   phoneQuery.addEventListener("change", () => {
     mobileRailOpen = false;
     applyRailState();
+    // 复习按钮的短/长标签是按断点选的，不重跑一次会留着上一侧的写法
+    syncFromView();
     requestAnimationFrame(() => canvas.resize());
   });
 
@@ -2339,6 +2380,39 @@ function boot(): void {
   }
 
   reviewBtn.addEventListener("click", toggleReview);
+
+  /**
+   * 安卓返回键 / 系统返回手势的唯一落点：从最上面那层往下退一格。
+   *
+   * 顺序照「谁盖在谁上面」排。一格都退不了才返回 false，交给原生继续（有历史就回退，
+   * 没有才退出应用）—— 否则用户会觉得返回键坏了，因为第一下总是先收浮层。
+   */
+  function backOneStep(): boolean {
+    if (closeTopDialog()) return true;
+    if (pasteImport.isOpen) {
+      pasteImport.close();
+      return true;
+    }
+    if (contextMenu.isOpen) {
+      contextMenu.close();
+      return true;
+    }
+    if (phoneQuery.matches && mobileRailOpen) {
+      setMobileRail(false);
+      return true;
+    }
+    if (canvas.cancelEditing()) return true;
+    if (noteView.closeStudy()) return true;
+    const st = viewStore.get();
+    if (st.pane === "map" && st.mode === "review") {
+      toggleReview();
+      return true;
+    }
+    return false;
+  }
+
+  // MainActivity 只认这一个全局入口；桌面上用不到（Esc 走的是同一套关闭逻辑）
+  (window as unknown as { __mmBack?: () => boolean }).__mmBack = backOneStep;
 
   // ── 键盘 ──
   window.addEventListener("keydown", (e) => {

@@ -1815,6 +1815,7 @@ body[data-pane="note"] .mm-rail-map-only {
 
 /* 手机端专用控件：默认不占位，≤760px 的断点里再展开 */
 .mm-mobile-bar,
+.mm-phone-nav,
 .mm-rail-scrim {
   display: none;
 }
@@ -1916,18 +1917,33 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 }
 
-/* ─────────────────────────── 手机端（≤760px） ─────────────────────────── */
+/* ─────────────────────────── 手机端（≤760px） ───────────────────────────
+   不是把桌面缩小，而是换一套落点：顶栏只回答「在哪个模块、看哪一章」，
+   真按的东西全部沉到底部一条，画布上的控件按拇指尺寸重画。 */
 
 @media (max-width: 760px) {
-  /* 顶栏只留：印章 + 模块页签 + 当前路径 + 复习。撤销、缩放、外观都挪到下方操作条 */
+  :root {
+    --phone-top-h: calc(var(--topbar-h) + 6px);
+    --phone-bar-h: 64px;
+    --phone-edge-top: env(safe-area-inset-top, 0px);
+    --phone-edge-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* 顶栏：印章 + 页签 + 当前路径 + 复习，其余都交给下方操作条 */
   .mm-topbar {
     flex-wrap: nowrap;
     column-gap: var(--s-2);
-    min-height: 48px;
-    padding: 0 var(--s-2);
+    min-height: calc(var(--phone-top-h) + var(--phone-edge-top));
+    /* 横屏时刘海会换到左右两侧，让位量得跟着换边 */
+    padding: var(--phone-edge-top) max(var(--s-2), env(safe-area-inset-right, 0px)) 0
+      max(var(--s-2), env(safe-area-inset-left, 0px));
   }
 
-  /* 视觉上让位，但程序名仍留在无障碍树里（同 460 断点的做法） */
+  .mm-brand {
+    gap: 0;
+  }
+
+  /* 视觉上让位，但程序名仍留在无障碍树里（460 断点已有同款，这里要覆盖整段手机宽度） */
   .mm-title {
     position: absolute;
     width: 1px;
@@ -1939,18 +1955,19 @@ body[data-pane="note"] .mm-rail-map-only {
     white-space: nowrap;
   }
 
-  .mm-brand {
-    gap: 0;
-  }
-
   .mm-rail-toggle,
   .mm-tools {
     display: none;
   }
 
+  /* 路径自己就是那根弹簧，桌面留白在此多余 */
+  .mm-topbar .mm-spacer {
+    display: none;
+  }
+
   .mm-crumb {
-    flex: 0 1 auto;
-    max-width: 40vw;
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .mm-module-tabs {
@@ -1962,26 +1979,37 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-tab {
     min-height: 44px;
     padding: 0 var(--s-2);
+    font-size: var(--fs-ui);
   }
 
+  /* 短标签（复习 / 退出）由 syncFromView 按断点切换，这里只定尺寸 */
   .mm-review-btn {
-    min-height: 36px;
+    min-height: 42px;
     padding: 0 var(--s-3);
+    gap: 5px;
+    font-size: var(--fs-small);
   }
 
-  /* ── 底部操作条：body 的 flex 子项，不浮在画布上 ── */
+  /* ── 底部操作条：body 的 flex 子项，画布因此自动让位，不会被它压住 ── */
   .mm-mobile-bar {
     flex: 0 0 auto;
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: 1fr;
     align-items: stretch;
-    height: calc(56px + env(safe-area-inset-bottom, 0px));
-    padding: 0 0 env(safe-area-inset-bottom, 0px);
+    height: calc(var(--phone-bar-h) + var(--phone-edge-bottom));
+    padding: 0 env(safe-area-inset-right, 0px) var(--phone-edge-bottom)
+      env(safe-area-inset-left, 0px);
     background: var(--surface);
     border-top: 1px solid var(--line);
     box-shadow: inset 0 1px 0 var(--hl-top);
     z-index: 7;
+  }
+
+  /* 背诵整屏给卡片：这一条在背诵屏里一个都用不上（目录开的是导图的抽屉，
+     撤销/重做也是导图的历史），留着只是把卡片压矮 64px。 */
+  body:has(.mm-notes-pane.studying) .mm-mobile-bar {
+    display: none;
   }
 
   .mm-mobile-btn {
@@ -1989,47 +2017,109 @@ body[data-pane="note"] .mm-rail-map-only {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
+    gap: 4px;
     min-width: 0;
-    padding: 6px 0;
     border: none;
     background: none;
     color: var(--dim);
     font: 500 var(--fs-badge) / 1 var(--font);
+    letter-spacing: 0;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
     transition: color var(--d-1) var(--ease), background var(--d-1) var(--ease);
   }
 
   .mm-mobile-btn svg {
-    width: 21px;
-    height: 21px;
+    width: 22px;
+    height: 22px;
   }
 
+  /* 触屏没有 hover，按下是唯一给得起的反馈 */
   .mm-mobile-btn:active {
     background: var(--panel);
     color: var(--ink);
   }
 
   .mm-mobile-btn:disabled {
-    opacity: 0.34;
+    color: var(--faint);
+    opacity: 0.45;
   }
 
-  .mm-mobile-btn.primary {
-    color: var(--accent);
+  /* 中间那颗是「就地新建」，画成实心圆片：一条里只能有一个这么重的东西。
+     padding 长在 svg 外面而不是套在 button 上，字形尺寸不受影响。 */
+  .mm-mobile-btn.mm-mobile-fab {
+    color: var(--accent-strong);
     font-weight: 600;
   }
 
-  .mm-mobile-btn.primary svg {
-    width: 24px;
-    height: 24px;
+  .mm-mobile-btn.mm-mobile-fab svg {
+    box-sizing: content-box;
+    width: 22px;
+    height: 22px;
+    padding: 11px;
+    border-radius: var(--r-full);
+    background: var(--primary-fill);
+    color: var(--primary-ink);
+    transition: background var(--d-1) var(--ease), transform var(--d-1) var(--ease);
   }
 
-  body[data-pane="note"] .mm-mobile-map-only {
-    display: none;
+  .mm-mobile-btn.mm-mobile-fab:active svg {
+    background: var(--accent-strong);
+    transform: scale(0.94);
   }
 
-  /* ── 导轨：底部抽屉 ── */
+  .mm-mobile-btn.mm-mobile-fab:disabled {
+    color: var(--faint);
+    opacity: 1;
+  }
+
+  .mm-mobile-btn.mm-mobile-fab:disabled svg {
+    background: var(--line);
+    color: var(--faint);
+  }
+
+  /* ── 画布上的常驻出口：回中 / 全览。图总比屏幕大，藏进菜单等于没有 ── */
+  .mm-phone-nav {
+    position: absolute;
+    right: var(--s-2);
+    top: var(--s-2);
+    z-index: 8;
+    display: flex;
+    align-items: stretch;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-full);
+    background: var(--paper-float);
+    box-shadow: var(--el-1);
+  }
+
+  .mm-phone-nav-btn {
+    width: 40px;
+    height: 40px;
+    display: grid;
+    place-items: center;
+    border: none;
+    background: none;
+    color: var(--ink-2);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mm-phone-nav-btn + .mm-phone-nav-btn {
+    border-left: 1px solid var(--line-soft);
+  }
+
+  .mm-phone-nav-btn:active {
+    background: var(--panel);
+    color: var(--ink);
+  }
+
+  .mm-phone-nav-btn svg {
+    width: 19px;
+    height: 19px;
+  }
+
+  /* ── 导轨：贴在操作条之上的抽屉，条子本身保持可用（再点目录即收起） ── */
   /* 覆盖桌面的 display:none，改由 visibility 控场，开合才有过渡 */
   body[data-rail="off"] .mm-rail {
     display: flex;
@@ -2040,17 +2130,16 @@ body[data-pane="note"] .mm-rail-map-only {
     left: 0;
     right: 0;
     top: auto;
-    bottom: 0;
+    bottom: calc(var(--phone-bar-h) + var(--phone-edge-bottom));
     width: auto;
     flex-basis: auto;
-    max-height: 72vh;
-    max-height: 72dvh;
+    max-height: 60vh;
+    max-height: 60dvh;
     z-index: 40;
     border-right: none;
     border-top: 1px solid var(--line);
-    border-radius: var(--r-3) var(--r-3) 0 0;
+    border-radius: var(--r-4) var(--r-4) 0 0;
     box-shadow: var(--el-3);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
     transform: translateY(105%);
     visibility: hidden;
     pointer-events: none;
@@ -2067,7 +2156,7 @@ body[data-pane="note"] .mm-rail-map-only {
   /* 抽屉把手：让人一眼认出这是可以往下收的浮层 */
   .mm-rail-head {
     position: relative;
-    height: 56px;
+    height: 46px;
     padding: 12px var(--s-2) 0 var(--s-3);
   }
 
@@ -2084,8 +2173,8 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 
   .mm-rail-head .mm-icon-btn {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .mm-rail-head .mm-icon-btn svg {
@@ -2093,11 +2182,16 @@ body[data-pane="note"] .mm-rail-map-only {
     height: 18px;
   }
 
+  /* 48px 一行，认字的那块撑满整个行高：抽屉里最容易误触的就是行与行的缝 */
   .mm-rail-item {
-    min-height: 44px;
+    min-height: 48px;
     padding-top: 0;
     padding-bottom: 0;
     font-size: var(--fs-ui);
+  }
+
+  .mm-rail-pick {
+    align-self: stretch;
   }
 
   .mm-rail-sub {
@@ -2109,27 +2203,27 @@ body[data-pane="note"] .mm-rail-map-only {
     font-size: var(--fs-small);
   }
 
-  /* 触屏没有 hover，行尾的 ⋯ 必须常驻，否则管理入口等于消失 */
+  /* 触屏没有 hover，行尾的 ⋯ 必须常驻且够按，否则管理入口等于消失 */
   .mm-rail-more {
-    width: 36px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
     opacity: 1;
   }
 
   .mm-rail-more svg {
-    width: 16px;
-    height: 16px;
+    width: 17px;
+    height: 17px;
   }
 
   .mm-rail-foot {
-    padding: var(--s-2) var(--s-3) calc(var(--s-2) + 2px);
+    padding: var(--s-3);
   }
 
-  /* ── 抽屉遮罩 ── */
+  /* ── 抽屉遮罩：也只盖到操作条上沿，留出「目录」这颗作为出口 ── */
   .mm-rail-scrim {
     display: block;
     position: fixed;
-    inset: 0;
+    inset: 0 0 calc(var(--phone-bar-h) + var(--phone-edge-bottom)) 0;
     z-index: 39;
     background: var(--veil);
     opacity: 0;
@@ -2145,20 +2239,63 @@ body[data-pane="note"] .mm-rail-map-only {
     transition: opacity var(--d-2) var(--ease), visibility 0s;
   }
 
+  /* ── 画布卡片：手机上 fit 有可读地板（图不整张塞进屏幕），
+     于是按「贴近眼睛」定字号，桌面那一档在 0.8 倍下放会糊 ── */
+  .mm-node.lv0 {
+    font: 600 var(--fs-title)/var(--lh-ui) var(--font);
+  }
+
+  .mm-node.lv1 {
+    font-size: var(--fs-lead);
+  }
+
+  .mm-node.lv2 {
+    font-size: var(--fs-body);
+  }
+
+  /* 答案展开的签也抬一档：它下面就是抽背时要点的那句话。
+     画布层在手机上按 0.8 地板缩放，实测 CSS 29px 落到屏上只有 23px，拇指按不准，
+     所以尺寸 + 向外扩命中圈一起给；只向外扩，不往卡片文字里扩（那会抢走「点卡片选中/编辑」）。 */
+  .mm-node-detail-toggle {
+    position: relative;
+    padding: 9px 14px;
+    font-size: var(--fs-small);
+  }
+
+  .mm-node-detail-toggle::after {
+    content: "";
+    position: absolute;
+    inset: -6px -12px -14px -12px;
+  }
+
   /* 画布上的小控件在触屏上放大：折叠签与连线圆点。
      折叠签只改尺寸：横向仍靠 left:100% 焊在卡片右边框上，不跟着放大偏移量。
      圆点的命中圈放大到 inset:-12px，所以整体挪到卡片上沿之外给下面的签让位，
-     否则 22px 高的签会把圆点盖住并抢走它的点击（签的 z-index 更高）。 */
+     否则 24px 高的签会把圆点盖住并抢走它的点击（签的 z-index 更高）。 */
   .mm-fold-btn {
-    min-width: 34px;
-    height: 22px;
+    min-width: 38px;
+    height: 24px;
     font-size: var(--fs-micro);
+    line-height: 1;
+  }
+
+  /* 同上：0.8 倍下签只有 19px 高。命中圈只往卡外的空档扩（left:0 焊住卡片边），
+     否则会把「点卡片」和右边子卡的边吃掉。 */
+  .mm-fold-btn::after {
+    content: "";
+    position: absolute;
+    inset: -14px -14px -14px 0;
+  }
+
+  /* 触屏没有悬停：展开态的签必须常驻，否则「收起这一支」这个动作根本点不到 */
+  .mm-fold-btn[data-fold="off"] {
+    opacity: 1;
   }
 
   .mm-link-handle {
     width: 13px;
     height: 13px;
-    margin-top: -9px;
+    margin-top: -10px;
   }
 
   .mm-link-handle::after {
@@ -2169,6 +2306,21 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-canvas-wrap::-webkit-scrollbar {
     width: 0;
     height: 0;
+  }
+
+  /* 复习工具条：贴在画布下沿，按钮要够按，窄屏允许换行而不是撑出屏幕 */
+  .mm-mask-toolbar {
+    bottom: var(--s-3);
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--s-1) var(--s-2);
+    padding: 5px var(--s-2);
+  }
+
+  .mm-mask-toolbar .mm-btn {
+    height: 40px;
+    padding: 0 var(--s-3);
+    font-size: var(--fs-small);
   }
 
   /* 键盘快捷键提示在触屏上没有意义，会横向撑出屏幕；改成可点的操作行 */
@@ -2182,25 +2334,26 @@ body[data-pane="note"] .mm-rail-map-only {
     left: 0;
     top: calc(100% + 6px);
     z-index: 6;
-    width: 200px;
-    padding: 3px;
-    gap: 3px;
+    width: 224px;
+    padding: 4px;
+    gap: 4px;
     border: 1px solid var(--line);
     border-radius: var(--r-2);
     background: var(--paper);
     box-shadow: var(--el-2);
   }
 
+  /* 这排按钮长在画布层里，会跟着缩放一起缩小：按 0.8 地板反推，CSS 52 才落到屏上 41px */
   .mm-node-edit-actions button {
     flex: 1;
-    min-height: 38px;
+    min-height: 52px;
     padding: 0;
     border: 0;
     border-radius: calc(var(--r-2) - 1px);
     background: transparent;
     color: var(--ink-2);
     font: inherit;
-    font-size: var(--fs-small);
+    font-size: var(--fs-body);
     font-weight: 600;
     cursor: pointer;
   }
@@ -2216,7 +2369,15 @@ body[data-pane="note"] .mm-rail-map-only {
 }
 
 @media (max-width: 760px) and (max-height: 420px) {
-  /* 横屏：抽屉再收一点，给键盘和画布都留余地 */
+  /* 横屏：竖向只剩三百多像素，操作条收一档，抽屉给画布让位 */
+  :root {
+    --phone-bar-h: 54px;
+  }
+
+  .mm-mobile-btn.mm-mobile-fab svg {
+    padding: 7px;
+  }
+
   .mm-rail {
     max-height: 88vh;
     max-height: 88dvh;

@@ -6,7 +6,7 @@ import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.BridgeActivity;
 
 /**
- * 物理返回键：WebView 还有历史就先回退，没有才退出应用。
+ * 物理返回键：先从页面里最上面那层浮层往下退一格，都没得退才退出应用。
  *
  * 用 OnBackPressedCallback 而不是覆写 onBackPressed()：
  * androidx.activity 1.8 的 dispatcher 在没有 callback 时会跳过子类覆写，
@@ -14,24 +14,41 @@ import com.getcapacitor.BridgeActivity;
  */
 public class MainActivity extends BridgeActivity {
 
+    private OnBackPressedCallback backCallback;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         // 本地插件不在 npm 依赖里，得赶在 bridge 建起来之前登记
         registerPlugin(MmExportPlugin.class);
         super.onCreate(savedInstanceState);
 
-        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+        backCallback = new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
                 WebView wv = (bridge != null) ? bridge.getWebView() : null;
-                if (wv != null && wv.canGoBack()) {
-                    wv.goBack();
+                if (wv == null) {
+                    passThrough();
                     return;
                 }
-                setEnabled(false);
-                getOnBackPressedDispatcher().onBackPressed();
-                setEnabled(true);
+                // 抽屉/工作表/对话框都是 JS 里的临时态，原生看不见，只能问页面。
+                // 页面没加载时 __mmBack 还不存在，表达式给 false，行为退回「直接退出」。
+                wv.evaluateJavascript("window.__mmBack?window.__mmBack():false", handled -> {
+                    if ("true".equals(handled)) return;
+                    if (wv.canGoBack()) {
+                        wv.goBack();
+                        return;
+                    }
+                    passThrough();
+                });
             }
-        });
+        };
+        getOnBackPressedDispatcher().addCallback(this, backCallback);
+    }
+
+    /** 页面没消费这一下：先把自己摘掉再重放一次，让系统按默认行为处理（退出应用） */
+    private void passThrough() {
+        backCallback.setEnabled(false);
+        getOnBackPressedDispatcher().onBackPressed();
+        backCallback.setEnabled(true);
     }
 }

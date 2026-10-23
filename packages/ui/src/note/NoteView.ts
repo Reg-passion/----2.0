@@ -976,7 +976,12 @@ export class NoteView {
 
     const frontHint = document.createElement("div");
     frontHint.className = "mm-study-face-hint";
-    frontHint.textContent = "点击卡片 / 空格 查看答案";
+    // 键盘那半截单独成 span：手机上没有空格键，藏掉比留着好读
+    frontHint.append(document.createTextNode("点击卡片"));
+    const kbdHint = document.createElement("span");
+    kbdHint.className = "mm-hint-kbd";
+    kbdHint.textContent = " / 空格";
+    frontHint.append(kbdHint, document.createTextNode(" 查看答案"));
 
     front.append(frontBody, frontHint);
     front.addEventListener("click", () => this.#toggleFlip());
@@ -1352,6 +1357,13 @@ export class NoteView {
   #exitStudy(): void {
     this.#study = null;
     this.#renderContent();
+  }
+
+  /** 返回键用：正在背诵就退回笔记列表（手机上底部操作条此时是隐藏的，没别的出口） */
+  closeStudy(): boolean {
+    if (!this.#study) return false;
+    this.#exitStudy();
+    return true;
   }
 
   #onKeyDown(e: KeyboardEvent): void {

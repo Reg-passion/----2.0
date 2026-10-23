@@ -176,6 +176,11 @@ export class PasteImport {
     setTimeout(() => ta.focus(), 0);
   }
 
+  /** 弹窗是否正开着 —— 它和 dialogs.ts 各挂各的 .mm-modal-mask，返回键得分开问 */
+  get isOpen(): boolean {
+    return this.#el !== null;
+  }
+
   close(): void {
     if (this.#el) {
       this.#el.remove();

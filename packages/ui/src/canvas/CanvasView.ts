@@ -105,6 +105,9 @@ const DOUBLE_TAP_DIST = 26;
 /** 与 main.css 的手机断点保持一致：手机上没有实体键盘，编辑操作要落到按钮上 */
 const PHONE_MEDIA = "(max-width: 760px)";
 
+/** 手机上 fit 的可读地板：再低卡里的字就没必要读了，宁可不全（全览另有入口） */
+const READABLE_ZOOM = 0.8;
+
 function isPhoneLayout(): boolean {
   return window.matchMedia(PHONE_MEDIA).matches;
 }
@@ -466,8 +469,17 @@ export class CanvasView {
     return this.#zoom;
   }
 
-  /** 把整张图缩到看得全 */
+  /** 把整张图缩到看得全。窄屏上「看得全」必然「看不清」，所以那里改成可读优先。 */
   fit(): void {
+    this.#fitTo(true);
+  }
+
+  /** 全览：整张图塞进视口，不做可读地板——字会很小，这正是要的效果 */
+  overview(): void {
+    this.#fitTo(false);
+  }
+
+  #fitTo(readable: boolean): void {
     this.#finishEdit("done");
     this.#cancelWheelZoom();
     const box = this.#contentBox();
@@ -490,12 +502,39 @@ export class CanvasView {
     // 边距取容器短边的 6%，最少 48px，避免卡片贴屏幕边缘。
     const margin = Math.max(48, Math.round(Math.min(vw, vh) * 0.06));
     const fitZoom = Math.min((vw - margin * 2) / w, (vh - margin * 2) / h, 1);
-    this.#zoom = clampZoom(fitZoom);
+    const narrow = readable && isPhoneLayout();
+    this.#zoom = clampZoom(narrow ? Math.max(fitZoom, READABLE_ZOOM) : fitZoom);
     this.#beginZoomGesture();
     this.#applySpace();
-    this.#scrollIntoCenter(box);
+    // 地板生效时图已经装不下了，摆哪一格都不算「居中」，盯住当前该看的那张卡更有用
+    if (narrow && this.#zoom > fitZoom) this.#scrollToAnchor();
+    else this.#scrollIntoCenter(box);
     this.#scheduleZoomSettle();
     this.#callbacks.onZoomChange?.(this.#zoom);
+  }
+
+  /** 手机：把选中卡（没有就中心卡）摆到视口正中 */
+  #scrollToAnchor(): void {
+    const selected = this.#selectedId
+      ? this.#map.nodes.find((n) => n.id === this.#selectedId)
+      : undefined;
+    const lv = levelsOf(this.#map);
+    const anchor =
+      selected ??
+      this.#map.nodes.find((n) => (lv.get(n.id) ?? 0) === 0) ??
+      this.#map.nodes[0];
+    if (!anchor) return;
+    const box = this.#nodeBoxes.get(anchor.id);
+    const cx = anchor.x + (box ? box.w / 2 : NODE_MIN_W / 2);
+    const cy = anchor.y + (box ? box.h / 2 : NODE_MIN_H / 2);
+    const pos = scrollToCenter(
+      cx,
+      cy,
+      this.#space,
+      { width: this.wrap.clientWidth, height: this.wrap.clientHeight },
+      this.#zoom,
+    );
+    this.#applyScroll(pos.left, pos.top);
   }
 
   /** 把某个节点移到视口中央 */
@@ -613,6 +652,16 @@ export class CanvasView {
     if (this.#detailOpen.has(id)) this.#detailOpen.delete(id);
     else this.#detailOpen.add(id);
     this.render();
+  }
+
+  /**
+   * 返回键用：正开着内联编辑器就丢掉（不落库、不出撤销记录，和 Esc 同一动作）。
+   * 返回是否消费了这一下，调用方据此决定要不要继续往下退。
+   */
+  cancelEditing(): boolean {
+    if (!this.#edit) return false;
+    this.#cancelEdit();
+    return true;
   }
 
   // ─────────────────────────── 渲染 ───────────────────────────

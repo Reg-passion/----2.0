@@ -17,10 +17,13 @@ export interface MenuItem {
 export interface MenuOpenOptions {
   /** 以某个元素为锚，把菜单摆在它正上方（手机底部操作条用） */
   above?: HTMLElement;
+  /** 手机：整宽从底部升起的弹层，跟着拇指而不是跟着锚点 */
+  sheet?: boolean;
 }
 
 export class ContextMenu {
   #el: HTMLElement | null = null;
+  #scrim: HTMLElement | null = null;
 
   /** 在某个屏幕坐标处打开菜单 */
   open(x: number, y: number, items: MenuItem[], opts: MenuOpenOptions = {}): void {
@@ -28,7 +31,7 @@ export class ContextMenu {
     if (items.length === 0) return;
 
     const el = document.createElement("div");
-    el.className = "mm-context-menu";
+    el.className = opts.sheet ? "mm-context-menu mm-menu-sheet" : "mm-context-menu";
 
     for (const item of items) {
       if (item.divider) {
@@ -47,19 +50,29 @@ export class ContextMenu {
       el.append(btn);
     }
 
-    document.body.append(el);
+    if (opts.sheet) {
+      // 弹层的位置全交给 CSS（贴底、整宽、带安全区），这里只补一层点哪都关的遮罩
+      const scrim = document.createElement("div");
+      scrim.className = "mm-menu-scrim";
+      scrim.setAttribute("aria-hidden", "true");
+      scrim.addEventListener("pointerdown", () => this.close());
+      document.body.append(scrim, el);
+      this.#scrim = scrim;
+    } else {
+      document.body.append(el);
 
-    // 定位：不超出视口
-    const rect = el.getBoundingClientRect();
-    let left = Math.min(x, window.innerWidth - rect.width - 8);
-    let top = Math.min(y, window.innerHeight - rect.height - 8);
-    if (opts.above) {
-      const anchor = opts.above.getBoundingClientRect();
-      left = anchor.left;
-      top = anchor.top - rect.height - 8;
+      // 定位：不超出视口
+      const rect = el.getBoundingClientRect();
+      let left = Math.min(x, window.innerWidth - rect.width - 8);
+      let top = Math.min(y, window.innerHeight - rect.height - 8);
+      if (opts.above) {
+        const anchor = opts.above.getBoundingClientRect();
+        left = anchor.left;
+        top = anchor.top - rect.height - 8;
+      }
+      el.style.left = `${Math.min(Math.max(8, left), window.innerWidth - rect.width - 8)}px`;
+      el.style.top = `${Math.max(8, top)}px`;
     }
-    el.style.left = `${Math.min(Math.max(8, left), window.innerWidth - rect.width - 8)}px`;
-    el.style.top = `${Math.max(8, top)}px`;
 
     this.#el = el;
 
@@ -72,10 +85,19 @@ export class ContextMenu {
     }, 0);
   }
 
+  /** 菜单是否正开着 —— 返回键要按「谁盖在最上面」决定退哪一格 */
+  get isOpen(): boolean {
+    return this.#el !== null;
+  }
+
   close(): void {
     if (this.#el) {
       this.#el.remove();
       this.#el = null;
+    }
+    if (this.#scrim) {
+      this.#scrim.remove();
+      this.#scrim = null;
     }
     window.removeEventListener("mousedown", this.#onOutside);
     window.removeEventListener("touchstart", this.#onOutside);

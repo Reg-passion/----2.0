@@ -44,6 +44,22 @@ interface MountSpec {
   onCancel: () => void;
 }
 
+/**
+ * 当前开着的对话框，按打开顺序压栈。
+ *
+ * 安卓返回键要知道「最上面那层能不能退」，而 mount 里的 finish 是闭包，外面拿不到，
+ * 所以在这里留一个栈，closeTopDialog 负责从最上层往下退一格。
+ */
+const openDialogs: Array<() => void> = [];
+
+/** 关掉最上面的对话框（等价于按取消 / Esc）。没开就返回 false，让调用方继续往下退。 */
+export function closeTopDialog(): boolean {
+  const close = openDialogs[openDialogs.length - 1];
+  if (!close) return false;
+  close();
+  return true;
+}
+
 function mount(spec: MountSpec): void {
   const opener = document.activeElement as HTMLElement | null;
 
@@ -92,14 +108,18 @@ function mount(spec: MountSpec): void {
   document.body.append(mask);
 
   let done = false;
+  const dismiss = (): void => finish(spec.onCancel);
   const finish = (fn: () => void): void => {
     if (done) return;
     done = true;
+    const at = openDialogs.indexOf(dismiss);
+    if (at >= 0) openDialogs.splice(at, 1);
     document.removeEventListener("keydown", onKey);
     mask.remove();
     if (opener?.isConnected) opener.focus();
     fn();
   };
+  openDialogs.push(dismiss);
 
   const onKey = (e: KeyboardEvent): void => {
     if (e.key === "Escape") {
