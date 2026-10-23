@@ -1,0 +1,94 @@
+/**
+ * 右键菜单 —— 节点上下文操作
+ *
+ * 原版的菜单是一堆 HTML 按钮 + 一堆 display 开关，逻辑散在各处。
+ * 这里改成声明式：传一个菜单项数组，自动渲染和定位。
+ */
+
+export interface MenuItem {
+  label: string;
+  /** 危险操作（红色） */
+  danger?: boolean;
+  /** 分隔线（放在这一项前面） */
+  divider?: boolean;
+  onClick: () => void;
+}
+
+export interface MenuOpenOptions {
+  /** 以某个元素为锚，把菜单摆在它正上方（手机底部操作条用） */
+  above?: HTMLElement;
+}
+
+export class ContextMenu {
+  #el: HTMLElement | null = null;
+
+  /** 在某个屏幕坐标处打开菜单 */
+  open(x: number, y: number, items: MenuItem[], opts: MenuOpenOptions = {}): void {
+    this.close();
+    if (items.length === 0) return;
+
+    const el = document.createElement("div");
+    el.className = "mm-context-menu";
+
+    for (const item of items) {
+      if (item.divider) {
+        const hr = document.createElement("div");
+        hr.className = "mm-menu-divider";
+        el.append(hr);
+      }
+      const btn = document.createElement("button");
+      btn.className = "mm-menu-item" + (item.danger ? " danger" : "");
+      btn.textContent = item.label;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.close();
+        item.onClick();
+      });
+      el.append(btn);
+    }
+
+    document.body.append(el);
+
+    // 定位：不超出视口
+    const rect = el.getBoundingClientRect();
+    let left = Math.min(x, window.innerWidth - rect.width - 8);
+    let top = Math.min(y, window.innerHeight - rect.height - 8);
+    if (opts.above) {
+      const anchor = opts.above.getBoundingClientRect();
+      left = anchor.left;
+      top = anchor.top - rect.height - 8;
+    }
+    el.style.left = `${Math.min(Math.max(8, left), window.innerWidth - rect.width - 8)}px`;
+    el.style.top = `${Math.max(8, top)}px`;
+
+    this.#el = el;
+
+    // 点别处关闭
+    setTimeout(() => {
+      window.addEventListener("mousedown", this.#onOutside, { once: true });
+      // 触屏上长按弹出的菜单没有 mousedown 路径，补一条 touchstart
+      window.addEventListener("touchstart", this.#onOutside, { passive: true });
+      window.addEventListener("keydown", this.#onEsc);
+    }, 0);
+  }
+
+  close(): void {
+    if (this.#el) {
+      this.#el.remove();
+      this.#el = null;
+    }
+    window.removeEventListener("mousedown", this.#onOutside);
+    window.removeEventListener("touchstart", this.#onOutside);
+    window.removeEventListener("keydown", this.#onEsc);
+  }
+
+  #onOutside = (e: Event): void => {
+    // 点在菜单自己身上不能关：mousedown 就关掉会让 click 永远落不到菜单项
+    if (this.#el && e.target instanceof Node && this.#el.contains(e.target)) return;
+    this.close();
+  };
+
+  #onEsc = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") this.close();
+  };
+}

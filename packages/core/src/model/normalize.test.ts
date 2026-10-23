@@ -1,0 +1,533 @@
+﻿import {
+  emptyDB,
+  type Chapter,
+  type MapDoc,
+  type Node,
+} from "./db.ts";
+import {
+  collectLegacyCollapsed,
+  normalizeCards,
+  normalizeDB,
+  normalizeSettings,
+} from "./normalize.ts";
+
+function makeMap(): MapDoc {
+  return { nodes: [], links: [] };
+}
+
+describe("normalizeDB 基础", () => {
+  it("null / undefined 返回空 DB", () => {
+    expect(normalizeDB(null).subjects).toEqual({});
+    expect(normalizeDB(undefined).subjects).toEqual({});
+  });
+
+  it("非对象返回空 DB", () => {
+    expect(normalizeDB("garbage").subjects).toEqual({});
+    expect(normalizeDB(42).subjects).toEqual({});
+  });
+
+  it("已有新结构原样保留", () => {
+    const db = emptyDB();
+    db.subjects["s1"] = {
+      id: "s1",
+      name: "政治",
+      order: [],
+      chapters: {},
+      notes: {},
+      readerPages: {},
+    };
+    db.subjectOrder = ["s1"];
+    const out = normalizeDB(db);
+    expect(out.subjects["s1"]!.name).toBe("政治");
+  });
+});
+
+describe("normalizeDB 阅读器页面", () => {
+  it("没有块的旧页面按切块规则补齐", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          readerPages: {
+            r1: { title: "第三讲", text: "第一句。第二句。", splitRule: "period" },
+          },
+        },
+      },
+    });
+    const page = db.subjects["s1"]!.readerPages["r1"]!;
+    expect(page.blocks).toHaveLength(2);
+    expect(page.blocks[1]!.text).toBe("第二句。");
+  });
+
+  it("越界挖空区间被收进正文", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          readerPages: {
+            r1: {
+              title: "页",
+              text: "第一句。",
+              blocks: [
+                {
+                  id: "b1",
+                  text: "第一句。",
+                  clozes: [{ start: 1, end: 999, mode: "template" }],
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const block = db.subjects["s1"]!.readerPages["r1"]!.blocks[0]!;
+    expect(block.clozes).toEqual([{ start: 1, end: 4, mode: "template" }]);
+  });
+
+  it("有页面原文但没有块时，text 缺失也能从块拼回来", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          readerPages: {
+            r1: { blocks: [{ id: "b1", text: "第一段" }, { id: "b2", text: "第二段" }] },
+          },
+        },
+      },
+    });
+    const page = db.subjects["s1"]!.readerPages["r1"]!;
+    expect(page.text).toBe("第一段\n第二段");
+    expect(page.splitRule).toBe("blankLine");
+  });
+});
+
+describe("normalizeMap 坐标规整（原版踩坑）", () => {
+  it("x 是字符串 'abc' → 变成 0", () => {
+    const map = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: { nodes: [{ id: "n1", text: "a", x: "abc", y: "def" }], links: [] },
+            },
+          },
+        },
+      },
+    });
+    const n = map.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!;
+    expect(n.x).toBe(0);
+    expect(n.y).toBe(0);
+  });
+
+  it("x 缺失 → 变成 0（避免 undefinedpx）", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: { name: "第一章", map: { nodes: [{ id: "n1", text: "a" }], links: [] } },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.x).toBe(0);
+  });
+
+  it("数字字符串 '100' 会被转成数字 100", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: { nodes: [{ id: "n1", text: "a", x: "100", y: "200" }], links: [] },
+            },
+          },
+        },
+      },
+    });
+    const n = db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!;
+    expect(n.x).toBe(100);
+    expect(typeof n.x).toBe("number");
+  });
+
+  it("text 不是字符串 → 转成字符串", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: { name: "第一章", map: { nodes: [{ id: "n1", text: 123, x: 0, y: 0 }], links: [] } },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.text).toBe("123");
+  });
+});
+
+describe("normalizeMap 引用清洗", () => {
+  it("指向不存在节点的连线被丢弃", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0 }],
+                links: [
+                  { from: "n1", to: "ghost" },
+                  { from: "n1", to: "n1" },
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.links).toHaveLength(0);
+  });
+
+  it("重复 id 的节点只保留第一个", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [
+                  { id: "n1", text: "第一个", x: 0, y: 0 },
+                  { id: "n1", text: "第二个", x: 10, y: 10 },
+                ],
+                links: [],
+              },
+            },
+          },
+        },
+      },
+    });
+    const nodes = db.subjects["s1"]!.chapters["c1"]!.map.nodes;
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]!.text).toBe("第一个");
+  });
+
+  it("悬空的 note 引用被清洗", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0, note: "nt_ghost" }],
+                links: [],
+              },
+            },
+          },
+          notes: {},
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.note).toBeUndefined();
+  });
+
+  it("有效的 note 引用保留", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0, note: "nt1" }],
+                links: [],
+              },
+            },
+          },
+          notes: { nt1: { title: "笔记", cards: [{ id: "c1", question: "问题", answer: "内容" }] } },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.note).toBe("nt1");
+  });
+
+  it("悬空的 child（子图引用）被清洗", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0, child: "f_ghost" }],
+                links: [],
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.child).toBeUndefined();
+  });
+});
+
+describe("normalizeCards 单问题卡", () => {
+  it("新结构原样保留", () => {
+    const cards = normalizeCards([
+      { id: "c1", question: "为什么要中国化？", answer: "第一，内在要求。" },
+    ]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toBe("为什么要中国化？");
+    expect(cards[0]!.answer).toBe("第一，内在要求。");
+  });
+
+  it("★ 旧结构自动迁移：第一行像问句 → 拆成问题 + 答案", () => {
+    const cards = normalizeCards([
+      { id: "c1", text: "为什么要马克思主义中国化时代化？\n第一，内在要求。\n第二，客观需要。" },
+    ]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toBe("为什么要马克思主义中国化时代化？");
+    expect(cards[0]!.answer).toContain("第一，内在要求。");
+    expect(cards[0]!.answer).toContain("第二，客观需要。");
+  });
+
+  it("★ 旧结构迁移：第一行不像问句 → 整段当答案，问题留空", () => {
+    const cards = normalizeCards([
+      { id: "c1", text: "第一，用（赎买）的方法改造资本主义工商业。" },
+    ]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toBe("");
+    expect(cards[0]!.answer).toContain("赎买");
+  });
+
+  it("旧结构里「简述…」也识别为问题", () => {
+    const cards = normalizeCards([
+      { id: "c1", text: "简述社会主义改造的历史经验\n第一，坚持社会主义…" },
+    ]);
+    expect(cards[0]!.question).toContain("简述");
+  });
+
+  it("空白卡被丢弃", () => {
+    const cards = normalizeCards([
+      { id: "c1", question: "", answer: "  " },
+      { id: "c2", question: "有效", answer: "" },
+    ]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toBe("有效");
+  });
+
+  it("star 归一为 1 或删除", () => {
+    const cards = normalizeCards([
+      { id: "c1", question: "q1", answer: "a1", star: 1 },
+      { id: "c2", question: "q2", answer: "a2", star: 0 },
+      { id: "c3", question: "q3", answer: "a3", star: "yes" },
+    ]);
+    expect(cards[0]!.star).toBe(1);
+    expect(cards[1]!.star).toBeUndefined();
+    expect(cards[2]!.star).toBe(1);
+  });
+
+  it("卡片类型：cloze 保留，未知值退回问答卡", () => {
+    const cards = normalizeCards([
+      { id: "c1", question: "提示", answer: "（甲）", type: "cloze" },
+      { id: "c2", question: "q", answer: "a", type: "basic" },
+      { id: "c3", question: "q", answer: "a", type: "unknown" },
+    ]);
+    expect(cards[0]!.type).toBe("cloze");
+    expect(cards[1]!.type).toBeUndefined();
+    expect(cards[2]!.type).toBeUndefined();
+  });
+
+  it("缺 id 的卡自动补一个", () => {
+    const cards = normalizeCards([{ question: "没 id", answer: "" }]);
+    expect(cards).toHaveLength(1);
+    expect(typeof cards[0]!.id).toBe("string");
+  });
+
+  it("非对象项被丢弃", () => {
+    const cards = normalizeCards([null, 42, { question: "有效", answer: "" }]);
+    expect(cards).toHaveLength(1);
+  });
+});
+
+describe("normalizeDB 旧版（1.x）数据迁移", () => {
+  function legacyDB(): unknown {
+    return {
+      subjects: {
+        政治: {
+          _order: ["c1", "c2"],
+          _meta: {
+            c1: { name: "导论", title: "导论旧标题" },
+            c2: { name: "第一章" },
+          },
+          c1: {
+            outline: [],
+            canvas: {
+              nodes: [
+                { id: "n1", text: "题干", x: 10, y: 20, raw: 1, foldable: 1, isCollapsed: true, wide: true },
+                { id: "n2", text: "要点", x: 30, y: 40, child: "f1" },
+              ],
+              links: [{ from: "n1", to: "n2", label: "分" }],
+            },
+            files: {
+              f1: {
+                name: "子图一",
+                owner: null,
+                kind: "map",
+                canvas: {
+                  nodes: [{ id: "n3", text: "延伸", x: 0, y: 0 }],
+                  links: [],
+                },
+              },
+            },
+            _fOrder: ["f1"],
+          },
+          c2: { outline: [], canvas: { nodes: [], links: [] }, files: {}, _fOrder: [] },
+        },
+        英语: {
+          _order: ["c3"],
+          _meta: { c3: { name: "名词" } },
+          c3: { outline: [], canvas: { nodes: [], links: [] }, files: {}, _fOrder: [] },
+        },
+      },
+    };
+  }
+
+  it("学科名取键名，章名取 _meta.name，顺序按 _order", () => {
+    const db = normalizeDB(legacyDB());
+    expect(db.subjectOrder).toEqual(["政治", "英语"]);
+    const s = db.subjects["政治"]!;
+    expect(s.name).toBe("政治");
+    expect(s.order).toEqual(["c1", "c2"]);
+    expect(s.chapters["c1"]!.name).toBe("导论");
+    expect(s.chapters["c2"]!.name).toBe("第一章");
+  });
+
+  it("canvas → map，files → subMaps，_fOrder → subMapOrder", () => {
+    const db = normalizeDB(legacyDB());
+    const ch = db.subjects["政治"]!.chapters["c1"]!;
+    expect(ch.map.nodes).toHaveLength(2);
+    expect(ch.map.links[0]!.label).toBe("分");
+    expect(ch.subMapOrder).toEqual(["f1"]);
+    expect(ch.subMaps["f1"]!.name).toBe("子图一");
+    expect(ch.subMaps["f1"]!.nodes[0]!.text).toBe("延伸");
+  });
+
+  it("折叠态不进内容库，child / wide 保留", () => {
+    const db = normalizeDB(legacyDB());
+    const nodes = db.subjects["政治"]!.chapters["c1"]!.map.nodes;
+    expect(nodes[0]!.isCollapsed).toBeUndefined();
+    expect(nodes[0]!.wide).toBe(1);
+    expect(nodes[1]!.child).toBe("f1");
+  });
+
+  it("折叠点被单独收集给视图态", () => {
+    expect(collectLegacyCollapsed(legacyDB())).toEqual({ n1: true });
+  });
+});
+
+describe("normalizeDB 结构完整性", () => {
+  it("章缺 map 时补空图", () => {
+    const db = normalizeDB({
+      subjects: { s1: { name: "政治", chapters: { c1: { name: "第一章" } } } },
+    });
+    const ch: Chapter = db.subjects["s1"]!.chapters["c1"]!;
+    expect(ch.map.nodes).toEqual([]);
+    expect(ch.map.links).toEqual([]);
+  });
+
+  it("subjectOrder 补齐缺失的学科", () => {
+    const db = normalizeDB({
+      subjects: { s1: { name: "政治" }, s2: { name: "英语" } },
+      subjectOrder: [],
+    });
+    expect(db.subjectOrder).toHaveLength(2);
+  });
+
+  it("subjectOrder 剔除悬空引用", () => {
+    const db = normalizeDB({
+      subjects: { s1: { name: "政治" } },
+      subjectOrder: ["s1", "ghost"],
+    });
+    expect(db.subjectOrder).toEqual(["s1"]);
+  });
+
+  it("chapter order 补齐并剔除悬空", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          order: ["c1", "ghost"],
+          chapters: {
+            c1: { name: "第一章" },
+            c2: { name: "第二章" },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.order).toEqual(["c1", "c2"]);
+  });
+});
+
+describe("normalizeDB 不删字段（给未来留空间）", () => {
+  it("未知字段不会被误删（在 entities 层面）", () => {
+    // 新字段允许自由穿过；这里验证节点上的扩展字段不会让 normalize 崩
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0, futureField: "x" } as Node],
+                links: [],
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes).toHaveLength(1);
+  });
+});
+
+describe("normalizeSettings", () => {
+  it("合法值原样保留", () => {
+    expect(normalizeSettings({ theme: "dark", fontSize: "lg" })).toEqual({
+      theme: "dark",
+      fontSize: "lg",
+    });
+  });
+
+  it("缺字段 / 非对象回默认", () => {
+    expect(normalizeSettings(null)).toEqual({ theme: "light", fontSize: "md" });
+    expect(normalizeSettings("垃圾")).toEqual({ theme: "light", fontSize: "md" });
+    expect(normalizeSettings({})).toEqual({ theme: "light", fontSize: "md" });
+  });
+
+  it("认不出的枚举值回默认，不连带拖坏另一个字段", () => {
+    expect(normalizeSettings({ theme: "nonsense", fontSize: "sm" })).toEqual({
+      theme: "light",
+      fontSize: "sm",
+    });
+    expect(normalizeSettings({ theme: 42, fontSize: "特大" })).toEqual({
+      theme: "light",
+      fontSize: "md",
+    });
+  });
+});
+
+
+
+

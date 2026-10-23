@@ -1,0 +1,10 @@
+{
+  "name": "mindmap2-android",
+  "version": "2.0.0",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^6.2.2",
+    "@capacitor/cli": "^6.2.2",
+    "@capacitor/core": "^6.2.2"
+  }
+}

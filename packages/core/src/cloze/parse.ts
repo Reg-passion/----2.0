@@ -1,0 +1,133 @@
+/**
+ * 挖空解析 —— 思维导图 2.0 的核心
+ *
+ * 用户的原文形态（来自真实截图）：
+ *
+ *   2. 资本主义工商业的社会主义改造
+ *   第一，用（　　）的方法改造资本主义工商业。
+ *   第二，采取从低级到高级的（国家资本主义）的过渡形式。
+ *   初级形式的国家资本主义是……；高级形式是（公私合营，包括个别企业的公私合营和全行业公私合营）。
+ *   三个步骤：……、个别企业的公私合营（企业利润的分配（四马分肥））、全行业的公私合营。
+ *
+ * 规则：
+ *   （有内容）  → 有答案的挖空，遮住内容
+ *   （　　）    → 空白挖空（只有空格/全角空格），遮成方框
+ *   （超长内容）→ 不处理（避免把整段当挖空）
+ *   （嵌套）    → 只认内层，外层当普通文本
+ *
+ * 为什么不用程序猜挖空点（原版 exam.js 的做法）：
+ *   程序猜的准确率七八成，用户手工挖的准确率 100%。
+ *   2.0 把「挖哪里」的决定权完全交给用户。
+ */
+
+/** 一段文本解析后的片段 */
+export type Segment =
+  | { type: "text"; text: string }
+  | { type: "hole"; answer: string; raw: string };
+
+/** 挖空位置信息（用于渲染时定位） */
+export interface Hole {
+  /** 在原文中的起始下标（含左括号） */
+  start: number;
+  /** 结束下标（不含右括号） */
+  end: number;
+  /** 括号内的内容；空串 = 空白挖空 */
+  answer: string;
+  /** 原始的括号文本，如 "（赎买）" */
+  raw: string;
+}
+
+/** 挖空内容的最大长度：超过就当普通括号（避免把整段文字当挖空） */
+const MAX_ANSWER_LEN = 40;
+
+/** 只看「不嵌套」的中文括号对 */
+const HOLE_RX = /（([^（）]*)）/g;
+
+/** 判定括号内容是否「算一个挖空」 */
+function isHoleContent(content: string): boolean {
+  // 去掉空白后判断
+  const trimmed = content.replace(/[\s\u3000]/g, "");
+  if (trimmed.length > MAX_ANSWER_LEN) return false;
+  return true;
+}
+
+/**
+ * 解析文本，返回片段序列
+ *
+ * 例：
+ *   "第一，用（　　）的方法"        → [text("第一，用"), hole(""), text("的方法")]
+ *   "高级形式是（公私合营）"        → [text("高级形式是"), hole("公私合营")]
+ */
+export function parse(text: string): Segment[] {
+  const segments: Segment[] = [];
+  let lastIndex = 0;
+
+  HOLE_RX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HOLE_RX.exec(text)) !== null) {
+    const content = m[1] ?? "";
+    if (!isHoleContent(content)) continue;
+
+    // 括号前的普通文本
+    if (m.index > lastIndex) {
+      segments.push({ type: "text", text: text.slice(lastIndex, m.index) });
+    }
+    // 挖空
+    const answer = content.replace(/^[\s\u3000]+|[\s\u3000]+$/g, "");
+    segments.push({ type: "hole", answer, raw: m[0] });
+    lastIndex = m.index + m[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ type: "text", text: text.slice(lastIndex) });
+  }
+
+  return segments;
+}
+
+/** 提取所有挖空（带位置），用于需要精确知道位置时 */
+export function findHoles(text: string): Hole[] {
+  const holes: Hole[] = [];
+  HOLE_RX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HOLE_RX.exec(text)) !== null) {
+    const content = m[1] ?? "";
+    if (!isHoleContent(content)) continue;
+    holes.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      answer: content.replace(/^[\s\u3000]+|[\s\u3000]+$/g, ""),
+      raw: m[0],
+    });
+  }
+  return holes;
+}
+
+/** 这段文本里有几个挖空？ */
+export function countHoles(text: string): number {
+  return findHoles(text).length;
+}
+
+/**
+ * 把文本还原成「纯文本」（去掉挖空标记，保留答案）
+ * 用于搜索、导出
+ */
+export function toPlainText(text: string): string {
+  return parse(text)
+    .map((s) => (s.type === "text" ? s.text : s.answer))
+    .join("");
+}
+
+/**
+ * 生成「全部遮住」时的展示文本
+ * 空白挖空显示为 ▢，有答案的挖空显示为相同长度的 ▢
+ */
+export function toMaskedText(text: string): string {
+  return parse(text)
+    .map((s) => {
+      if (s.type === "text") return s.text;
+      const len = s.answer.length || 2;
+      return "（" + "▢".repeat(Math.min(len, 8)) + "）";
+    })
+    .join("");
+}

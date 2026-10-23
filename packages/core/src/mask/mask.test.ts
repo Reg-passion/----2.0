@@ -1,0 +1,233 @@
+﻿import {
+  activateMask,
+  computeMaskMap,
+  createMaskState,
+  deactivateMask,
+  findCenterId,
+  hideAll,
+  hideNode,
+  isNodeVisible,
+  maskProgress,
+  revealAll,
+  revealBranch,
+  revealNode,
+  toggleNode,
+  type MaskState,
+} from "./mask.ts";
+import type { MapDoc, Node } from "../model/db.ts";
+
+function node(id: string, extra: Partial<Node> = {}): Node {
+  return { id, text: id, x: 0, y: 0, ...extra };
+}
+
+/** root ├─ a ├─ a1, a2
+ *        └─ b */
+function makeMap(): MapDoc {
+  return {
+    nodes: [
+      node("root", { raw: 1 }),
+      node("a"),
+      node("a1"),
+      node("a2"),
+      node("b"),
+    ],
+    links: [
+      { from: "root", to: "a" },
+      { from: "a", to: "a1" },
+      { from: "a", to: "a2" },
+      { from: "root", to: "b" },
+    ],
+  };
+}
+
+describe("遮字状态基础", () => {
+  it("初始状态：未激活、无揭示", () => {
+    const s = createMaskState();
+    expect(s.active).toBe(false);
+    expect(s.revealed.size).toBe(0);
+  });
+
+  it("激活后清空揭示记录", () => {
+    const s = createMaskState();
+    revealNode(s, "a");
+    activateMask(s);
+    expect(s.active).toBe(true);
+    expect(s.revealed.size).toBe(0);
+  });
+
+  it("取消激活后全部可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    deactivateMask(s);
+    expect(s.active).toBe(false);
+  });
+});
+
+describe("isNodeVisible", () => {
+  it("遮字未开启时全部可见", () => {
+    const s = createMaskState();
+    expect(isNodeVisible(s, node("a"))).toBe(true);
+  });
+
+  it("遮字开启后默认不可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    expect(isNodeVisible(s, node("a"))).toBe(false);
+  });
+
+  it("揭示后可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealNode(s, "a");
+    expect(isNodeVisible(s, node("a"))).toBe(true);
+  });
+
+  it("中心卡永远可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    expect(isNodeVisible(s, node("root", { raw: 1 }))).toBe(true);
+  });
+});
+
+describe("揭示单个 / 整支", () => {
+  it("revealBranch 揭示整支", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const map = makeMap();
+    revealBranch(s, map, "a");
+
+    expect(s.revealed.has("a")).toBe(true);
+    expect(s.revealed.has("a1")).toBe(true);
+    expect(s.revealed.has("a2")).toBe(true);
+    // 兄弟支不受影响
+    expect(s.revealed.has("b")).toBe(false);
+  });
+
+  it("揭示根节点 = 揭示全部", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealBranch(s, makeMap(), "root");
+    // root 自己 + 4 个后代 = 5
+    expect(s.revealed.size).toBe(5);
+  });
+
+  it("hideNode 重新遮住", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealNode(s, "a");
+    hideNode(s, "a");
+    expect(s.revealed.has("a")).toBe(false);
+  });
+
+  it("toggleNode 切换", () => {
+    const s = createMaskState();
+    activateMask(s);
+    toggleNode(s, "a");
+    expect(s.revealed.has("a")).toBe(true);
+    toggleNode(s, "a");
+    expect(s.revealed.has("a")).toBe(false);
+  });
+});
+
+describe("全部揭示 / 全部遮住", () => {
+  it("revealAll 揭示所有节点", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealAll(s, makeMap());
+    expect(s.revealed.size).toBe(5);
+  });
+
+  it("hideAll 清空揭示集合", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealAll(s, makeMap());
+    hideAll(s);
+    expect(s.revealed.size).toBe(0);
+  });
+});
+
+describe("computeMaskMap", () => {
+  it("未激活时全部可见", () => {
+    const s = createMaskState();
+    const m = computeMaskMap(s, makeMap(), "root");
+    expect([...m.values()].every((v) => v === true)).toBe(true);
+  });
+
+  it("激活后中心卡可见、其它不可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const m = computeMaskMap(s, makeMap(), "root");
+    expect(m.get("root")).toBe(true);
+    expect(m.get("a")).toBe(false);
+    expect(m.get("b")).toBe(false);
+  });
+
+  it("揭示后对应节点可见", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealNode(s, "a");
+    const m = computeMaskMap(s, makeMap(), "root");
+    expect(m.get("a")).toBe(true);
+    expect(m.get("b")).toBe(false);
+  });
+});
+
+describe("maskProgress", () => {
+  it("统计不含中心卡", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const p = maskProgress(s, makeMap());
+    expect(p.total).toBe(4); // a, a1, a2, b
+    expect(p.revealed).toBe(0);
+  });
+
+  it("揭示后进度增加", () => {
+    const s = createMaskState();
+    activateMask(s);
+    revealNode(s, "a");
+    revealNode(s, "b");
+    expect(maskProgress(s, makeMap())).toEqual({ revealed: 2, total: 4 });
+  });
+});
+
+describe("findCenterId", () => {
+  it("优先 raw 标记", () => {
+    expect(findCenterId(makeMap())).toBe("root");
+  });
+
+  it("没有 raw 时取无父节点", () => {
+    const map: MapDoc = {
+      nodes: [node("x"), node("y")],
+      links: [{ from: "x", to: "y" }],
+    };
+    expect(findCenterId(map)).toBe("x");
+  });
+
+  it("空图返回 null", () => {
+    expect(findCenterId({ nodes: [], links: [] })).toBe(null);
+  });
+});
+
+describe("边界情况", () => {
+  it("空图不崩", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const p = maskProgress(s, { nodes: [], links: [] });
+    expect(p.total).toBe(0);
+  });
+
+  it("成环图不崩", () => {
+    const map: MapDoc = {
+      nodes: [node("x"), node("y")],
+      links: [
+        { from: "x", to: "y" },
+        { from: "y", to: "x" },
+      ],
+    };
+    const s = createMaskState();
+    activateMask(s);
+    revealBranch(s, map, "x");
+    expect(s.revealed.has("y")).toBe(true);
+  });
+});
+

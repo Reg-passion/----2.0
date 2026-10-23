@@ -1,0 +1,2264 @@
+/* ═══════════════════════════════════════════════════════════════
+   思维导图 2.0 · 设计系统
+   ─────────────────────────────────────────────────────────────
+   概念：瑞士排版的工作台面。
+     - 只有一种材质：白纸 + 发丝线；层级靠字号、字重与留白，不靠色块
+     - 全页只有一个动作色（墨绿），分支色只出现在 2px 细轨和中心第一段连线上
+     - 印章是墨底白字方块，朱砂整族与标题衬线整族撤掉
+   刻度：中性走同一色相（255°）的明度阶梯，彩度 ≤0.008；
+        间距 4px 基准、字阶 9 档、圆角 4 档、阴影 3 级单层、动效 3 速。
+   ═══════════════════════════════════════════════════════════════ */
+
+:root {
+  color-scheme: light;
+
+  /* ── 中性：同一色相上的明度阶梯，彩度压到几乎不可见 ──
+     顺序是有意的：桌面(canvas) 比 纸(paper) 暗。
+     白纸压不住白桌，卡片就只剩一条发丝线，实测几乎看不出那是卡片。 */
+  --bg: #ebedf0;
+  --surface: #f5f7f9;
+  --canvas: #edf0f4;
+  --paper: #ffffff;
+  --panel: #fafcfe;
+  --ink: #121416;
+  --ink-2: #2b2e32;
+  --dim: #54575b;
+  /* --faint 实测 3.6:1（压 --panel），限装饰与非必读；提示文字一律用 --dim */
+  --faint: #84868a;
+  --line: #d7d9dc;
+  --line-strong: #aeb1b5;
+  --line-soft: #e8eaec;
+
+  /* ── 语义色：一个动作色 + 一个危险色 ── */
+  --accent: #255f48;
+  --accent-strong: #0b4834;
+  --accent-soft: #e2f1ea;
+  --accent-line: #a7c6b7;
+  --danger: #ac312c;
+  --danger-soft: #faedeb;
+  --on-dark: #f7f8fa;
+  --on-solid: #f9fcfa;
+  --on-dark-dim: #b5b8bb;
+  --scrim: rgba(18, 20, 22, 0.94);
+
+  /* 实心按钮：底色和字色成对定义，深色下这对要整体翻向 */
+  --primary-fill: var(--accent);
+  --primary-fill-hi: var(--accent-strong);
+  --primary-ink: var(--on-solid);
+
+  /* ── 表面高光与细内衬：深色下必须翻向，不然白高光会变成墨底上的灰白斑 ── */
+  --hl-top: rgba(255, 255, 255, 0.7);
+  --hl-ctl: rgba(255, 255, 255, 0.14);
+  --card-inset: rgba(18, 20, 22, 0.12);
+  --tab-hover: rgba(18, 20, 22, 0.05);
+  --btn-glow: rgba(37, 95, 72, 0.4);
+
+  /* ── 连线：父子线一律中性，只有中心伸出的第一段带分支色 ──
+     0.72 压新桌面只有 2.2:1，父子线是结构本身，压到 0.58 才迈过非文本 3:1 */
+  --edge: #787b7e;
+  --edge-0: #446d5b;
+  --edge-1: #506580;
+  --edge-2: #866d49;
+  --edge-3: #885b57;
+  --edge-rel: #7d8085;
+  --edge-label: #484f4c;
+
+  /* ── 一级分支索引色：明度对齐，只在细轨与第一段连线上出现 ── */
+  --branch-0: #446d5b;
+  --branch-1: #506580;
+  --branch-2: #866d49;
+  --branch-3: #885b57;
+
+  /* ── 卡片层级：一律纸面，层级差只走字号字重，底色不动 ── */
+  --lv0-bg: var(--paper);
+  --lv0-border: var(--ink);
+  --lv1-bg: var(--paper);
+  --lv2-bg: var(--paper);
+  --lv2-border: var(--line);
+  --lv3-bg: var(--paper);
+  --lv3-border: #e1e3e5;
+
+  /* ── 复习动作条：永远是墨底，白 alpha 只是浮在它上面的边 ── */
+  --inkbar-line: rgba(255, 255, 255, 0.2);
+  --inkbar-line-hi: rgba(255, 255, 255, 0.34);
+  --inkbar-bg: rgba(255, 255, 255, 0.08);
+  --inkbar-bg-hi: rgba(255, 255, 255, 0.16);
+  --inkbar-sep: rgba(255, 255, 255, 0.18);
+
+  /* ── 浮在画布上的半透明纸面 / 弹窗遮罩 ── */
+  --paper-float: rgba(255, 255, 255, 0.94);
+  --veil: rgba(18, 20, 22, 0.28);
+
+  /* ── 挖空徽标：与 accent 同族但独立一档，避免和 --accent-soft 混淆 ── */
+  --cloze-bg: #e1efe6;
+  --cloze-ink: #175437;
+
+  /* ── 关键词标记【】：暖一档，和挖空的绿区分开 ── */
+  --kw-bg: #fbf0d8;
+  --kw-ink: #6d4c10;
+
+  /* ── 画布网格与滚动条 ──
+     桌面从纯白变成 0.955 之后，点阵必须比桌面暗一档才还看得见（原来 0.945 压白桌刚好） */
+  --grid: #dde0e4;
+  --grid-major: #cfd2d6;
+  --thumb: rgba(187, 190, 194, 0.7);
+  --thumb-hover: rgba(131, 134, 139, 0.85);
+
+  /* ── 间距（4px 基准） ── */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+
+  /* ── 字阶 ──
+     九档全部乘一个 --fs-k：切字号时整条阶梯等比平移，档间比例不变。
+     控件与顶栏高度跟着字阶走，否则字放大了行高不动、文字会顶到边框。 */
+  --fs-k: 1;
+  --fs-badge: calc(11px * var(--fs-k));
+  --fs-micro: calc(12px * var(--fs-k));
+  --fs-small: calc(13px * var(--fs-k));
+  --fs-ui: calc(14px * var(--fs-k));
+  --fs-body: calc(15px * var(--fs-k));
+  --fs-lead: calc(18px * var(--fs-k));
+  --fs-title: calc(22px * var(--fs-k));
+  --fs-display: calc(28px * var(--fs-k));
+  --fs-hero: calc(38px * var(--fs-k));
+  /* 背诵页的大字是流体的，缩放到 20 / 14 才不换行不成堆 */
+  --fs-study: calc(clamp(20px, 2.6vw, 28px) * var(--fs-k));
+  --fs-study-sub: calc(clamp(14px, 1.4vw, 17px) * var(--fs-k));
+  --lh-tight: 1.28;
+  --lh-ui: 1.45;
+  --lh-body: 1.7;
+  /* 字距：标题收紧、标签放开，层级就靠这两条加字号 */
+  --tr-tight: -0.012em;
+  --tr-label: 0.08em;
+
+  /* ── 圆角、控件与外壳尺寸 ── */
+  --r-1: 2px;
+  --r-2: 4px;
+  --r-3: 6px;
+  --r-4: 10px;
+  --r-full: 999px;
+  --ctl-h: calc(28px * var(--fs-k));
+  --ctl-h-lg: calc(32px * var(--fs-k));
+  /* 按中文章名定的：216 时缩进一层的行只剩 ~11 个字，「章-马克思主义中国化时代化」就断了 */
+  --rail-w: 248px;
+  --topbar-h: calc(44px * var(--fs-k));
+
+  /* ── 阴影：单层、极淡，分离主要靠发丝线 ── */
+  --el-1: 0 1px 1px rgba(18, 20, 22, 0.07);
+  --el-2: 0 8px 22px -10px rgba(18, 20, 22, 0.2);
+  --el-3: 0 26px 60px -24px rgba(18, 20, 22, 0.36);
+  --ring: 0 0 0 3px rgba(37, 95, 72, 0.22);
+
+  /* ── 动效 ── */
+  --d-1: 110ms;
+  --d-2: 180ms;
+  --d-3: 300ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+  --ease-pop: cubic-bezier(0.34, 1.28, 0.64, 1);
+
+  /* 一族字体走天下：不做标题衬线，层级交给字号与字重 */
+  --font: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-display: var(--font);
+}
+
+/* Android WebView ≤110 不认 oklch：上面先落一档 sRGB，现代浏览器再用这层覆盖回原色 */
+@supports (color: oklch(0 0 0)) {
+  :root {
+    --bg: oklch(0.945 0.005 255);
+    --surface: oklch(0.975 0.004 255);
+    --canvas: oklch(0.955 0.006 255);
+    --paper: oklch(1 0 0);
+    --panel: oklch(0.99 0.003 255);
+    --ink: oklch(0.19 0.006 255);
+    --ink-2: oklch(0.3 0.008 255);
+    --dim: oklch(0.455 0.008 255);
+    --faint: oklch(0.62 0.006 255);
+    --line: oklch(0.885 0.005 255);
+    --line-strong: oklch(0.76 0.006 255);
+    --line-soft: oklch(0.935 0.004 255);
+    --accent: oklch(0.44 0.072 165);
+    --accent-strong: oklch(0.36 0.07 165);
+    --accent-soft: oklch(0.945 0.018 165);
+    --accent-line: oklch(0.8 0.04 165);
+    --danger: oklch(0.5 0.16 27);
+    --danger-soft: oklch(0.955 0.015 27);
+    --on-dark: oklch(0.98 0.002 255);
+    --on-solid: oklch(0.988 0.004 165);
+    --on-dark-dim: oklch(0.78 0.006 255);
+    --scrim: oklch(0.19 0.006 255 / 0.94);
+    --hl-top: oklch(1 0 0 / 0.7);
+    --hl-ctl: oklch(1 0 0 / 0.14);
+    --card-inset: oklch(0.19 0.006 255 / 0.12);
+    --tab-hover: oklch(0.19 0.006 255 / 0.05);
+    --btn-glow: oklch(0.44 0.072 165 / 0.4);
+    --edge: oklch(0.58 0.007 255);
+    --edge-0: oklch(0.5 0.055 165);
+    --edge-1: oklch(0.5 0.05 255);
+    --edge-2: oklch(0.55 0.06 75);
+    --edge-3: oklch(0.52 0.06 25);
+    --edge-rel: oklch(0.6 0.008 255);
+    --edge-label: oklch(0.42 0.01 165);
+    --branch-0: oklch(0.5 0.055 165);
+    --branch-1: oklch(0.5 0.05 255);
+    --branch-2: oklch(0.55 0.06 75);
+    --branch-3: oklch(0.52 0.06 25);
+    --lv3-border: oklch(0.915 0.004 255);
+    --inkbar-line: oklch(1 0 0 / 0.2);
+    --inkbar-line-hi: oklch(1 0 0 / 0.34);
+    --inkbar-bg: oklch(1 0 0 / 0.08);
+    --inkbar-bg-hi: oklch(1 0 0 / 0.16);
+    --inkbar-sep: oklch(1 0 0 / 0.18);
+    --paper-float: oklch(1 0 0 / 0.94);
+    --veil: oklch(0.19 0.006 255 / 0.28);
+    --cloze-bg: oklch(0.94 0.02 158);
+    --cloze-ink: oklch(0.4 0.08 158);
+    --kw-bg: oklch(0.94 0.04 85);
+    --kw-ink: oklch(0.47 0.09 80);
+    --grid: oklch(0.905 0.006 255);
+    --grid-major: oklch(0.865 0.007 255);
+    --thumb: oklch(0.8 0.006 255 / 0.7);
+    --thumb-hover: oklch(0.62 0.008 255 / 0.85);
+    --el-1: 0 1px 1px oklch(0.19 0.006 255 / 0.07);
+    --el-2: 0 8px 22px -10px oklch(0.19 0.006 255 / 0.2);
+    --el-3: 0 26px 60px -24px oklch(0.19 0.006 255 / 0.36);
+    --ring: 0 0 0 3px oklch(0.44 0.072 165 / 0.22);
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   深色：同一套刻度，整条明度阶梯翻向
+   ─────────────────────────────────────────────────────────────
+   只覆写 token，不新增选择器 —— 组件层一条规则都不改。
+   三条实测换来的约束：
+     1. 深色里阴影几乎不干活，卡与纸的分离只能靠明度差，所以卡片档位间距拉大；
+     2. --accent 在深色里主职是「线上的文字色」，实心按钮的底色/字色另开
+        --primary-*，否则「浅字压深底」和「深字压浅底」两种语义抢一个值；
+     3. 发丝线与连线要整体提一档，浅色那组 0.885 的线落到墨底直接消失。
+   ═══════════════════════════════════════════════════════════════ */
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 中性：还是 255° 一族，只是从「白纸黑字」换成「墨纸米字」 */
+  --bg: #0d0e11;
+  --surface: #15171a;
+  --canvas: #07080a;
+  --paper: #1c1e21;
+  --panel: #222427;
+  --ink: #edeff1;
+  --ink-2: #cfd1d4;
+  --dim: #9b9fa3;
+  /* 深色下 0.5 压 surface 只有 2.6:1，提到 0.6 才够非文本的 3:1 线 */
+  --faint: #7d8085;
+  --line: #313336;
+  --line-strong: #505356;
+  --line-soft: #252729;
+
+  /* 语义色：accent 提亮当文字色，实心按钮反过来用浅底深字 */
+  --accent: #94c4ae;
+  --accent-strong: #b3dcc9;
+  --accent-soft: #22322b;
+  --accent-line: #486558;
+  --danger: #fb8276;
+  --danger-soft: #442320;
+  --primary-fill: #94c4ae;
+  --primary-fill-hi: #b0d9c6;
+  --primary-ink: #13161b;
+
+  --hl-top: rgba(255, 255, 255, 0.05);
+  --hl-ctl: rgba(255, 255, 255, 0.24);
+  --card-inset: rgba(237, 239, 241, 0.16);
+  --tab-hover: rgba(148, 196, 174, 0.1);
+  --btn-glow: rgba(148, 196, 174, 0.3);
+
+  /* 连线 */
+  /* 深色里 0.44 压墨底只有 2.6:1，父子线是结构本身，提到 0.5 迈过 3:1 */
+  --edge: #616367;
+  --edge-0: #81b19b;
+  --edge-1: #90a7c4;
+  --edge-2: #ccab7f;
+  --edge-3: #cd948f;
+  --edge-rel: #6e7276;
+  --edge-label: #94aba0;
+
+  /* 一级分支：索引色提亮，细轨在墨底上才认得出 */
+  --branch-0: #81b19b;
+  --branch-1: #90a7c4;
+  --branch-2: #ccab7f;
+  --branch-3: #cd948f;
+
+  /* 卡片层级：分离靠明度差，不靠阴影 */
+  --lv2-bg: #222427;
+  --lv3-bg: #1a1c1e;
+  --lv2-border: #36383b;
+  --lv3-border: #2c2e30;
+
+  --grid: #151618;
+  --grid-major: #222427;
+  --thumb: rgba(96, 99, 104, 0.55);
+  --thumb-hover: rgba(143, 146, 151, 0.75);
+
+  --paper-float: rgba(14, 16, 18, 0.94);
+  --veil: rgba(1, 1, 1, 0.6);
+  --scrim: rgba(3, 3, 4, 0.95);
+  --cloze-bg: #213328;
+  --cloze-ink: #9ed2b3;
+  --kw-bg: #3a2f16;
+  --kw-ink: #e8c87e;
+
+  /* 阴影换成近黑，浓度翻倍才压得出动静 */
+  --el-1: 0 1px 1px rgba(0, 0, 0, 0.4);
+  --el-2: 0 8px 22px -10px rgba(0, 0, 0, 0.7);
+  --el-3: 0 26px 60px -24px rgba(0, 0, 0, 0.85);
+  --ring: 0 0 0 3px rgba(148, 196, 174, 0.32);
+}
+
+@supports (color: oklch(0 0 0)) {
+  :root[data-theme="dark"] {
+    --bg: oklch(0.165 0.006 255);
+    --surface: oklch(0.205 0.006 255);
+    --canvas: oklch(0.135 0.005 255);
+    --paper: oklch(0.235 0.006 255);
+    --panel: oklch(0.26 0.006 255);
+    --ink: oklch(0.95 0.004 255);
+    --ink-2: oklch(0.86 0.005 255);
+    --dim: oklch(0.7 0.008 255);
+    --faint: oklch(0.6 0.008 255);
+    --line: oklch(0.32 0.006 255);
+    --line-strong: oklch(0.44 0.006 255);
+    --line-soft: oklch(0.27 0.005 255);
+    --accent: oklch(0.78 0.06 165);
+    --accent-strong: oklch(0.86 0.05 165);
+    --accent-soft: oklch(0.3 0.025 165);
+    --accent-line: oklch(0.48 0.04 165);
+    --danger: oklch(0.74 0.15 27);
+    --danger-soft: oklch(0.3 0.05 27);
+    --primary-fill: oklch(0.78 0.06 165);
+    --primary-fill-hi: oklch(0.85 0.05 165);
+    --primary-ink: oklch(0.2 0.01 255);
+    --hl-top: oklch(1 0 0 / 0.05);
+    --hl-ctl: oklch(1 0 0 / 0.24);
+    --card-inset: oklch(0.95 0.004 255 / 0.16);
+    --tab-hover: oklch(0.78 0.06 165 / 0.1);
+    --btn-glow: oklch(0.78 0.06 165 / 0.3);
+    --edge: oklch(0.5 0.007 255);
+    --edge-0: oklch(0.72 0.06 165);
+    --edge-1: oklch(0.72 0.05 255);
+    --edge-2: oklch(0.76 0.07 75);
+    --edge-3: oklch(0.72 0.07 25);
+    --edge-rel: oklch(0.55 0.008 255);
+    --edge-label: oklch(0.72 0.03 165);
+    --branch-0: oklch(0.72 0.06 165);
+    --branch-1: oklch(0.72 0.05 255);
+    --branch-2: oklch(0.76 0.07 75);
+    --branch-3: oklch(0.72 0.07 25);
+    --lv2-bg: oklch(0.26 0.006 255);
+    --lv3-bg: oklch(0.225 0.005 255);
+    --lv2-border: oklch(0.34 0.006 255);
+    --lv3-border: oklch(0.3 0.005 255);
+    --grid: oklch(0.2 0.005 255);
+    --grid-major: oklch(0.26 0.006 255);
+    --thumb: oklch(0.5 0.008 255 / 0.55);
+    --thumb-hover: oklch(0.66 0.008 255 / 0.75);
+    --paper-float: oklch(0.17 0.005 255 / 0.94);
+    --veil: oklch(0.06 0.004 255 / 0.6);
+    --scrim: oklch(0.1 0.004 255 / 0.95);
+    --cloze-bg: oklch(0.3 0.03 158);
+    --cloze-ink: oklch(0.82 0.07 158);
+    --kw-bg: oklch(0.32 0.05 85);
+    --kw-ink: oklch(0.84 0.07 85);
+    --el-1: 0 1px 1px oklch(0.04 0.004 255 / 0.4);
+    --el-2: 0 8px 22px -10px oklch(0.04 0.004 255 / 0.7);
+    --el-3: 0 26px 60px -24px oklch(0.04 0.004 255 / 0.85);
+    --ring: 0 0 0 3px oklch(0.78 0.06 165 / 0.32);
+  }
+}
+
+/* 下拉箭头是 data URI 里的死色，主题翻向时只能整幅换掉 */
+:root[data-theme="dark"] .mm-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath d='M1 1l3.5 3.5L8 1' fill='none' stroke='%23a0a5ac' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+/* ── 字号：一个乘数搬动整条字阶，档间比例保持不变 ──
+   倍率由 main.ts 以行内自定义属性的方式写到 <html> 上（FONT_SCALE 是唯一数值来源）。
+   不能用 :root[data-font=...] 规则来改：Chromium 在属性选择器换档时不会重算 body 自己的
+   font-size，正文会一直停在旧倍率（实测过：行内写就正常，规则写就不刷新）。 */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: var(--fs-body);
+  line-height: var(--lh-ui);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ─────────────────────────── 顶栏：单层工具条 ─────────────────────────── */
+
+.mm-topbar {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 6;
+  display: flex;
+  /* 宽度不够时让工具组整组换行，而不是压不进就溢出到视口外。
+     宽屏仍是设计上的单行：min-height 兜住 44px，换行才会把高度顶开。 */
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--s-3);
+  row-gap: var(--s-1);
+  min-height: var(--topbar-h);
+  padding: 0 var(--s-3);
+  min-width: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 var(--hl-top);
+}
+
+/* 窄屏挤压时，动作按钮不能被压扁到失去点击区（只有 spacer 让位） */
+.mm-topbar > .mm-btn,
+.mm-topbar > .mm-icon-btn,
+.mm-topbar > .mm-module-tabs {
+  flex: 0 0 auto;
+}
+
+.mm-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+/* 印章：墨底白字方块，整页唯一的重音装饰 */
+.mm-seal {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  background: var(--ink);
+  color: var(--canvas);
+  border-radius: var(--r-1);
+  font: 700 var(--fs-badge)/1 var(--font);
+  letter-spacing: 0;
+}
+
+.mm-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  color: var(--ink);
+  font: 600 var(--fs-body)/var(--lh-tight) var(--font);
+  letter-spacing: var(--tr-tight);
+  white-space: nowrap;
+}
+
+.mm-title small {
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--panel);
+  color: var(--dim);
+  font: 500 var(--fs-badge)/1 var(--font);
+  letter-spacing: var(--tr-label);
+}
+
+/* 当前路径：只在导轨收起时出现，导轨开着就由导轨自己表态 */
+.mm-crumb {
+  display: none;
+  align-items: center;
+  min-width: 0;
+  color: var(--dim);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+
+body[data-rail="off"] .mm-crumb {
+  display: flex;
+}
+
+/* 笔记页认的是笔记库，不是导图路径 */
+body[data-pane="note"] .mm-crumb {
+  display: none;
+}
+
+.mm-crumb strong {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+/* 路径与末节之间要有可见的层级符，光靠间距会糊成一串 */
+.mm-crumb strong::before {
+  content: "/";
+  margin: 0 var(--s-2);
+  color: var(--faint);
+  font-weight: 400;
+}
+
+.mm-crumb span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 模块切换：导图 / 文字笔记 */
+.mm-module-tabs {
+  display: flex;
+  align-self: stretch;
+  margin-left: var(--s-1);
+  padding-left: var(--s-3);
+  border-left: 1px solid var(--line);
+}
+
+.mm-tab {
+  position: relative;
+  padding: 0 var(--s-2);
+  border: none;
+  background: none;
+  color: var(--dim);
+  font: 500 var(--fs-small) var(--font);
+  cursor: pointer;
+  transition: color var(--d-1) var(--ease), background var(--d-1) var(--ease);
+}
+
+.mm-tab:hover {
+  color: var(--ink);
+  background: var(--tab-hover);
+}
+
+.mm-tab.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mm-tab.active::after {
+  content: "";
+  position: absolute;
+  left: var(--s-2);
+  right: var(--s-2);
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+  transform-origin: center;
+  animation: mm-tab-in var(--d-3) var(--ease-pop);
+}
+
+@keyframes mm-tab-in {
+  from {
+    transform: scaleX(0.3);
+    opacity: 0;
+  }
+  to {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+.mm-spacer {
+  flex: 1;
+  min-width: var(--s-2);
+}
+
+.mm-tools {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  /* 换行后工具组仍靠右，跟第一行的动作按钮对齐，不会左突出一块 */
+  margin-left: auto;
+  justify-content: flex-end;
+  column-gap: var(--s-2);
+  row-gap: var(--s-1);
+  min-width: 0;
+}
+
+.mm-tool-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 导图专属工具：切到笔记面板时整组隐藏，撤销 / 重做留在外面 */
+.mm-map-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  column-gap: var(--s-2);
+  row-gap: var(--s-1);
+}
+
+/* ─────────────────────────── 控件 ─────────────────────────── */
+
+.mm-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mm-field-label {
+  color: var(--dim);
+  font-size: var(--fs-badge);
+  letter-spacing: var(--tr-label);
+  white-space: nowrap;
+}
+
+.mm-header-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+  flex: 0 0 auto;
+}
+
+.mm-select {
+  max-width: 200px;
+  height: var(--ctl-h);
+  appearance: none;
+  padding: 0 24px 0 var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background-color: var(--panel);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath d='M1 1l3.5 3.5L8 1' fill='none' stroke='%236a6f76' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  outline: none;
+  cursor: pointer;
+  transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+}
+
+.mm-select:hover {
+  border-color: var(--line-strong);
+}
+
+.mm-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+/* 字号只有三档，用不上长名字 */
+.mm-select-font {
+  max-width: 72px;
+}
+
+.mm-icon-btn {
+  width: var(--ctl-h);
+  height: var(--ctl-h);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--d-1) var(--ease), color var(--d-1) var(--ease),
+    border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease),
+    transform var(--d-1) var(--ease);
+}
+
+.mm-icon-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mm-icon-btn:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.mm-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.mm-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* 导轨开关：按下状态直接由 aria-pressed 驱动，不必再维护一个类 */
+.mm-rail-toggle[aria-pressed="true"] {
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.mm-btn {
+  height: var(--ctl-h);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--panel);
+  color: var(--ink-2);
+  font: 500 var(--fs-small) var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--d-1) var(--ease), color var(--d-1) var(--ease),
+    border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease),
+    transform var(--d-1) var(--ease);
+}
+
+.mm-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.mm-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.mm-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.mm-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 顶栏里的次级动作不描边：整条工具栏只留「绿色 CTA + 缩放值盒 + 输入框」三种实容器，
+   其余动作一律安静，悬停才浮出发丝线。盒子越少，顶栏越像印上去的。 */
+.mm-topbar .mm-btn:not(.primary) {
+  border-color: transparent;
+  background: transparent;
+}
+
+.mm-topbar .mm-btn:not(.primary):hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--panel);
+}
+
+.mm-btn.primary {
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
+  box-shadow: inset 0 1px 0 var(--hl-ctl);
+}
+
+.mm-btn.primary:hover:not(:disabled) {
+  background: var(--primary-fill-hi);
+  border-color: var(--primary-fill-hi);
+  color: var(--primary-ink);
+}
+
+.mm-review-btn {
+  height: var(--ctl-h-lg);
+  padding: 0 var(--s-3);
+  font-size: var(--fs-ui);
+}
+
+/* 缩放：一段式分段控件 */
+.mm-zoom-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--ctl-h);
+  padding: 0 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--panel);
+}
+
+.mm-zoom-group .mm-icon-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: var(--r-1);
+}
+
+.mm-zoom-group .mm-icon-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mm-zoom-label {
+  min-width: 42px;
+  color: var(--dim);
+  font-size: var(--fs-small);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ─────────────────────────── 主体 + 左侧导轨 ─────────────────────────── */
+
+.mm-main {
+  flex: 1;
+  display: flex;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+}
+
+.mm-rail {
+  flex: 0 0 var(--rail-w);
+  width: var(--rail-w);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  overflow: hidden;
+}
+
+body[data-rail="off"] .mm-rail {
+  display: none;
+}
+
+.mm-rail-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+  height: 28px;
+  padding: 0 var(--s-2) 0 var(--s-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.mm-rail-label {
+  flex: 1;
+  color: var(--dim);
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  letter-spacing: var(--tr-label);
+  white-space: nowrap;
+}
+
+.mm-rail-head .mm-icon-btn {
+  width: 22px;
+  height: 22px;
+}
+
+.mm-rail-head .mm-icon-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.mm-rail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: var(--s-2);
+}
+
+/* 导轨行：外层是排版盒，选中只加一道左轨和字重，不铺底色块 */
+.mm-rail-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: 100%;
+  padding: 5px var(--s-2) 5px var(--s-3);
+  background: none;
+  color: var(--ink-2);
+  font: 500 var(--fs-small) var(--font);
+  transition: background var(--d-1) var(--ease), color var(--d-1) var(--ease);
+}
+
+/* 学科是导轨的顶层，章 / 子图各退一档：600 墨 → 500 次墨 → 400 灰小字。
+   原来三档同字重，「政治」和「导论-…」并排时看不出谁包着谁。 */
+.mm-rail-scroll > .mm-rail-item {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* 行里的两个平级按钮：认字的那块吃满剩余宽度，⋯ 只在手边出现 */
+.mm-rail-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mm-rail-pick:focus-visible {
+  outline-offset: -2px;
+}
+
+.mm-rail-item .mm-rail-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-rail-item:hover {
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.mm-rail-item.active {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mm-rail-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--ink);
+}
+
+/* 行尾动作钮：常态不抢视线，悬停或选中才实。颜色用 --dim，
+   ⋯ 是这些行唯一的菜单入口，--faint 在深色下只有 2.6:1，图标会看不见 */
+.mm-rail-more {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: var(--r-1);
+  background: none;
+  color: var(--dim);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--d-1) var(--ease), background var(--d-1) var(--ease),
+    color var(--d-1) var(--ease);
+}
+
+.mm-rail-more svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mm-rail-item:hover .mm-rail-more,
+.mm-rail-item.active .mm-rail-more,
+.mm-rail-more:focus-visible {
+  opacity: 1;
+}
+
+.mm-rail-more:hover {
+  background: var(--line-soft);
+  color: var(--ink);
+}
+
+/* 章下面的子图：靠缩进和一道竖线表层级，不加底色 */
+.mm-rail-sub {
+  margin-left: var(--s-4);
+  padding: 2px var(--s-2) 2px 0;
+  border-left: 1px solid var(--line);
+}
+
+.mm-rail-sub .mm-rail-item {
+  padding-left: var(--s-2);
+  color: var(--dim);
+  font-size: var(--fs-micro);
+  font-weight: 400;
+}
+
+/* 章是第二层：比学科退一档，但要比子图重。
+   章和子图都套在 .mm-rail-sub 里，不单独提就会和子图同字重同灰，
+   「第一章」看起来像「章主图」的兄弟而不是它的上级。 */
+.mm-rail-map-only > .mm-rail-item:not(.mm-rail-add) {
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+/* 上面那条比 .mm-rail-item:hover 更具体，悬停提色要补回来 */
+.mm-rail-map-only > .mm-rail-item:not(.mm-rail-add):hover {
+  color: var(--ink);
+}
+
+.mm-rail-sub .mm-rail-item.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mm-rail-sub .mm-rail-item.active::before {
+  background: var(--accent);
+}
+
+.mm-rail-empty {
+  padding: var(--s-2) var(--s-3);
+  color: var(--dim);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-ui);
+}
+
+/* 新建行：语气比导航行更轻，只在悬停时上前半档 */
+.mm-rail-add {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.mm-rail-add svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  opacity: 0.7;
+}
+
+.mm-rail-add:hover {
+  color: var(--accent);
+}
+
+.mm-rail-add:hover svg {
+  opacity: 1;
+}
+
+/* 章 / 子图两层只属于导图，笔记页认的是学科下面的笔记库 */
+body[data-pane="note"] .mm-rail-map-only {
+  display: none;
+}
+
+.mm-rail-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: var(--fs-badge);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+/* 图区独占剩余高度 */
+.mm-map-pane {
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  background: var(--panel);
+}
+
+/* ─────────────────────────── 画布 ─────────────────────────── */
+
+.mm-canvas-wrap {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+  background: var(--canvas);
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+.mm-canvas {
+  position: relative;
+  transform-origin: 0 0;
+  /* 内容层按包络尺寸摆放（比画布大），把溢出裁掉，
+     不让它们把滚动范围撑过画布本身 */
+  overflow: hidden;
+  background-color: var(--canvas);
+  background-image:
+    radial-gradient(circle, var(--grid-major) 1px, transparent 1.1px),
+    radial-gradient(circle, var(--grid) 0.8px, transparent 0.9px);
+  background-size: 128px 128px, 32px 32px;
+  background-position: 0 0, 0 0;
+  cursor: grab;
+}
+
+.mm-canvas.panning {
+  cursor: grabbing;
+}
+
+.mm-canvas-wrap::-webkit-scrollbar,
+.mm-notes-list::-webkit-scrollbar,
+.mm-note-content::-webkit-scrollbar,
+.mm-flip-face::-webkit-scrollbar,
+.mm-modal-list::-webkit-scrollbar,
+.mm-paste-preview::-webkit-scrollbar,
+.mm-rail-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.mm-canvas-wrap::-webkit-scrollbar-thumb,
+.mm-notes-list::-webkit-scrollbar-thumb,
+.mm-note-content::-webkit-scrollbar-thumb,
+.mm-flip-face::-webkit-scrollbar-thumb,
+.mm-modal-list::-webkit-scrollbar-thumb,
+.mm-paste-preview::-webkit-scrollbar-thumb,
+.mm-rail-scroll::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--r-2);
+  background: var(--thumb);
+  background-clip: padding-box;
+}
+
+.mm-canvas-wrap::-webkit-scrollbar-thumb:hover,
+.mm-notes-list::-webkit-scrollbar-thumb:hover,
+.mm-note-content::-webkit-scrollbar-thumb:hover,
+.mm-flip-face::-webkit-scrollbar-thumb:hover,
+.mm-modal-list::-webkit-scrollbar-thumb:hover,
+.mm-paste-preview::-webkit-scrollbar-thumb:hover,
+.mm-rail-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--thumb-hover);
+  background-clip: padding-box;
+}
+
+.mm-canvas-wrap::-webkit-scrollbar-button,
+.mm-notes-list::-webkit-scrollbar-button,
+.mm-note-content::-webkit-scrollbar-button,
+.mm-flip-face::-webkit-scrollbar-button,
+.mm-rail-scroll::-webkit-scrollbar-button {
+  display: none;
+}
+
+.mm-canvas-wrap::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.mm-link-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+  transform-origin: 0 0;
+}
+
+/* 标签层在卡片上面：线可以压在卡下，但标签必须看得见 */
+.mm-label-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+
+/* ★ 关键：绝对定位的容器如果没宽高，子卡片就是「可用宽度 0」，
+   shrink-to-fit 会把文字挤成一列竖排（实际踩过的 bug）。
+   这里给 node 层显式尺寸（由 TS 按画布逻辑尺寸设置），保证卡片按内容自然撑开。 */
+.mm-node-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+/* 内容层常驻合成层：缩放时只改变换、不重绘。
+   临时提升（.zooming）本身会有一帧重建层的空档，快速缩放时仍会闪旧内容。 */
+.mm-link-layer,
+.mm-label-layer,
+.mm-node-layer {
+  will-change: transform;
+}
+
+.mm-canvas.zooming .mm-link-layer,
+.mm-canvas.zooming .mm-label-layer,
+.mm-canvas.zooming .mm-node-layer {
+  will-change: transform;
+}
+
+/* 连线 */
+.mm-link {
+  fill: none;
+  stroke: var(--edge);
+  /* 层级整体 CSS 缩放，线宽要按 1/zoom 反向补偿，屏幕上始终 1.5px。
+     1.2px 在 100% 下太飘，撑不住整张图的结构感。 */
+  stroke-width: calc(1.5px * var(--z-inv, 1));
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 从中心卡伸出的一级连线带分支色，下面层级一律中性 */
+.mm-link.mm-link-branch-0 {
+  stroke: var(--edge-0);
+  stroke-width: calc(1.6px * var(--z-inv, 1));
+}
+
+.mm-link.mm-link-branch-1 {
+  stroke: var(--edge-1);
+  stroke-width: calc(1.6px * var(--z-inv, 1));
+}
+
+.mm-link.mm-link-branch-2 {
+  stroke: var(--edge-2);
+  stroke-width: calc(1.6px * var(--z-inv, 1));
+}
+
+.mm-link.mm-link-branch-3 {
+  stroke: var(--edge-3);
+  stroke-width: calc(1.6px * var(--z-inv, 1));
+}
+
+/* 关系线：跨分支串联用，虚线 + 箭头，和父子线区分 */
+.mm-link-relation {
+  stroke: var(--edge-rel);
+  stroke-dasharray: 4 4;
+}
+
+.mm-arrow-head {
+  fill: var(--edge-rel);
+}
+
+/* 透明加宽命中区：线太细，右键很难点中 */
+.mm-link-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: calc(14px * var(--z-inv, 1));
+  pointer-events: stroke;
+  cursor: context-menu;
+}
+
+.mm-link-temp {
+  stroke: var(--accent);
+  stroke-dasharray: 5 4;
+  opacity: 0.85;
+}
+
+/* 拖线时不要让连线挡住“落点卡片”的命中检测 */
+.mm-canvas.linking .mm-link-hit {
+  pointer-events: none;
+}
+
+.mm-link-label {
+  fill: var(--dim);
+  font-size: var(--fs-small);
+  font-family: var(--font);
+  pointer-events: none;
+  /* 纸色描边压在文字下面，线穿过标签时也看得清 */
+  paint-order: stroke;
+  stroke: var(--canvas);
+  stroke-width: 3.5px;
+  stroke-linejoin: round;
+}
+
+.mm-link-label-relation {
+  fill: var(--edge-label);
+}
+
+.mm-link-label.masked {
+  visibility: hidden;
+}
+
+/* 节点卡片：一律白纸发丝线，层级只靠字号、字重与左轨。
+   纸压桌的那点明度差撑不起「卡片」，所以每张卡都带一层 el-1；
+   悬停不再加深阴影（密集图里一起动会糊），只把发丝线压深一档。 */
+.mm-node {
+  position: absolute;
+  pointer-events: auto;
+  cursor: grab;
+  min-width: 46px;
+  max-width: 250px;
+  padding: var(--s-1) var(--s-2);
+  border-radius: var(--r-2);
+  border: 1px solid var(--lv2-border);
+  background: var(--lv2-bg);
+  box-shadow: var(--el-1);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  letter-spacing: var(--tr-tight);
+  color: var(--ink);
+  user-select: none;
+  transition: box-shadow var(--d-2) var(--ease), border-color var(--d-2) var(--ease),
+    background var(--d-2) var(--ease);
+}
+
+.mm-node:hover {
+  border-color: var(--line-strong);
+}
+
+.mm-node:active {
+  cursor: grabbing;
+}
+
+/* 中心卡：整张图唯一的重音，靠字号、边框与内衬线 */
+.mm-node.lv0 {
+  max-width: 320px;
+  padding: var(--s-2) var(--s-3);
+  border: 1.5px solid var(--lv0-border);
+  border-radius: var(--r-3);
+  background: var(--lv0-bg);
+  color: var(--ink);
+  font: 600 var(--fs-lead)/var(--lh-ui) var(--font);
+  letter-spacing: var(--tr-tight);
+  box-shadow: var(--el-2);
+}
+
+/* 中心卡内衬细线：像印好的索引卡 */
+.mm-node.lv0::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border: 1px solid var(--card-inset);
+  border-radius: calc(var(--r-3) - 3px);
+  pointer-events: none;
+}
+
+/* 一级分支：文字与下层同色，只有左轨带索引色 */
+.mm-node.lv1 {
+  padding-left: var(--s-3);
+  border-color: var(--line);
+  background: var(--lv1-bg);
+  color: var(--ink);
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+
+.mm-node.lv1::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  border-radius: var(--r-2) 0 0 var(--r-2);
+  background: var(--branch, var(--accent));
+}
+
+.mm-node[data-branch="0"] {
+  --branch: var(--branch-0);
+}
+
+.mm-node[data-branch="1"] {
+  --branch: var(--branch-1);
+}
+
+.mm-node[data-branch="2"] {
+  --branch: var(--branch-2);
+}
+
+.mm-node[data-branch="3"] {
+  --branch: var(--branch-3);
+}
+
+.mm-node.lv2 {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+
+.mm-node.lv3,
+.mm-node.lv4,
+.mm-node.lv5,
+.mm-node.lv6,
+.mm-node.lv7,
+.mm-node.lv8,
+.mm-node.lv9 {
+  border-color: var(--lv3-border);
+  background: var(--lv3-bg);
+  color: var(--ink-2);
+  font-size: var(--fs-ui);
+  font-weight: 400;
+}
+
+.mm-node.raw {
+  /* 题干卡：再加一道外轨，不靠色块 */
+  box-shadow: var(--el-1), 0 0 0 3px var(--canvas), 0 0 0 4px var(--line-strong);
+}
+
+/* 旧版「不限宽」卡：表格 / 对齐图只按手写换行，不再自动折行 */
+.mm-node.wide {
+  max-width: none;
+}
+
+.mm-node.sel {
+  border-color: var(--accent);
+  box-shadow: var(--el-2), 0 0 0 2px var(--canvas), 0 0 0 3.5px var(--accent);
+  z-index: 3;
+}
+
+/* 遮字：复习模式下未揭示的卡片模糊（保留轮廓，能看出结构） */
+.mm-node.masked {
+  border-style: dashed;
+  border-color: var(--line);
+  background: var(--surface);
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.mm-node.masked .mm-node-text,
+.mm-node.masked .mm-node-side {
+  filter: blur(4px);
+  user-select: none;
+  color: var(--faint);
+}
+
+.mm-node.masked::before {
+  opacity: 0.35;
+}
+
+.mm-node-text {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 答案 / 补充：默认折叠，先回忆再展开 */
+.mm-node-detail {
+  display: block;
+  margin-top: 6px;
+}
+
+.mm-node-detail-toggle {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-1);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-family: inherit;
+  font-size: var(--fs-micro);
+  font-weight: 500;
+  line-height: var(--lh-ui);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--d-1) var(--ease), border-color var(--d-1) var(--ease);
+}
+
+.mm-node-detail-toggle:hover {
+  background: var(--panel);
+  border-color: var(--accent);
+}
+
+/* 遮字时整块答案（含展开按钮）都不出现，避免提前露答案 */
+.mm-node.masked .mm-node-detail {
+  display: none;
+}
+
+/* 补充文字：展开后在卡片下方显示 */
+.mm-node-side {
+  display: block;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--line-soft);
+  color: var(--dim);
+  font-size: var(--fs-small);
+  line-height: var(--lh-ui);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 内联编辑：卡片原地变输入框（还是纸白，靠外环表态，不靠换底色） */
+.mm-node.editing {
+  cursor: text;
+  border-color: var(--accent);
+  background: var(--paper);
+  box-shadow: var(--el-2), 0 0 0 2px var(--canvas), 0 0 0 3.5px var(--accent);
+  z-index: 4;
+}
+
+.mm-node.editing .mm-node-text,
+.mm-node.editing .mm-node-detail,
+.mm-node.editing .mm-fold-btn {
+  display: none;
+}
+
+.mm-node.ghost {
+  min-width: 200px;
+  border-style: dashed;
+  border-color: var(--accent);
+  background: var(--panel);
+  box-shadow: var(--el-2), 0 0 0 3px var(--accent-soft);
+}
+
+.mm-node-editor {
+  display: block;
+  width: 200px;
+  max-width: 200px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  word-break: break-word;
+}
+
+.mm-node-editor::placeholder {
+  color: var(--dim);
+  opacity: 0.75;
+}
+
+.mm-node-edit-hint {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 5;
+  padding: 2px var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  color: var(--dim);
+  font-size: var(--fs-badge);
+  line-height: var(--lh-ui);
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--el-1);
+}
+
+/* 手机端编辑操作行；桌面有键盘快捷键，不出现 */
+.mm-node-edit-actions {
+  display: none;
+}
+
+/* 折叠签：不再是浮在卡片外的一枚灰盒下标，而是从卡片右边框长出来的一截纸。
+   底色与描边都 inherit 所在卡片（四档卡面同为纸色，深色主题自动跟着翻），
+   下边线正好接上卡片下边框的延长线 —— 读起来是卡片自带的角签。
+   定位盒是卡片的内边框，所以 left:100% + bottom:-1px 让签的左上两条发丝线
+   正好压在卡片右边框 / 下边框那一像素上：既不重复成 2px，也不留出缝。
+   签宽随字数变（− / +8 / +12）仍不会咬进卡片；旧值 right/bottom:-9px 时 20px 的按钮
+   有 11px 陷进卡片，再加 4px canvas 外环 = 15px，把圆角描边和末行最后一个字一起擦掉
+   （实测文字右边界 1019 / 按钮左边界 1016）。
+   展开态（data-fold="off"）平时不出现，悬停/选中才露 —— 满图的「−」是纯装饰；
+   折叠态（data-fold="on"）常显，N 张被藏起来是信息。 */
+.mm-fold-btn {
+  position: absolute;
+  left: 100%;
+  bottom: -1px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 22px;
+  height: 14px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-color: inherit;
+  border-radius: 0 var(--r-1) var(--r-1) 0;
+  background-color: inherit;
+  color: var(--ink-2);
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  line-height: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--d-1) var(--ease), border-color var(--d-1) var(--ease),
+    opacity var(--d-1) var(--ease);
+}
+
+/* 折叠中的签：唯一常显的一档，数字用正文字色压住，好一眼看出「这里有隐藏」 */
+.mm-fold-btn[data-fold="on"] {
+  color: var(--ink);
+}
+
+/* 展开中的签：只在指到那张卡时出现 */
+.mm-fold-btn[data-fold="off"] {
+  opacity: 0;
+}
+
+.mm-node:hover .mm-fold-btn[data-fold="off"],
+.mm-node.sel .mm-fold-btn[data-fold="off"] {
+  opacity: 1;
+}
+
+.mm-fold-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+/* 触屏没有悬停，展开态也得常驻，否则折叠能力点不到 */
+@media (hover: none) {
+  .mm-fold-btn[data-fold="off"] {
+    opacity: 1;
+  }
+}
+
+/* 连线圆点：悬停 / 选中时出现，拖到另一张卡片即可连关系线。
+   锚在右边框的「上」段 —— 下段是折叠签的位置，两者都是悬停才出现，
+   若都压在卡片中线会互相盖住（圆点还有 inset:-5px 的透明命中圈，会吃掉签的点击）。 */
+.mm-link-handle {
+  position: absolute;
+  right: -5px;
+  top: 0;
+  width: 9px;
+  height: 9px;
+  margin-top: -4px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: var(--canvas);
+  opacity: 0;
+  cursor: crosshair;
+  transition: opacity var(--d-1) var(--ease), border-color var(--d-1) var(--ease),
+    background var(--d-1) var(--ease);
+  z-index: 2;
+}
+
+.mm-node:hover .mm-link-handle,
+.mm-node.sel .mm-link-handle,
+.mm-node.link-source .mm-link-handle {
+  opacity: 1;
+}
+
+.mm-node .mm-link-handle:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mm-link-handle::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+}
+
+.mm-node.link-source .mm-link-handle {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.mm-node.link-hover {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+}
+
+/* 复习 / 编辑卡片时不出连线圆点 */
+.mm-canvas.review .mm-link-handle,
+.mm-node.editing .mm-link-handle {
+  display: none;
+}
+
+/* Ctrl 批量连线：起点与已选目标 */
+.mm-node.ctrl-root {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.mm-node.ctrl-add {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+}
+
+.mm-link-chain-hint {
+  position: absolute;
+  left: 50%;
+  bottom: var(--s-5);
+  transform: translateX(-50%) translateY(6px);
+  z-index: 8;
+  padding: 6px var(--s-3);
+  border-radius: var(--r-3);
+  background: var(--scrim);
+  color: var(--on-dark);
+  font-size: var(--fs-small);
+  line-height: var(--lh-ui);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: var(--el-3);
+  transition: opacity var(--d-2) var(--ease), transform var(--d-2) var(--ease);
+}
+
+.mm-link-chain-hint.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* ── 复习模式遮字工具条：浮在画布上，不挤占图高 ── */
+.mm-mask-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: var(--s-5);
+  transform: translateX(-50%);
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  max-width: calc(100% - 32px);
+  padding: 6px var(--s-2) 6px var(--s-3);
+  border-radius: var(--r-3);
+  background: var(--scrim);
+  color: var(--on-dark);
+  box-shadow: var(--el-3);
+  backdrop-filter: blur(6px);
+  animation: mm-float-in var(--d-2) var(--ease-pop);
+}
+
+@keyframes mm-float-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.mm-mask-toolbar .mm-btn {
+  height: 24px;
+  padding: 0 var(--s-2);
+  border-color: var(--inkbar-line);
+  background: var(--inkbar-bg);
+  color: var(--on-dark);
+  font-size: var(--fs-micro);
+}
+
+.mm-mask-toolbar .mm-btn:hover:not(:disabled) {
+  border-color: var(--inkbar-line-hi);
+  background: var(--inkbar-bg-hi);
+  color: var(--on-solid);
+}
+
+.mm-mask-info {
+  margin-left: 2px;
+  padding: 0 2px 0 var(--s-3);
+  border-left: 1px solid var(--inkbar-sep);
+  color: var(--on-dark);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mm-mask-hint {
+  margin-left: 4px;
+  color: var(--on-dark-dim);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+
+/* ── 空状态：这一章还没有图 ── */
+.mm-map-empty-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-4);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-3);
+  background: var(--paper-float);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.mm-empty-mark {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-2);
+  background: var(--ink);
+  color: var(--canvas);
+}
+
+.mm-empty-mark svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mm-empty-text {
+  display: flex;
+  flex-direction: column;
+  line-height: var(--lh-ui);
+}
+
+.mm-empty-text strong {
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  letter-spacing: var(--tr-tight);
+}
+
+.mm-empty-text span {
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
+/* 笔记列表 / 选择器的空状态 */
+.mm-note-empty {
+  color: var(--dim);
+  font-size: var(--fs-ui);
+  text-align: center;
+  padding: var(--s-8) var(--s-5);
+  line-height: var(--lh-body);
+}
+
+/* ─────────────────────────── 响应式 ─────────────────────────── */
+
+/* 手机端专用控件：默认不占位，≤760px 的断点里再展开 */
+.mm-mobile-bar,
+.mm-rail-scrim {
+  display: none;
+}
+
+/* 窄屏：导轨浮在画布上，工具条收紧间距；再挤不下就整组换行，绝不溢出视口 */
+@media (max-width: 900px) {
+  .mm-rail {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 5;
+    box-shadow: var(--el-3);
+  }
+
+  .mm-topbar {
+    column-gap: var(--s-2);
+    padding: 0 var(--s-2);
+  }
+
+  .mm-module-tabs {
+    padding-left: var(--s-2);
+  }
+
+  .mm-title {
+    font-size: var(--fs-ui);
+  }
+
+  .mm-title small {
+    display: none;
+  }
+
+  /* 字号下拉自带 aria-label，读屏仍能念到；这里只撤掉看得见的说明 */
+  .mm-field-label {
+    display: none;
+  }
+
+  /* 分组靠间距已经能读，竖线先让位，把宽度留给真正要按的按钮 */
+  .mm-header-sep {
+    display: none;
+  }
+
+  .mm-zoom-label {
+    min-width: 34px;
+  }
+}
+
+/* 文字标签退场，图标仍留足点击区 */
+@media (max-width: 760px) {
+  .mm-btn-label,
+  .mm-mask-hint {
+    display: none;
+  }
+
+  .mm-review-btn .mm-btn-label {
+    display: inline;
+  }
+}
+
+/* 再窄：缩放读数与字号下拉各收一档，但都要仍能辨认 */
+@media (max-width: 640px) {
+  .mm-zoom-label {
+    min-width: 32px;
+  }
+
+  .mm-select-font {
+    max-width: 56px;
+  }
+}
+
+@media (max-width: 520px) {
+  .mm-rail {
+    flex-basis: 184px;
+    width: 184px;
+  }
+}
+
+/* 极窄：品牌退化成印章，页签去掉分隔线，保证整页不横向滚动 */
+@media (max-width: 460px) {
+  .mm-topbar {
+    column-gap: var(--s-1);
+  }
+
+  /* 只撤掉视觉占位，程序名仍要能被读屏念到 */
+  .mm-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .mm-module-tabs {
+    padding-left: 0;
+    border-left: none;
+  }
+}
+
+/* ─────────────────────────── 手机端（≤760px） ─────────────────────────── */
+
+@media (max-width: 760px) {
+  /* 顶栏只留：印章 + 模块页签 + 当前路径 + 复习。撤销、缩放、外观都挪到下方操作条 */
+  .mm-topbar {
+    flex-wrap: nowrap;
+    column-gap: var(--s-2);
+    min-height: 48px;
+    padding: 0 var(--s-2);
+  }
+
+  /* 视觉上让位，但程序名仍留在无障碍树里（同 460 断点的做法） */
+  .mm-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .mm-brand {
+    gap: 0;
+  }
+
+  .mm-rail-toggle,
+  .mm-tools {
+    display: none;
+  }
+
+  .mm-crumb {
+    flex: 0 1 auto;
+    max-width: 40vw;
+  }
+
+  .mm-module-tabs {
+    margin-left: 0;
+    padding-left: 0;
+    border-left: none;
+  }
+
+  .mm-tab {
+    min-height: 44px;
+    padding: 0 var(--s-2);
+  }
+
+  .mm-review-btn {
+    min-height: 36px;
+    padding: 0 var(--s-3);
+  }
+
+  /* ── 底部操作条：body 的 flex 子项，不浮在画布上 ── */
+  .mm-mobile-bar {
+    flex: 0 0 auto;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    align-items: stretch;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
+    padding: 0 0 env(safe-area-inset-bottom, 0px);
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    box-shadow: inset 0 1px 0 var(--hl-top);
+    z-index: 7;
+  }
+
+  .mm-mobile-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 6px 0;
+    border: none;
+    background: none;
+    color: var(--dim);
+    font: 500 var(--fs-badge) / 1 var(--font);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: color var(--d-1) var(--ease), background var(--d-1) var(--ease);
+  }
+
+  .mm-mobile-btn svg {
+    width: 21px;
+    height: 21px;
+  }
+
+  .mm-mobile-btn:active {
+    background: var(--panel);
+    color: var(--ink);
+  }
+
+  .mm-mobile-btn:disabled {
+    opacity: 0.34;
+  }
+
+  .mm-mobile-btn.primary {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mm-mobile-btn.primary svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  body[data-pane="note"] .mm-mobile-map-only {
+    display: none;
+  }
+
+  /* ── 导轨：底部抽屉 ── */
+  /* 覆盖桌面的 display:none，改由 visibility 控场，开合才有过渡 */
+  body[data-rail="off"] .mm-rail {
+    display: flex;
+  }
+
+  .mm-rail {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    width: auto;
+    flex-basis: auto;
+    max-height: 72vh;
+    max-height: 72dvh;
+    z-index: 40;
+    border-right: none;
+    border-top: 1px solid var(--line);
+    border-radius: var(--r-3) var(--r-3) 0 0;
+    box-shadow: var(--el-3);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    transform: translateY(105%);
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform var(--d-2) var(--ease), visibility 0s linear var(--d-2);
+  }
+
+  body[data-rail="on"] .mm-rail {
+    transform: translateY(0);
+    visibility: visible;
+    pointer-events: auto;
+    transition: transform var(--d-2) var(--ease), visibility 0s;
+  }
+
+  /* 抽屉把手：让人一眼认出这是可以往下收的浮层 */
+  .mm-rail-head {
+    position: relative;
+    height: 56px;
+    padding: 12px var(--s-2) 0 var(--s-3);
+  }
+
+  .mm-rail-head::before {
+    content: "";
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    width: 36px;
+    height: 4px;
+    margin-left: -18px;
+    border-radius: 2px;
+    background: var(--line-strong);
+  }
+
+  .mm-rail-head .mm-icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .mm-rail-head .mm-icon-btn svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .mm-rail-item {
+    min-height: 44px;
+    padding-top: 0;
+    padding-bottom: 0;
+    font-size: var(--fs-ui);
+  }
+
+  .mm-rail-sub {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  .mm-rail-sub .mm-rail-item {
+    font-size: var(--fs-small);
+  }
+
+  /* 触屏没有 hover，行尾的 ⋯ 必须常驻，否则管理入口等于消失 */
+  .mm-rail-more {
+    width: 36px;
+    height: 36px;
+    opacity: 1;
+  }
+
+  .mm-rail-more svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .mm-rail-foot {
+    padding: var(--s-2) var(--s-3) calc(var(--s-2) + 2px);
+  }
+
+  /* ── 抽屉遮罩 ── */
+  .mm-rail-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: var(--veil);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity var(--d-2) var(--ease), visibility 0s linear var(--d-2);
+  }
+
+  body[data-rail="on"] .mm-rail-scrim {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity var(--d-2) var(--ease), visibility 0s;
+  }
+
+  /* 画布上的小控件在触屏上放大：折叠签与连线圆点。
+     折叠签只改尺寸：横向仍靠 left:100% 焊在卡片右边框上，不跟着放大偏移量。
+     圆点的命中圈放大到 inset:-12px，所以整体挪到卡片上沿之外给下面的签让位，
+     否则 22px 高的签会把圆点盖住并抢走它的点击（签的 z-index 更高）。 */
+  .mm-fold-btn {
+    min-width: 34px;
+    height: 22px;
+    font-size: var(--fs-micro);
+  }
+
+  .mm-link-handle {
+    width: 13px;
+    height: 13px;
+    margin-top: -9px;
+  }
+
+  .mm-link-handle::after {
+    inset: -12px;
+  }
+
+  /* 触屏上滚动条会一直压在画布边缘，像桌面控件残留 */
+  .mm-canvas-wrap::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
+
+  /* 键盘快捷键提示在触屏上没有意义，会横向撑出屏幕；改成可点的操作行 */
+  .mm-node-edit-hint {
+    display: none;
+  }
+
+  .mm-node-edit-actions {
+    display: flex;
+    position: absolute;
+    left: 0;
+    top: calc(100% + 6px);
+    z-index: 6;
+    width: 200px;
+    padding: 3px;
+    gap: 3px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: var(--paper);
+    box-shadow: var(--el-2);
+  }
+
+  .mm-node-edit-actions button {
+    flex: 1;
+    min-height: 38px;
+    padding: 0;
+    border: 0;
+    border-radius: calc(var(--r-2) - 1px);
+    background: transparent;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--fs-small);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mm-node-edit-actions button[data-action="done"] {
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+  }
+
+  .mm-node-edit-actions button:active {
+    background: var(--panel);
+  }
+}
+
+@media (max-width: 760px) and (max-height: 420px) {
+  /* 横屏：抽屉再收一点，给键盘和画布都留余地 */
+  .mm-rail {
+    max-height: 88vh;
+    max-height: 88dvh;
+  }
+}
+
+/* ─────────────────────────── 动效降级 ─────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+    /* 不能用 1ms：transition-property 默认 all，画布层的 transform 会慢一帧，
+       缩放时就会看到上一档缩放的内容和新倍率标签同屏（残影）。 */
+    transition-duration: 0s !important;
+  }
+
+  .mm-node:hover {
+    transform: none;
+  }
+}

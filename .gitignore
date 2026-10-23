@@ -1,0 +1,15 @@
+node_modules
+dist
+.DS_Store
+*.log
+.vite
+coverage
+
+# 本地依赖缓存与探针产物（都不进库，文件仍在磁盘上）
+.npm-cache/
+_*.png
+
+# 打 APK 时从 dist/web 手工拷出来的两份镜像，可再生
+/android-app/app/
+# capacitor-cordova-android-plugins/ 与 assets 里两个手工 JSON 的「反忽略」
+# 写在 android-app/android/.gitignore 末尾：子目录的规则会盖过根目录的。

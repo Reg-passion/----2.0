@@ -1,0 +1,259 @@
+import type { MapDoc, Node } from "../model/db.ts";
+import { buildAdjacency } from "./adjacency.ts";
+import { countRevealable, hiddenByCollapse } from "./collapse.ts";
+import { findAllDescendants } from "./descendants.ts";
+import { filterByLevel, levelsOf, rootIdOf, UNREACHABLE_LEVEL } from "./levels.ts";
+
+// ─────────────────────────── 测试用图构造 ───────────────────────────
+
+function node(id: string, x: number, y: number, extra: Partial<Node> = {}): Node {
+  return { id, text: id, x, y, ...extra } as Node;
+}
+
+/**
+ * 一棵简单的树：
+ *   root(0,0)
+ *     ├─ a(100, 0)
+ *     │    ├─ a1(200, 0)
+ *     │    └─ a2(200, 50)
+ *     └─ b(100, 100)
+ */
+function simpleTree(): MapDoc {
+  return {
+    nodes: [
+      node("root", 0, 0, { raw: 1 }),
+      node("a", 100, 0),
+      node("a1", 200, 0),
+      node("a2", 200, 50),
+      node("b", 100, 100),
+    ],
+    links: [
+      { from: "root", to: "a" },
+      { from: "a", to: "a1" },
+      { from: "a", to: "a2" },
+      { from: "root", to: "b" },
+    ],
+  };
+}
+
+// ─────────────────────────── adjacency ───────────────────────────
+
+describe("buildAdjacency", () => {
+  it("建立 children / parents 表", () => {
+    const adj = buildAdjacency(simpleTree());
+    expect(adj.children.get("root")).toEqual(["a", "b"]);
+    expect(adj.children.get("a")).toEqual(["a1", "a2"]);
+    expect(adj.parents.get("a")).toEqual(["root"]);
+  });
+
+  it("忽略自环", () => {
+    const map: MapDoc = {
+      nodes: [node("x", 0, 0)],
+      links: [{ from: "x", to: "x" }],
+    };
+    const adj = buildAdjacency(map);
+    expect(adj.links).toHaveLength(0);
+  });
+
+  it("忽略悬空引用", () => {
+    const map: MapDoc = {
+      nodes: [node("x", 0, 0)],
+      links: [{ from: "x", to: "ghost" }, { from: "ghost", to: "x" }],
+    };
+    expect(buildAdjacency(map).links).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────── levels ───────────────────────────
+
+describe("levelsOf", () => {
+  it("中心卡第 0 层，子级第 1 层", () => {
+    const lv = levelsOf(simpleTree());
+    expect(lv.get("root")).toBe(0);
+    expect(lv.get("a")).toBe(1);
+    expect(lv.get("b")).toBe(1);
+    expect(lv.get("a1")).toBe(2);
+  });
+
+  it("优先用 raw 标记找根", () => {
+    const map: MapDoc = {
+      nodes: [node("first", 0, 0), node("root", 100, 0, { raw: 1 })],
+      links: [{ from: "root", to: "first" }],
+    };
+    expect(rootIdOf(map)).toBe("root");
+    expect(levelsOf(map).get("first")).toBe(1);
+  });
+
+  it("没有 raw 时用无父节点的节点当根", () => {
+    const map = simpleTree();
+    // 去掉 raw 标记
+    map.nodes = map.nodes.map((n) => ({ ...n, raw: undefined }));
+    expect(rootIdOf(map)).toBe("root");
+  });
+
+  it("走不到的节点给很大的层号", () => {
+    const map: MapDoc = {
+      nodes: [node("root", 0, 0, { raw: 1 }), node("orphan", 500, 500)],
+      links: [],
+    };
+    expect(levelsOf(map).get("orphan")).toBe(UNREACHABLE_LEVEL);
+  });
+
+  it("成环不死循环", () => {
+    const map: MapDoc = {
+      nodes: [node("root", 0, 0, { raw: 1 }), node("x", 100, 0), node("y", 200, 0)],
+      links: [
+        { from: "root", to: "x" },
+        { from: "x", to: "y" },
+        { from: "y", to: "x" },
+      ],
+    };
+    const lv = levelsOf(map);
+    expect(lv.get("x")).toBe(1);
+    expect(lv.get("y")).toBe(2);
+  });
+});
+
+describe("filterByLevel", () => {
+  it("maxLevel=0 只剩中心卡", () => {
+    const r = filterByLevel(simpleTree(), 0);
+    expect(r.nodes.map((n) => n.id)).toEqual(["root"]);
+  });
+
+  it("maxLevel=1 留两层", () => {
+    const r = filterByLevel(simpleTree(), 1);
+    expect(r.nodes.map((n) => n.id)).toEqual(["root", "a", "b"]);
+  });
+
+  it("过滤后连线也一起过滤", () => {
+    const r = filterByLevel(simpleTree(), 0);
+    expect(r.links).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────── descendants ───────────────────────────
+
+describe("findAllDescendants", () => {
+  it("返回整支后代", () => {
+    const d = findAllDescendants(simpleTree(), "a");
+    expect(d.sort()).toEqual(["a1", "a2"]);
+  });
+
+  it("根节点的后代 = 其它所有", () => {
+    expect(findAllDescendants(simpleTree(), "root").length).toBe(4);
+  });
+
+  it("叶子没有后代", () => {
+    expect(findAllDescendants(simpleTree(), "a1")).toEqual([]);
+  });
+
+  it("成环不死循环", () => {
+    const map: MapDoc = {
+      nodes: [node("x", 0, 0), node("y", 100, 0)],
+      links: [
+        { from: "x", to: "y" },
+        { from: "y", to: "x" },
+      ],
+    };
+    const d = findAllDescendants(map, "x");
+    expect(d).toEqual(["y"]);
+  });
+});
+
+// ─────────────────────────── collapse ───────────────────────────
+
+describe("hiddenByCollapse", () => {
+  it("没有折叠点时返回空集合", () => {
+    expect(hiddenByCollapse(simpleTree()).size).toBe(0);
+  });
+
+  it("折叠点收起 → 整支被藏", () => {
+    const map = simpleTree();
+    map.nodes = map.nodes.map((n) =>
+      n.id === "a" ? { ...n, foldable: 1, isCollapsed: true } : n,
+    );
+    const hide = hiddenByCollapse(map);
+    expect(hide.has("a1")).toBe(true);
+    expect(hide.has("a2")).toBe(true);
+    expect(hide.has("a")).toBe(false); // 折叠点自己留着
+    expect(hide.has("b")).toBe(false); // 兄弟支不受影响
+  });
+
+  it("嵌套折叠点：子折叠点排在祖先前也能正确标记", () => {
+    // nodes 顺序故意把子折叠点 a 放在父折叠点 root 前面
+    const map: MapDoc = {
+      nodes: [
+        node("a", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("root", 0, 0, { raw: 1, foldable: 1, isCollapsed: true }),
+        node("a1", 200, 0),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "a1" },
+      ],
+    };
+    const hide = hiddenByCollapse(map);
+    // a1 必须被藏（无论是被 a 藏还是被 root 藏）
+    expect(hide.has("a1")).toBe(true);
+    // 根折叠点自己不能被藏（它是「点谁收谁」的那个谁）
+    expect(hide.has("root")).toBe(false);
+    // a 作为 root 的子代会被藏 —— 这是对的；
+    // ★ 真正要防的 bug 是「a 因为自己折叠而把自己藏掉」。
+    //   验证方式：只折叠 a（root 不折叠），a 自己必须留着。
+  });
+
+  it("嵌套折叠点：子折叠点不能因自己的折叠藏掉自己（原版鬼卡 bug）", () => {
+    // 只折叠内层 a，外层 root 不收
+    const map: MapDoc = {
+      nodes: [
+        node("a", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("root", 0, 0, { raw: 1 }),
+        node("a1", 200, 0),
+        node("a2", 200, 50),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "a1" },
+        { from: "a", to: "a2" },
+      ],
+    };
+    const hide = hiddenByCollapse(map);
+    expect(hide.has("a")).toBe(false); // 折叠点自己留着
+    expect(hide.has("a1")).toBe(true);
+    expect(hide.has("a2")).toBe(true);
+  });
+
+  it("折叠点没子节点 → 藏不到东西", () => {
+    const map: MapDoc = {
+      nodes: [node("x", 0, 0, { foldable: 1, isCollapsed: true })],
+      links: [],
+    };
+    expect(hiddenByCollapse(map).size).toBe(0);
+  });
+});
+
+describe("countRevealable", () => {
+  it("展开 a 能露出 2 张", () => {
+    const map = simpleTree();
+    map.nodes = map.nodes.map((n) =>
+      n.id === "a" ? { ...n, foldable: 1, isCollapsed: true } : n,
+    );
+    expect(countRevealable(map, "a")).toBe(2);
+  });
+
+  it("其它折叠点已藏的卡不重复计数", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("root", 0, 0, { raw: 1, foldable: 1, isCollapsed: true }),
+        node("x", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("y", 200, 0),
+      ],
+      links: [
+        { from: "root", to: "x" },
+        { from: "x", to: "y" },
+      ],
+    };
+    // 展开 root 时：x 能露（root 自己的支），但 y 已被 x 藏起来 → 只算 x
+    expect(countRevealable(map, "root")).toBe(1);
+  });
+});

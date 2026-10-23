@@ -1,0 +1,2151 @@
+﻿/**
+ * 画布视图 —— 思维导图 2.0
+ *
+ * 纯 DOM 渲染（不用框架）：画布是命令式操作（transform / 绝对定位），
+ * 框架的 diff 反而碍事。
+ *
+ * 结构（与原版一致）：
+ *   #canvasWrap         滚动容器
+ *     #canvas           逻辑尺寸 = space.width * zoom
+ *       svg#linkLayer   连线（与节点层共用一套 content 坐标 + transform）
+ *       div#nodeLayer   节点（transform: translate + scale）
+ *       svg#labelLayer  标签（同上）
+ *
+ * ★ 为什么这个结构能正确工作（原版注释）：
+ *   - 三张内容层用同一个 transform 平移缩放，坐标系不分家。
+ *   - 分层是因为 SVG 的线要画在卡片下面、标签要浮在最上面。
+ *   - 缩放只改 transform、不改各层布局尺寸；否则 SVG 重新布局会慢一帧，
+ *     缩放时连线会拖在卡片后面（闪影）。
+ */
+
+import type { MapDoc, Node } from "../../../core/src/model/db.ts";
+import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
+import { countRevealable, hiddenByCollapse } from "../../../core/src/graph/collapse.ts";
+import { levelsOf } from "../../../core/src/graph/levels.ts";
+import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
+import {
+  clampZoom,
+  computeContentBox,
+  computeSpace,
+  screenToContent,
+  scrollToAnchor,
+  scrollToCenter,
+  CONTENT_PADDING,
+  DEFAULT_SPACE_H,
+  DEFAULT_SPACE_W,
+  type CanvasSpace,
+  type ContentBox,
+  type Viewport,
+} from "./zoom.ts";
+
+export type InlineEditAction = "done" | "sibling" | "child" | "outdent";
+
+/** 内联编辑结束时要保存的内容；新节点在提交前不存在于 DB */
+export interface InlineEditCommit {
+  /** null = 新建节点 */
+  nodeId: string | null;
+  text: string;
+  x: number;
+  y: number;
+  parentId: string | null;
+  action: InlineEditAction;
+}
+
+/** 提交后继续编辑的位置；返回 null = 结束编辑 */
+export interface InlineEditNext {
+  /** 指定已有节点继续编辑（目前不用，保留给后续快捷操作） */
+  nodeId?: string | null;
+  x: number;
+  y: number;
+  parentId: string | null;
+}
+
+export interface CanvasCallbacks {
+  /** 双击空白新建节点（内容坐标） */
+  onCreateNode?: (x: number, y: number) => void;
+  /** 点击节点 */
+  onSelectNode?: (id: string) => void;
+  /** 拖动节点结束（位置已变） */
+  onNodeMoved?: (id: string, x: number, y: number) => void;
+  /** 双击节点（编辑文字） */
+  onEditNode?: (id: string) => void;
+  /** 点击折叠按钮 */
+  onToggleFold?: (id: string) => void;
+  /** 缩放变化 */
+  onZoomChange?: (zoom: number) => void;
+  /** 右键节点（屏幕坐标，用于弹菜单） */
+  onNodeContextMenu?: (id: string, clientX: number, clientY: number) => void;
+  /** 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
+  onCreateLinks?: (from: string, targets: string[]) => void;
+  /** 右键连线（屏幕坐标） */
+  onLinkContextMenu?: (from: string, to: string, clientX: number, clientY: number) => void;
+  /** 复习模式：单击被遮的卡片（揭示这一张） */
+  onRevealNode?: (id: string) => void;
+  /** 复习模式：长按被遮的卡片（揭示整支） */
+  onRevealBranch?: (id: string) => void;
+  /** 内联编辑提交；返回下一步要编辑的位置（连续建图） */
+  onInlineEditCommit?: (edit: InlineEditCommit) => InlineEditNext | null | void;
+}
+
+export interface CanvasOptions {
+  root: HTMLElement;
+  callbacks?: CanvasCallbacks;
+}
+
+/** 卡片最小尺寸（与原版 CSS 一致） */
+const NODE_MIN_W = 46;
+const NODE_MIN_H = 26;
+
+/** 触摸手势阈值：位移小于 8px 算点击；长按 520ms；双击间隔 320ms */
+const TOUCH_SLOP = 8;
+const TOUCH_LONG_PRESS = 520;
+const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_DIST = 26;
+
+/** 与 main.css 的手机断点保持一致：手机上没有实体键盘，编辑操作要落到按钮上 */
+const PHONE_MEDIA = "(max-width: 760px)";
+
+function isPhoneLayout(): boolean {
+  return window.matchMedia(PHONE_MEDIA).matches;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** 一次触摸手势：从 touchstart 记录下来，touchend 判断是点击还是拖动 */
+interface TouchState {
+  startX: number;
+  startY: number;
+  clientX: number;
+  clientY: number;
+  kind: "blank" | "drag" | "link" | "link-hit";
+  id: string | null;
+  link: { from: string; to: string } | null;
+  moved: boolean;
+  longPressed: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** 一条连线对应的 DOM（拖动节点时按 from/to 更新，避免按序号错位） */
+interface LinkEls {
+  from: string;
+  to: string;
+  path: SVGPathElement;
+  hit: SVGPathElement;
+  label: SVGTextElement | null;
+  /** 上一次写进 d 的值：没变就一个字都不用写 */
+  d: string;
+}
+
+interface EditState {
+  nodeId: string | null;
+  x: number;
+  y: number;
+  parentId: string | null;
+  textarea: HTMLTextAreaElement;
+  el: HTMLElement;
+  ghost: boolean;
+}
+
+/** 折叠态内容相同就不用重绘（每次 update 都会 clone 出新的对象） */
+function sameRecord(a: Record<string, boolean>, b: Record<string, boolean>): boolean {
+  const ak = Object.keys(a);
+  if (ak.length !== Object.keys(b).length) return false;
+  for (const key of ak) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+/** 除坐标以外的一切都相同 —— 用来判定「这次只是拖了张卡」 */
+function sameShape(a: Node, b: Node): boolean {
+  return (
+    a.text === b.text &&
+    a.side === b.side &&
+    a.raw === b.raw &&
+    a.foldable === b.foldable &&
+    a.isCollapsed === b.isCollapsed &&
+    a.note === b.note &&
+    a.child === b.child &&
+    a.kind === b.kind
+  );
+}
+
+export class CanvasView {
+  readonly wrap: HTMLElement;
+  readonly canvas: HTMLElement;
+  readonly linkLayer: SVGSVGElement;
+  readonly nodeLayer: HTMLElement;
+  /** 标签独立成层，压在卡片上面，避免被卡片挡住 */
+  readonly labelLayer: SVGSVGElement;
+
+  #callbacks: CanvasCallbacks;
+  #space: CanvasSpace;
+
+  /** 内容层在画布坐标系里的原点；层内坐标 = 内容坐标 − 原点 */
+  #layerOrigin = { x: 0, y: 0 };
+  #zoom = 1;
+  #map: MapDoc = { nodes: [], links: [] };
+  #selectedId: string | null = null;
+  /** 遮字状态：nodeId -> 是否可见；null = 不遮 */
+  #mask: Map<string, boolean> | null = null;
+  /** 长按标记：长按已经触发过，mouseup 时不要再当单击处理 */
+  #longPressed = false;
+  /** 长按计时器 */
+  #longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  #collapsed: Record<string, boolean> = {};
+  #nodeEls = new Map<string, HTMLElement>();
+  #nodeBoxes = new Map<string, NodeBox>();
+  /** 字号档只改 --fs-k、不走 render：靠它把被 CSS 改尺寸的卡就地收回缓存（见 #onCardResize） */
+  #sizeWatch: ResizeObserver | null =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver((entries) => this.#onCardResize(entries))
+      : null;
+  /** 已展开答案区的节点（只存在内存里，不进存档） */
+  #detailOpen = new Set<string>();
+
+  // 连线
+  #linkEls: LinkEls[] = [];
+  /** 节点 → 与它相连的线。拖一张卡只需要重写这几条 */
+  #linksByNode = new Map<string, LinkEls[]>();
+  /** 从卡片圆点拖出的临时连线 */
+  #linkDrag: { from: string; path: SVGPathElement; hoverId: string | null } | null = null;
+  /** Ctrl 批量连线的起点与目标 */
+  #chainSource: string | null = null;
+  #chainTargets = new Set<string>();
+  #chainHint: HTMLElement;
+  /** 复习模式（此时不显示连线圆点、不允许编辑连线） */
+  #reviewMode = false;
+
+  // 内联编辑状态
+  #edit: EditState | null = null;
+
+  // 拖拽状态
+  #drag: {
+    id: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null = null;
+
+  /** 空白处拖动平移（理想滚动位置，负值由负 margin 补偿） */
+  #pan: {
+    startX: number;
+    startY: number;
+    idealX: number;
+    idealY: number;
+  } | null = null;
+
+  /** 触摸手势：鼠标事件在触屏上会被 preventDefault 压掉，这套状态只服务手指 */
+  #touch: TouchState | null = null;
+  #pinch: { d0: number; z0: number } | null = null;
+  /** 上一次轻点：双击判定用（手机没有 dblclick，自己算） */
+  #lastTap: {
+    t: number;
+    x: number;
+    y: number;
+    kind: "node" | "blank";
+    id: string | null;
+  } | null = null;
+
+  /**
+   * 指针最新位置（合帧用）
+   *
+   * ★ 鼠标每秒能发 125~1000 个 mousemove，屏幕只有 60 帧。
+   *   逐事件重画会让连线表面积的无效化远快于重绘，线就老落后一两张卡；
+   *   这里只留最后一个坐标，一帧落地一次。
+   */
+  #pointer: { x: number; y: number } | null = null;
+  #pointerFrame: number | null = null;
+
+  /**
+   * 滚轮缩放（合帧）
+   *
+   * ★ 一次滚动能发十几个 wheel 事件，而每个事件都要改画布尺寸并重排整棵节点层、
+   *   重栅格两张 SVG。逐事件落地会让主线程排满，手停了画面还在继续追。
+   *   这里把倍数先累加成「目标缩放」，一帧只应用一次。
+   */
+  #wheelZoom: number | null = null;
+  #wheelAnchor: { x: number; y: number } | null = null;
+  #wheelFrame: number | null = null;
+
+  /**
+   * 缩放手势进行中
+   *
+   * ★ 缩放期间只允许改 transform，把线宽、网格这类「要重绘」的补偿
+   *   推迟到停手后一次性应用。否则每帧都让两张 SVG 和整块背景重栅格，
+   *   主线程/栅格稍慢就会露出「界面已换、内容还是上一档」的残影。
+   */
+  #zooming = false;
+  #zoomSettleTimer: number | null = null;
+
+  constructor(opts: CanvasOptions) {
+    this.#callbacks = opts.callbacks ?? {};
+
+    this.wrap = document.createElement("div");
+    this.wrap.className = "mm-canvas-wrap";
+
+    this.canvas = document.createElement("div");
+    this.canvas.className = "mm-canvas";
+
+    this.linkLayer = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    this.linkLayer.setAttribute("class", "mm-link-layer");
+
+    this.nodeLayer = document.createElement("div");
+    this.nodeLayer.className = "mm-node-layer";
+
+    this.labelLayer = document.createElementNS(SVG_NS, "svg");
+    this.labelLayer.setAttribute("class", "mm-label-layer");
+
+    this.canvas.append(this.linkLayer, this.nodeLayer, this.labelLayer);
+    this.wrap.append(this.canvas);
+
+    this.#chainHint = document.createElement("div");
+    this.#chainHint.className = "mm-link-chain-hint";
+    opts.root.append(this.wrap, this.#chainHint);
+
+    this.#space = computeSpace(null, this.#viewport(), this.#zoom);
+
+    this.#bindEvents();
+    this.#bindTouchEvents();
+  }
+
+  // ─────────────────────────── 公开 API ───────────────────────────
+
+  /** 手机端：在视口中心新建一张卡（底部操作条用） */
+  startNewNodeAtCenter(): void {
+    const vp = this.#viewport();
+    if (vp.width <= 0 || vp.height <= 0) {
+      this.#callbacks.onCreateNode?.(0, 0);
+      return;
+    }
+    const rect = this.wrap.getBoundingClientRect();
+    const p = this.#screenToContent(rect.left + vp.width / 2, rect.top + vp.height / 2);
+    this.#callbacks.onCreateNode?.(p.x - 40, p.y - 15);
+  }
+
+  /** 设置数据并重绘 */
+  setData(map: MapDoc, collapsed: Record<string, boolean>, selectedId: string | null): void {
+    const prevMap = this.#map;
+    const sameMap = map === prevMap;
+    const sameCollapsed = sameRecord(this.#collapsed, collapsed);
+
+    this.#map = map;
+    this.#collapsed = collapsed;
+    this.#selectedId = selectedId;
+
+    if (this.#detailOpen.size > 0) {
+      const alive = new Set(map.nodes.map((n) => n.id));
+      for (const id of this.#detailOpen) {
+        if (!alive.has(id)) this.#detailOpen.delete(id);
+      }
+    }
+
+    // 只改选中态时不要整层重绘：否则 mousedown 选中的元素被换掉，
+    // 随后的 click / dblclick 会落空（双击编辑会失效）。
+    if (sameMap && sameCollapsed) {
+      this.#applySelection();
+      return;
+    }
+
+    // 拖卡松手落库：卡片和连线在拖动里已经就位，重建整层纯属浪费。
+    if (!sameMap && sameCollapsed && this.#syncPositions(prevMap, map)) {
+      this.#applySelection();
+      return;
+    }
+
+    if (!sameMap) {
+      this.#cancelLinkDrag();
+      if (this.#chainSource && !map.nodes.some((n) => n.id === this.#chainSource)) {
+        this.#cancelChain();
+      } else if (this.#chainSource) {
+        for (const id of [...this.#chainTargets]) {
+          if (!map.nodes.some((n) => n.id === id)) this.#chainTargets.delete(id);
+        }
+        this.#updateChainHint();
+      }
+    }
+
+    this.render();
+  }
+
+  #applySelection(): void {
+    for (const [id, el] of this.#nodeEls) {
+      el.classList.toggle("sel", id === this.#selectedId);
+    }
+  }
+
+  /**
+   * 「除坐标外没变」时就地同步坐标，返回是否走了这条快路径
+   *
+   * 前提：可见集合没变（调用方已确认折叠态相同）。
+   * 任何对不上号的情况都退回整层重绘 —— 宁可多画一次，不能画错。
+   */
+  #syncPositions(prev: MapDoc, next: MapDoc): boolean {
+    if (prev.links.length !== next.links.length) return false;
+    if (prev.nodes.length !== next.nodes.length) return false;
+
+    for (let i = 0; i < next.links.length; i++) {
+      const a = prev.links[i];
+      const b = next.links[i];
+      if (!a || !b) return false;
+      if (a.from !== b.from || a.to !== b.to || a.label !== b.label || a.kind !== b.kind) return false;
+    }
+
+    // 注意：#nodeEls 只装「可见」卡片，折叠时比 map 节点数少，不能拿长度对比。
+    const prevById = new Map(prev.nodes.map((n) => [n.id, n] as const));
+    const moved: Node[] = [];
+    for (const n of next.nodes) {
+      const o = prevById.get(n.id);
+      if (!o || !sameShape(o, n)) return false;
+      if (o.x !== n.x || o.y !== n.y) {
+        if (!this.#nodeEls.has(n.id)) return false;
+        moved.push(n);
+      }
+    }
+
+    for (const n of moved) {
+      const el = this.#nodeEls.get(n.id);
+      if (!el) return false;
+      el.style.left = `${n.x - this.#layerOrigin.x}px`;
+      el.style.top = `${n.y - this.#layerOrigin.y}px`;
+      const box = this.#nodeBoxes.get(n.id);
+      if (box) {
+        box.x = n.x;
+        box.y = n.y;
+      }
+      this.#redrawLinksOf(n.id);
+    }
+
+    // 空间尺寸取决于内容包围盒，拖完要重算；锚点逻辑保证画面不跳。
+    const anchor = this.#viewportAnchor();
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
+    return true;
+  }
+
+  /**
+   * 设置遮字状态（复习模式）
+   *
+   * @param visibility Map<nodeId, 是否可见>；null 表示不遮
+   */
+  setMask(visibility: Map<string, boolean> | null): void {
+    this.#mask = visibility;
+    this.#reviewMode = visibility !== null;
+    this.canvas.classList.toggle("review", this.#reviewMode);
+    if (this.#reviewMode) {
+      this.#cancelLinkDrag();
+      this.#cancelChain();
+    }
+
+    // 只更新卡片的遮字类，不重渲染整层（保持滚动位置和手感）
+    for (const [id, el] of this.#nodeEls) {
+      const visible = visibility?.get(id) ?? true;
+      el.classList.toggle("masked", !visible);
+    }
+
+    // 关系线标签含有语义，任一端被遮时也要藏起来
+    for (const entry of this.#linkEls) {
+      if (!entry.label) continue;
+      const masked =
+        visibility !== null &&
+        (!(visibility.get(entry.from) ?? true) || !(visibility.get(entry.to) ?? true));
+      entry.label.classList.toggle("masked", masked);
+    }
+  }
+
+  /** 设置缩放（围绕视口中心，和旧版滑块一致） */
+  setZoom(zoom: number): void {
+    this.#finishEdit("done");
+    this.#cancelWheelZoom();
+    this.#zoomAt(zoom);
+  }
+
+  get zoom(): number {
+    return this.#zoom;
+  }
+
+  /** 把整张图缩到看得全 */
+  fit(): void {
+    this.#finishEdit("done");
+    this.#cancelWheelZoom();
+    const box = this.#contentBox();
+    if (!box) {
+      this.#zoom = 1;
+      this.#beginZoomGesture();
+      this.#applySpace();
+      this.#scrollIntoCenter(box);
+      this.#scheduleZoomSettle();
+      this.#callbacks.onZoomChange?.(this.#zoom);
+      return;
+    }
+    const vw = this.wrap.clientWidth;
+    const vh = this.wrap.clientHeight;
+    const w = box.maxX - box.minX;
+    const h = box.maxY - box.minY;
+    if (w <= 0 || h <= 0 || vw <= 0 || vh <= 0) return;
+
+    // 与旧版一致：小图保持 100%，不放大。
+    // 边距取容器短边的 6%，最少 48px，避免卡片贴屏幕边缘。
+    const margin = Math.max(48, Math.round(Math.min(vw, vh) * 0.06));
+    const fitZoom = Math.min((vw - margin * 2) / w, (vh - margin * 2) / h, 1);
+    this.#zoom = clampZoom(fitZoom);
+    this.#beginZoomGesture();
+    this.#applySpace();
+    this.#scrollIntoCenter(box);
+    this.#scheduleZoomSettle();
+    this.#callbacks.onZoomChange?.(this.#zoom);
+  }
+
+  /** 把某个节点移到视口中央 */
+  centerOnNode(id: string): void {
+    const n = this.#map.nodes.find((x) => x.id === id);
+    if (!n) return;
+    const box = this.#nodeBoxes.get(id);
+    const cx = n.x + (box ? box.w / 2 : NODE_MIN_W / 2);
+    const cy = n.y + (box ? box.h / 2 : NODE_MIN_H / 2);
+    const pos = scrollToCenter(
+      cx,
+      cy,
+      this.#space,
+      { width: this.wrap.clientWidth, height: this.wrap.clientHeight },
+      this.#zoom,
+    );
+    this.#applyScroll(pos.left, pos.top);
+  }
+
+  /** 手机端：进入编辑前把目标移进视口，并保证至少 100% 的可读倍率 */
+  #centerForEditing(cx: number, cy: number): void {
+    const vp = this.#viewport();
+    if (vp.width <= 0 || vp.height <= 0) return;
+    if (this.#zoom < 1) {
+      this.#cancelWheelZoom();
+      this.#zoom = 1;
+      this.#beginZoomGesture();
+      this.#applySpace();
+      this.#scheduleZoomSettle();
+      this.#callbacks.onZoomChange?.(1);
+    }
+    const pos = scrollToCenter(cx, cy, this.#space, { width: vp.width, height: vp.height }, this.#zoom);
+    this.#applyScroll(pos.left, pos.top);
+  }
+
+  /** 重新测量并渲染（容器尺寸变化后调用） */
+  resize(): void {
+    this.#finishEdit("done");
+    this.render();
+  }
+
+  /**
+   * 在内容坐标开一张「临时卡片」直接输入
+   *
+   * 输入期间不写 DB：空内容按 Esc / 失焦就消失，不会留下空白节点。
+   */
+  startNewNode(x: number, y: number, parentId: string | null = null): void {
+    this.#finishEdit("done");
+    if (isPhoneLayout()) this.#centerForEditing(Math.round(x) + 100, Math.round(y) + 15);
+
+    const el = document.createElement("div");
+    el.className = "mm-node ghost editing";
+    el.style.left = `${Math.round(x) - this.#layerOrigin.x}px`;
+    el.style.top = `${Math.round(y) - this.#layerOrigin.y}px`;
+
+    const textarea = this.#createEditor("输入节点文字…");
+    el.append(textarea);
+    this.nodeLayer.append(el);
+
+    this.#beginEdit({
+      nodeId: null,
+      x: Math.round(x),
+      y: Math.round(y),
+      parentId,
+      textarea,
+      el,
+      ghost: true,
+    });
+  }
+
+  /** 双击 / F2 / 菜单：直接在原卡片上编辑 */
+  startEditNode(id: string): void {
+    if (this.#edit?.nodeId === id) {
+      this.#edit.textarea.focus();
+      return;
+    }
+    this.#finishEdit("done");
+
+    const el = this.#nodeEls.get(id);
+    const node = this.#map.nodes.find((n) => n.id === id);
+    if (!el || !node) return;
+    if (el.classList.contains("masked")) return;
+
+    if (isPhoneLayout()) {
+      const box = this.#nodeBoxes.get(id);
+      this.#centerForEditing(
+        node.x + (box ? box.w / 2 : NODE_MIN_W / 2),
+        node.y + (box ? box.h / 2 : NODE_MIN_H / 2),
+      );
+    }
+
+    el.classList.add("editing");
+    const textarea = this.#createEditor("输入节点文字…");
+    textarea.value = node.text;
+    el.append(textarea);
+
+    this.#beginEdit({
+      nodeId: id,
+      x: node.x,
+      y: node.y,
+      parentId: null,
+      textarea,
+      el,
+      ghost: false,
+    });
+    textarea.select();
+  }
+
+  isDetailOpen(id: string): boolean {
+    return this.#detailOpen.has(id);
+  }
+
+  toggleDetail(id: string): void {
+    this.#finishEdit("done");
+    if (this.#detailOpen.has(id)) this.#detailOpen.delete(id);
+    else this.#detailOpen.add(id);
+    this.render();
+  }
+
+  // ─────────────────────────── 渲染 ───────────────────────────
+
+  render(): void {
+    // 重算空间会改变内容层原点；先把视口中心对应的内容点记下来，
+    // 重排后再钉回原处，拖卡/折叠/改字时视图才不会整体跳一下。
+    const anchor = this.#viewportAnchor();
+
+    const hidden = hiddenByCollapse(this.#collapseInput());
+    const visible = this.#visibleMap(hidden);
+
+    this.#renderNodes(visible);
+    this.#renderLinks(visible);
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
+  }
+
+  /** 视口中心对应的内容点；重绘前后拿它把画面钉在原处 */
+  #viewportAnchor(): { x: number; y: number; w: number; h: number } | null {
+    const vp = this.#viewport();
+    if (vp.width <= 0 || vp.height <= 0 || this.#nodeEls.size === 0) return null;
+    const rect = this.wrap.getBoundingClientRect();
+    const p = this.#screenToContent(rect.left + vp.width / 2, rect.top + vp.height / 2);
+    return { x: p.x, y: p.y, w: vp.width, h: vp.height };
+  }
+
+  #restoreAnchor(anchor: { x: number; y: number; w: number; h: number } | null): void {
+    if (!anchor) return;
+    const pos = scrollToAnchor(
+      anchor.x,
+      anchor.y,
+      this.#space,
+      this.#zoom,
+      anchor.w / 2,
+      anchor.h / 2,
+    );
+    this.#applyScroll(pos.left, pos.top);
+  }
+
+  /** 折叠计算需要「节点 + 折叠态」，这里把视图态折叠合并进节点 */
+  #collapseInput(): MapDoc {
+    return {
+      nodes: this.#map.nodes.map((n) => {
+        const forced = this.#collapsed[n.id];
+        if (forced === undefined) return n;
+        return { ...n, foldable: 1, isCollapsed: forced };
+      }),
+      links: this.#map.links,
+    };
+  }
+
+  /** 可见图（应用折叠过滤） */
+  #visibleMap(hidden: Set<string>): MapDoc {
+    if (hidden.size === 0) return this.#map;
+    return {
+      nodes: this.#map.nodes.filter((n) => !hidden.has(n.id)),
+      links: this.#map.links.filter((l) => !hidden.has(l.from) && !hidden.has(l.to)),
+    };
+  }
+
+  #renderNodes(map: MapDoc): void {
+    this.nodeLayer.innerHTML = "";
+    this.#nodeEls.clear();
+    this.#nodeBoxes.clear();
+
+    const lv = levelsOf(this.#map);
+    const adj = buildAdjacency(this.#map);
+    const kidCount = new Map<string, number>();
+    for (const [pid, kids] of adj.children) kidCount.set(pid, kids.length);
+
+    // 一级分支索引色：从中心卡的孩子出发，整支继承同一个颜色序号
+    const branchOf = new Map<string, number>();
+    const center =
+      this.#map.nodes.find((n) => n.raw) ??
+      this.#map.nodes.find((n) => !adj.hasParent.has(n.id));
+    if (center) {
+      for (const [index, id] of (adj.children.get(center.id) ?? []).entries()) {
+        const queue: Array<[string, number]> = [[id, index % 4]];
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          const [nodeId, branch] = item;
+          if (branchOf.has(nodeId)) continue;
+          branchOf.set(nodeId, branch);
+          for (const child of adj.children.get(nodeId) ?? []) queue.push([child, branch]);
+        }
+      }
+    }
+
+    for (const n of map.nodes) {
+      const el = this.#createNodeEl(
+        n,
+        lv.get(n.id) ?? 0,
+        kidCount.get(n.id) ?? 0,
+        branchOf.get(n.id),
+      );
+      this.nodeLayer.append(el);
+      this.#nodeEls.set(n.id, el);
+    }
+
+    // 先插入 DOM 才能量尺寸
+    for (const [id, el] of this.#nodeEls) {
+      const n = this.#map.nodes.find((x) => x.id === id);
+      if (!n) continue;
+      this.#nodeBoxes.set(id, {
+        x: n.x,
+        y: n.y,
+        w: el.offsetWidth || NODE_MIN_W,
+        h: el.offsetHeight || NODE_MIN_H,
+      });
+    }
+
+    // 字号档只改 CSS 变量、不走 render，卡片尺寸却变了：重挂一轮观察。
+    // RO 对每个目标会先上报一次当前尺寸，和刚量的一致，#onCardResize 的比对自然拦下。
+    if (this.#sizeWatch) {
+      this.#sizeWatch.disconnect();
+      for (const el of this.#nodeEls.values()) this.#sizeWatch.observe(el);
+    }
+
+    this.#applyLinkClasses();
+  }
+
+  #createNodeEl(n: Node, level: number, kids: number, branch?: number): HTMLElement {
+    const el = document.createElement("div");
+    el.className = "mm-node";
+    el.dataset.id = n.id;
+    if (branch !== undefined) el.dataset.branch = String(branch);
+
+    const lvClass = `lv${Math.min(level, 9)}`;
+    el.classList.add(lvClass);
+    if (n.raw) el.classList.add("raw");
+    if (n.wide) el.classList.add("wide");
+    if (this.#selectedId === n.id) el.classList.add("sel");
+    // 遮字：复习模式下未揭示的卡片模糊
+    const visible = this.#mask?.get(n.id) ?? true;
+    if (!visible) el.classList.add("masked");
+
+    el.style.left = `${n.x - this.#layerOrigin.x}px`;
+    el.style.top = `${n.y - this.#layerOrigin.y}px`;
+
+    const text = document.createElement("span");
+    text.className = "mm-node-text";
+    text.textContent = n.text || "（空）";
+    el.append(text);
+
+    // 答案 / 补充：默认折叠，抽背时先只看题干
+    if (n.side?.trim()) {
+      const detail = document.createElement("div");
+      detail.className = "mm-node-detail";
+
+      const open = this.#detailOpen.has(n.id);
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "mm-node-detail-toggle";
+      toggle.textContent = open ? "▾ 答案" : "▸ 答案";
+      toggle.title = open ? "收起答案 / 补充" : "展开答案 / 补充";
+      toggle.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      toggle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleDetail(n.id);
+      });
+      detail.append(toggle);
+
+      if (open) {
+        const side = document.createElement("span");
+        side.className = "mm-node-side";
+        side.textContent = n.side;
+        detail.append(side);
+      }
+
+      el.append(detail);
+    }
+
+    // 折叠按钮：任何有子节点的卡片都可以折叠
+    if (kids > 0) {
+      const btn = document.createElement("span");
+      btn.className = "mm-fold-btn";
+      const isCollapsed = this.#collapsed[n.id] ?? n.isCollapsed ?? false;
+      // data-fold 给 CSS 用：展开态的「−」是纯装饰，只在悬停时露；折叠态的 N 是信息，常显。
+      btn.dataset.fold = isCollapsed ? "on" : "off";
+      if (isCollapsed) {
+        const count = countRevealable(this.#collapseInput(), n.id);
+        btn.textContent = `+${count}`;
+        btn.title = `展开（${count} 张）`;
+      } else {
+        btn.textContent = "−";
+        btn.title = "折叠";
+      }
+      btn.addEventListener("mousedown", (e) => {
+        // 避免焦点从正在编辑的 textarea 移走；提交交给 click 里的 finishEdit
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.#finishEdit("done");
+        this.#callbacks.onToggleFold?.(n.id);
+      });
+      el.append(btn);
+    }
+
+    // 连线圆点：拖到另一张卡片 = 建一条关系线（不改变父子层级）
+    const linkHandle = document.createElement("span");
+    linkHandle.className = "mm-link-handle";
+    linkHandle.title = "拖到另一张卡片，建立关系线";
+    el.append(linkHandle);
+
+    return el;
+  }
+
+  #renderLinks(map: MapDoc): void {
+    this.linkLayer.innerHTML = "";
+    this.labelLayer.innerHTML = "";
+    this.#linkEls = [];
+    this.#linksByNode = new Map();
+
+    // 关系线箭头（缩放时一起缩放，所以用 userSpaceOnUse）
+    const defs = document.createElementNS(SVG_NS, "defs");
+    const marker = document.createElementNS(SVG_NS, "marker");
+    marker.setAttribute("id", "mm-relation-arrow");
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "10");
+    marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "8");
+    marker.setAttribute("markerHeight", "8");
+    marker.setAttribute("markerUnits", "userSpaceOnUse");
+    marker.setAttribute("orient", "auto-start-reverse");
+    const head = document.createElementNS(SVG_NS, "path");
+    head.setAttribute("d", "M0 0 L10 5 L0 10 z");
+    head.setAttribute("class", "mm-arrow-head");
+    marker.append(head);
+    defs.append(marker);
+    this.linkLayer.append(defs);
+
+    for (const link of map.links) {
+      const a = this.#nodeBoxes.get(link.from);
+      const b = this.#nodeBoxes.get(link.to);
+      if (!a || !b) continue;
+
+      const d = linkPathD(a, b);
+      const relation = link.kind === "relation";
+
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("class", relation ? "mm-link mm-link-relation" : "mm-link");
+      if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+      else if (this.#nodeEls.get(link.from)?.classList.contains("lv0")) {
+        const branch = this.#nodeEls.get(link.to)?.dataset.branch;
+        if (branch !== undefined) path.classList.add(`mm-link-branch-${branch}`);
+      }
+      this.linkLayer.append(path);
+
+      // 加宽的透明命中区：线很细，不这样基本点不中
+      const hit = document.createElementNS(SVG_NS, "path");
+      hit.setAttribute("d", d);
+      hit.setAttribute("class", "mm-link-hit");
+      hit.dataset.from = link.from;
+      hit.dataset.to = link.to;
+      const title = document.createElementNS(SVG_NS, "title");
+      title.textContent = link.label ? `连线：${link.label}（右键编辑）` : "右键编辑标签 / 删除连线";
+      hit.append(title);
+      this.linkLayer.append(hit);
+
+      let label: SVGTextElement | null = null;
+      if (link.label) {
+        const placement = labelPlacement(a, b, 16);
+        label = document.createElementNS(SVG_NS, "text");
+        label.setAttribute("class", relation ? "mm-link-label mm-link-label-relation" : "mm-link-label");
+        label.setAttribute("x", String(placement.x));
+        label.setAttribute("y", String(placement.y));
+        label.setAttribute("text-anchor", "middle");
+        label.setAttribute(
+          "transform",
+          `rotate(${placement.angle.toFixed(2)} ${placement.x} ${placement.y})`,
+        );
+        label.textContent = link.label;
+
+        const masked =
+          this.#mask !== null &&
+          (!(this.#mask.get(link.from) ?? true) || !(this.#mask.get(link.to) ?? true));
+        if (masked) label.classList.add("masked");
+        this.labelLayer.append(label);
+      }
+
+      const entry: LinkEls = { from: link.from, to: link.to, path, hit, label, d };
+      this.#linkEls.push(entry);
+      for (const id of [link.from, link.to]) {
+        const list = this.#linksByNode.get(id);
+        if (list) list.push(entry);
+        else this.#linksByNode.set(id, [entry]);
+      }
+    }
+  }
+
+  /** 网格与线宽只跟最终缩放走，避免手势期间每帧重绘 */
+  #applyZoomPaint(): void {
+    const z = this.#zoom;
+    this.canvas.style.backgroundSize = `${120 * z}px ${120 * z}px, ${24 * z}px ${24 * z}px`;
+    this.linkLayer.style.setProperty("--z-inv", String(1 / z));
+  }
+
+  #beginZoomGesture(): void {
+    this.#zooming = true;
+    this.canvas.classList.add("zooming");
+    if (this.#zoomSettleTimer !== null) {
+      window.clearTimeout(this.#zoomSettleTimer);
+      this.#zoomSettleTimer = null;
+    }
+  }
+
+  /** 停手 160ms 后落到最终缩放；连续滚动会不断续期 */
+  #scheduleZoomSettle(): void {
+    if (this.#zoomSettleTimer !== null) window.clearTimeout(this.#zoomSettleTimer);
+    this.#zoomSettleTimer = window.setTimeout(() => {
+      this.#zoomSettleTimer = null;
+      this.#zooming = false;
+      this.canvas.classList.remove("zooming");
+      this.#applyZoomPaint();
+    }, 160);
+  }
+
+  /** 应用画布空间、缩放、平移 */
+  #applySpace(): void {
+    const box = this.#contentBox();
+    const vp = this.#viewport();
+    this.#space = computeSpace(box, vp, this.#zoom, this.#space);
+
+    const { width, height, offsetX, offsetY } = this.#space;
+    const z = this.#zoom;
+
+    this.canvas.style.width = `${width * z}px`;
+    this.canvas.style.height = `${height * z}px`;
+    // 网格与线宽会触发重绘：手势期间先不动，由 #scheduleZoomSettle 停手后补上。
+    if (!this.#zooming) this.#applyZoomPaint();
+
+    // ★ 三张内容层只包住内容本身，不再按「视口 / 最小缩放」铺一张几千像素的包络：
+    //   合成层越大，缩放换倍率时要重栅格的范围越大；栅格稍慢，合成器就会把
+    //   上一档缩放的旧内容多留一帧（快速缩放时的残影）。
+    //   层内坐标以 (originX, originY) 为原点，节点位置写入时要减掉它。
+    let originX = 0;
+    let originY = 0;
+    let envW = DEFAULT_SPACE_W;
+    let envH = DEFAULT_SPACE_H;
+    if (box) {
+      originX = Math.floor(box.minX - CONTENT_PADDING);
+      originY = Math.floor(box.minY - CONTENT_PADDING);
+      envW = Math.max(1, Math.ceil(box.maxX + CONTENT_PADDING) - originX);
+      envH = Math.max(1, Math.ceil(box.maxY + CONTENT_PADDING) - originY);
+    }
+
+    const prevOrigin = this.#layerOrigin;
+    const originChanged = prevOrigin.x !== originX || prevOrigin.y !== originY;
+    this.#layerOrigin = { x: originX, y: originY };
+
+    // 层原点随内容包围盒变化（拖卡、增删卡），已有卡片的层内坐标要整体挪过去。
+    // 用 #nodeBoxes 而不是 map 里的坐标：拖动中的卡片只有缓存在更新。
+    if (originChanged) {
+      for (const [id, b] of this.#nodeBoxes) {
+        const el = this.#nodeEls.get(id);
+        if (!el) continue;
+        el.style.left = `${b.x - originX}px`;
+        el.style.top = `${b.y - originY}px`;
+      }
+    }
+
+    const transform = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
+
+    for (const layer of [this.linkLayer, this.labelLayer]) {
+      if (layer.style.left !== `${originX}px`) layer.style.left = `${originX}px`;
+      if (layer.style.top !== `${originY}px`) layer.style.top = `${originY}px`;
+      const vb = `${originX} ${originY} ${envW} ${envH}`;
+      if (layer.getAttribute("viewBox") !== vb) layer.setAttribute("viewBox", vb);
+      if (layer.style.width !== `${envW}px`) layer.style.width = `${envW}px`;
+      if (layer.style.height !== `${envH}px`) layer.style.height = `${envH}px`;
+      layer.style.transform = transform;
+    }
+    // 线宽用 viewBox 缩放时是屏幕像素不随缩放变；改成 CSS transform 后
+    // 线的粗细也会被放大，这里反向补偿，保持 1.6 / 1.9 / 14 屏幕像素。
+    // （同样等手势结束再写，见 #applyZoomPaint）
+
+    // ★ 节点层必须有显式尺寸（逻辑尺寸，不含缩放——transform 自己会缩放）：
+    //   绝对定位容器没有宽高时，子卡片的 shrink-to-fit 用 0 作为可用宽度，
+    //   结果文字被挤成一列竖排（实际踩过的 bug：卡片变成细条）。
+    if (this.nodeLayer.style.left !== `${originX}px`) this.nodeLayer.style.left = `${originX}px`;
+    if (this.nodeLayer.style.top !== `${originY}px`) this.nodeLayer.style.top = `${originY}px`;
+    if (this.nodeLayer.style.width !== `${envW}px`) this.nodeLayer.style.width = `${envW}px`;
+    if (this.nodeLayer.style.height !== `${envH}px`) this.nodeLayer.style.height = `${envH}px`;
+    this.nodeLayer.style.transform = transform;
+  }
+
+  /**
+   * 内容包围盒
+   *
+   * ★ 只读缓存的 #nodeBoxes，一个 DOM 尺寸都不量。
+   *   这是「每次缩放、每次落库都要走」的热路径：旧实现按卡片逐个读 offsetWidth/offsetHeight，
+   *   第一下就把前面所有样式写入引发的重排提前拉平（实测 65 张卡 = 130 次读取 / 2.3 ms 一次滚轮），
+   *   缩放因此比拖卡还卡。
+   *   尺寸在 #renderNodes 插入 DOM 后量过一次即可：改文字、增删卡、折叠都会触发整层重绘，
+   *   拖卡与整理只挪 x/y（#syncPositions / #handlePointer 就地更新 box.x/box.y），缓存不会陈旧。
+   */
+  #contentBox(): ContentBox | null {
+    return computeContentBox([...this.#nodeBoxes.values()]);
+  }
+
+  #viewport(): Viewport {
+    return { width: this.wrap.clientWidth, height: this.wrap.clientHeight };
+  }
+
+  /** 滚动到让某点居中；负值用负 margin 补偿（原版 placeView 的做法） */
+  #applyScroll(left: number, top: number): void {
+    this.canvas.style.marginLeft = `${Math.max(0, -left)}px`;
+    this.canvas.style.marginTop = `${Math.max(0, -top)}px`;
+    this.wrap.scrollLeft = Math.max(0, left);
+    this.wrap.scrollTop = Math.max(0, top);
+  }
+
+  #scrollIntoCenter(box: ContentBox | null): void {
+    if (!box) {
+      this.#applyScroll(0, 0);
+      return;
+    }
+    const cx = (box.minX + box.maxX) / 2;
+    const cy = (box.minY + box.maxY) / 2;
+    const vp = this.#viewport();
+    const z = this.#zoom;
+
+    // ★ 必须用「含 setZoom 后重新计算的 space」。
+    //   缩放变了 → space 的 offset 也变，用旧 space 算出来的滚动位置会让内容偏出视口。
+    const space = this.#space;
+
+    // 内容中心在画布坐标里的位置
+    const contentPx = (cx + space.offsetX) * z;
+    const contentPy = (cy + space.offsetY) * z;
+
+    // 让内容中心落在视口中心；scroll 不能为负，交给 applyScroll 用负 margin 补偿
+    const left = contentPx - vp.width / 2;
+    const top = contentPy - vp.height / 2;
+    this.#applyScroll(left, top);
+  }
+
+  // ─────────────────────────── 内联编辑 ───────────────────────────
+
+  #beginEdit(state: EditState): void {
+    this.#edit = state;
+    const hint = document.createElement("span");
+    hint.className = "mm-node-edit-hint";
+    hint.textContent = "Enter 同级 · Tab 子级 · Shift+Tab 外移 · Esc 取消";
+    state.el.append(hint);
+    state.el.append(this.#createEditActions());
+
+    state.textarea.focus({ preventScroll: true });
+    this.#resizeEditor(state.textarea);
+  }
+
+  /** 手机端：没有 Enter / Tab，编辑时给三个可点按钮 */
+  #createEditActions(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "mm-node-edit-actions";
+    row.setAttribute("role", "toolbar");
+    row.setAttribute("aria-label", "编辑操作");
+
+    const buttons: Array<[InlineEditAction, string]> = [
+      ["done", "完成"],
+      ["sibling", "同级"],
+      ["child", "子级"],
+    ];
+    for (const [action, label] of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.action = action;
+      btn.textContent = label;
+      row.append(btn);
+    }
+
+    // pointerdown 就执行：防止 textarea 先失焦提交，导致按钮点了个寂寞
+    row.addEventListener("pointerdown", (e) => {
+      const btn = (e.target as Element).closest<HTMLButtonElement>("[data-action]");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.#finishEdit(btn.dataset.action as InlineEditAction);
+    });
+
+    return row;
+  }
+
+  #createEditor(placeholder: string): HTMLTextAreaElement {
+    const ta = document.createElement("textarea");
+    ta.className = "mm-node-editor";
+    ta.rows = 1;
+    ta.placeholder = placeholder;
+    ta.spellcheck = false;
+
+    ta.addEventListener("keydown", (e) => this.#onEditorKeyDown(e));
+    ta.addEventListener("input", () => this.#resizeEditor(ta));
+    ta.addEventListener("blur", () => {
+      if (this.#edit?.textarea === ta) this.#finishEdit("done");
+    });
+
+    return ta;
+  }
+
+  #resizeEditor(ta: HTMLTextAreaElement): void {
+    ta.style.height = "auto";
+    ta.style.height = `${Math.max(20, ta.scrollHeight)}px`;
+  }
+
+  #onEditorKeyDown(e: KeyboardEvent): void {
+    // 中文输入法组字期间的 Enter / Esc 属于输入法，不能当作节点操作
+    if (e.isComposing || e.keyCode === 229) return;
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      this.#cancelEdit();
+      return;
+    }
+    if (e.key === "Enter" && e.shiftKey) return; // 换行
+
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      this.#finishEdit(e.ctrlKey || e.metaKey ? "done" : "sibling");
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      this.#finishEdit(e.shiftKey ? "outdent" : "child");
+    }
+  }
+
+  #finishEdit(action: InlineEditAction): void {
+    const st = this.#edit;
+    if (!st) return;
+
+    const text = st.textarea.value;
+    this.#edit = null;
+    this.#removeEditorDom(st);
+
+    // 新卡片没有内容 = 直接取消，不写 DB、不产生撤销记录
+    if (st.nodeId == null && !text.trim()) return;
+
+    const next = this.#callbacks.onInlineEditCommit?.({
+      nodeId: st.nodeId,
+      text,
+      x: st.x,
+      y: st.y,
+      parentId: st.parentId,
+      action,
+    });
+    if (!next) return;
+
+    if (next.nodeId) this.startEditNode(next.nodeId);
+    else this.startNewNode(next.x, next.y, next.parentId);
+  }
+
+  #cancelEdit(): void {
+    const st = this.#edit;
+    if (!st) return;
+    this.#edit = null;
+    this.#removeEditorDom(st);
+  }
+
+  #removeEditorDom(st: EditState): void {
+    st.textarea.remove();
+    st.el.querySelector(".mm-node-edit-hint")?.remove();
+    st.el.querySelector(".mm-node-edit-actions")?.remove();
+    st.el.classList.remove("editing");
+    if (st.ghost) st.el.remove();
+  }
+
+  // ─────────────────────────── 交互 ───────────────────────────
+
+  #screenToContent(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.wrap.getBoundingClientRect();
+    return screenToContent(clientX, clientY, rect, this.#idealScroll(), this.#space, this.#zoom);
+  }
+
+  /** 有符号滚动位置：负值部分由画布的负 margin 补偿 */
+  #idealScroll(): { left: number; top: number } {
+    return {
+      left: this.wrap.scrollLeft - (parseFloat(this.canvas.style.marginLeft) || 0),
+      top: this.wrap.scrollTop - (parseFloat(this.canvas.style.marginTop) || 0),
+    };
+  }
+
+  /** 围绕锚点缩放；不重建 DOM，内联编辑和悬停状态都不受影响 */
+  #zoomAt(zoom: number, clientX?: number, clientY?: number): void {
+    const z0 = this.#zoom;
+    const z = clampZoom(zoom);
+    if (Math.abs(z - z0) < 1e-6) return;
+
+    const vp = this.#viewport();
+    if (vp.width <= 0 || vp.height <= 0) {
+      this.#zoom = z;
+      this.#callbacks.onZoomChange?.(z);
+      return;
+    }
+
+    const rect = this.wrap.getBoundingClientRect();
+    const ax =
+      clientX === undefined ? vp.width / 2 : Math.max(0, Math.min(vp.width, clientX - rect.left));
+    const ay =
+      clientY === undefined ? vp.height / 2 : Math.max(0, Math.min(vp.height, clientY - rect.top));
+    const focus = this.#screenToContent(rect.left + ax, rect.top + ay);
+
+    this.#zoom = z;
+    this.#beginZoomGesture();
+    this.#applySpace();
+
+    const pos = scrollToAnchor(focus.x, focus.y, this.#space, z, ax, ay);
+    this.#applyScroll(pos.left, pos.top);
+    this.#scheduleZoomSettle();
+    this.#callbacks.onZoomChange?.(z);
+  }
+
+  // ─────────────────────────── 连线交互 ───────────────────────────
+
+  /** 重绘后把拖线 / 批量连线的高亮补回来 */
+  #applyLinkClasses(): void {
+    if (this.#linkDrag) {
+      this.#nodeEls.get(this.#linkDrag.from)?.classList.add("link-source");
+      if (this.#linkDrag.hoverId) {
+        this.#nodeEls.get(this.#linkDrag.hoverId)?.classList.add("link-hover");
+      }
+    }
+    if (this.#chainSource) {
+      this.#nodeEls.get(this.#chainSource)?.classList.add("ctrl-root");
+      for (const id of this.#chainTargets) this.#nodeEls.get(id)?.classList.add("ctrl-add");
+    }
+  }
+
+  /** 指针下面的卡片（连线目标） */
+  #nodeAtPoint(clientX: number, clientY: number): string | null {
+    for (const el of document.elementsFromPoint(clientX, clientY)) {
+      if (!(el instanceof Element)) continue;
+      const nodeEl = el.closest(".mm-node");
+      if (!(nodeEl instanceof HTMLElement)) continue;
+      if (nodeEl.classList.contains("ghost") || nodeEl.classList.contains("editing")) continue;
+      return nodeEl.dataset.id ?? null;
+    }
+    return null;
+  }
+
+  #startLinkDrag(from: string, clientX: number, clientY: number): void {
+    if (this.#reviewMode) return;
+    this.#finishEdit("done");
+
+    const a = this.#nodeBoxes.get(from);
+    if (!a) return;
+
+    this.#cancelLinkDrag();
+
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("class", "mm-link mm-link-relation mm-link-temp");
+    path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+    this.linkLayer.append(path);
+
+    this.#linkDrag = { from, path, hoverId: null };
+    this.canvas.classList.add("linking");
+    this.#nodeEls.get(from)?.classList.add("link-source");
+    this.#updateLinkDrag(clientX, clientY);
+  }
+
+  #updateLinkDrag(clientX: number, clientY: number): void {
+    const drag = this.#linkDrag;
+    if (!drag) return;
+    const a = this.#nodeBoxes.get(drag.from);
+    if (!a) return;
+
+    const p = this.#screenToContent(clientX, clientY);
+    drag.path.setAttribute("d", linkPathD(a, { x: p.x, y: p.y, w: 1, h: 1 }));
+
+    const id = this.#nodeAtPoint(clientX, clientY);
+    const hoverId = id && id !== drag.from ? id : null;
+    if (hoverId !== drag.hoverId) {
+      if (drag.hoverId) this.#nodeEls.get(drag.hoverId)?.classList.remove("link-hover");
+      if (hoverId) this.#nodeEls.get(hoverId)?.classList.add("link-hover");
+      drag.hoverId = hoverId;
+    }
+  }
+
+  #finishLinkDrag(clientX: number, clientY: number): void {
+    const drag = this.#linkDrag;
+    if (!drag) return;
+    const from = drag.from;
+    const to = this.#nodeAtPoint(clientX, clientY);
+    this.#cancelLinkDrag();
+    if (to && to !== from) this.#callbacks.onCreateLinks?.(from, [to]);
+  }
+
+  #clearLinkHover(): void {
+    for (const el of this.#nodeEls.values()) el.classList.remove("link-hover");
+  }
+
+  #cancelLinkDrag(): void {
+    const drag = this.#linkDrag;
+    this.#linkDrag = null;
+    this.canvas.classList.remove("linking");
+    this.#clearLinkHover();
+    if (!drag) return;
+    drag.path.remove();
+    this.#nodeEls.get(drag.from)?.classList.remove("link-source");
+  }
+
+  #endPan(): void {
+    if (!this.#pan) return;
+    this.#pan = null;
+    this.canvas.classList.remove("panning");
+  }
+
+  /** Ctrl + 点击：第一次点是起点，之后每次点一个目标 */
+  #toggleChainNode(id: string): void {
+    if (this.#reviewMode) return;
+
+    if (this.#chainSource === null) {
+      this.#chainSource = id;
+      this.#nodeEls.get(id)?.classList.add("ctrl-root");
+    } else if (this.#chainSource === id) {
+      this.#cancelChain();
+      return;
+    } else if (this.#chainTargets.has(id)) {
+      this.#chainTargets.delete(id);
+      this.#nodeEls.get(id)?.classList.remove("ctrl-add");
+    } else {
+      this.#chainTargets.add(id);
+      this.#nodeEls.get(id)?.classList.add("ctrl-add");
+    }
+
+    this.#updateChainHint();
+  }
+
+  #updateChainHint(): void {
+    if (!this.#chainSource) {
+      this.#chainHint.classList.remove("show");
+      this.#chainHint.textContent = "";
+      return;
+    }
+    const src = this.#map.nodes.find((n) => n.id === this.#chainSource);
+    if (!src) {
+      this.#cancelChain();
+      return;
+    }
+    const name = src.text.trim() ? src.text.trim().slice(0, 18) : "（空）";
+    this.#chainHint.textContent =
+      `关系线：${name} → ${this.#chainTargets.size} 个目标` +
+      ` · 松开 Ctrl 完成 · Esc 取消`;
+    this.#chainHint.classList.add("show");
+  }
+
+  #commitChain(): void {
+    if (!this.#chainSource) return;
+    const from = this.#chainSource;
+    const targets = [...this.#chainTargets];
+    this.#cancelChain();
+    if (targets.length > 0) this.#callbacks.onCreateLinks?.(from, targets);
+  }
+
+  #cancelChain(): void {
+    if (this.#chainSource) {
+      this.#nodeEls.get(this.#chainSource)?.classList.remove("ctrl-root");
+    }
+    for (const id of this.#chainTargets) {
+      this.#nodeEls.get(id)?.classList.remove("ctrl-add");
+    }
+    this.#chainSource = null;
+    this.#chainTargets.clear();
+    this.#chainHint.classList.remove("show");
+    this.#chainHint.textContent = "";
+  }
+
+  // ─────────────────────────── 触摸手势 ───────────────────────────
+
+  /**
+   * 触屏单独一套事件，不改成 Pointer Events：
+   * 桌面端的 hover / 右键 / 滚轮都要原样保留，触摸端只需要把
+   * 「原生滚动 vs 自定义手势」的冲突关在这几个监听里。
+   *
+   * 画布上的触摸一律 preventDefault，浏览器就不会再补发鼠标事件；
+   * 输入框和卡片上的按钮直接放行，键盘和 click 交给浏览器。
+   */
+  #bindTouchEvents(): void {
+    this.wrap.addEventListener("touchstart", (e) => this.#onTouchStart(e), { passive: false });
+    this.wrap.addEventListener("touchmove", (e) => this.#onTouchMove(e), { passive: false });
+    this.wrap.addEventListener("touchend", (e) => this.#onTouchEnd(e), { passive: false });
+    this.wrap.addEventListener("touchcancel", () => this.#cancelTouch(), { passive: true });
+  }
+
+  #onTouchStart(e: TouchEvent): void {
+    if (e.touches.length >= 2) {
+      this.#beginPinch(e);
+      return;
+    }
+    if (e.touches.length !== 1) return;
+
+    const t = e.touches.item(0);
+    const target = e.target as Element | null;
+    if (!t || !target) return;
+
+    // 输入框 / 卡片上的按钮：让浏览器自己处理焦点和 click
+    if (target.closest(".mm-node-editor, .mm-node-edit-actions, input, textarea, select")) return;
+    if (target.closest(".mm-fold-btn, .mm-node-detail-toggle")) return;
+
+    // 连线：长按弹标签 / 删除菜单（鼠标是右键）
+    const linkHit = target.closest(".mm-link-hit") as SVGPathElement | null;
+    if (linkHit?.dataset.from && linkHit.dataset.to) {
+      e.preventDefault();
+      const link = { from: linkHit.dataset.from, to: linkHit.dataset.to };
+      const st: TouchState = {
+        startX: t.clientX,
+        startY: t.clientY,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        kind: "link-hit",
+        id: null,
+        link,
+        moved: false,
+        longPressed: false,
+        timer: null,
+      };
+      st.timer = setTimeout(() => {
+        if (this.#touch !== st || st.moved) return;
+        st.longPressed = true;
+        st.timer = null;
+        this.#callbacks.onLinkContextMenu?.(link.from, link.to, st.clientX, st.clientY);
+      }, TOUCH_LONG_PRESS);
+      this.#touch = st;
+      return;
+    }
+
+    const nodeEl = target.closest(".mm-node") as HTMLElement | null;
+    if (nodeEl && !nodeEl.classList.contains("ghost")) {
+      if (nodeEl.classList.contains("editing")) {
+        nodeEl.querySelector<HTMLTextAreaElement>(".mm-node-editor")?.focus({ preventScroll: true });
+        return;
+      }
+
+      e.preventDefault();
+      const id = nodeEl.dataset.id;
+      if (!id) return;
+
+      // 点到别的卡片：先提交当前编辑
+      if (this.#edit) this.#finishEdit("done");
+
+      // 圆点：拖出关系线
+      if (target.closest(".mm-link-handle")) {
+        this.#startLinkDrag(id, t.clientX, t.clientY);
+        this.#touch = {
+          startX: t.clientX,
+          startY: t.clientY,
+          clientX: t.clientX,
+          clientY: t.clientY,
+          kind: "link",
+          id,
+          link: null,
+          moved: false,
+          longPressed: false,
+          timer: null,
+        };
+        return;
+      }
+
+      const node = this.#map.nodes.find((x) => x.id === id);
+      if (!node) return;
+
+      this.#drag = {
+        id,
+        startX: t.clientX,
+        startY: t.clientY,
+        origX: node.x,
+        origY: node.y,
+        moved: false,
+      };
+
+      if (this.#selectedId !== id) {
+        this.#selectedId = id;
+        this.#callbacks.onSelectNode?.(id);
+      }
+
+      const st = {
+        startX: t.clientX,
+        startY: t.clientY,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        kind: "drag" as const,
+        id,
+        link: null,
+        moved: false,
+        longPressed: false,
+        timer: null as ReturnType<typeof setTimeout> | null,
+      };
+      // 长按：遮住的卡 = 揭示整支；其余 = 节点菜单（代替右键）
+      st.timer = setTimeout(() => {
+        if (this.#touch !== st || st.moved) return;
+        st.longPressed = true;
+        st.timer = null;
+        const el = this.#nodeEls.get(id);
+        if (this.#edit) return;
+        this.#drag = null;
+        if (el?.classList.contains("masked")) {
+          this.#callbacks.onRevealBranch?.(id);
+          return;
+        }
+        this.#callbacks.onNodeContextMenu?.(id, st.clientX, st.clientY);
+      }, TOUCH_LONG_PRESS);
+      this.#touch = st;
+      return;
+    }
+
+    // 空白：单指平移；双击判定放到 touchend
+    if (this.#edit) this.#finishEdit("done");
+    e.preventDefault();
+    const ideal = this.#idealScroll();
+    this.#pan = {
+      startX: t.clientX,
+      startY: t.clientY,
+      idealX: ideal.left,
+      idealY: ideal.top,
+    };
+    this.canvas.classList.add("panning");
+    this.#touch = {
+      startX: t.clientX,
+      startY: t.clientY,
+      clientX: t.clientX,
+      clientY: t.clientY,
+      kind: "blank",
+      id: null,
+      link: null,
+      moved: false,
+      longPressed: false,
+      timer: null,
+    };
+  }
+
+  #beginPinch(e: TouchEvent): void {
+    e.preventDefault();
+    const st = this.#touch;
+    if (st?.timer) clearTimeout(st.timer);
+    this.#touch = null;
+
+    // 单指拖卡途中按下第二根手指：先把当前位置落库，再切捏合
+    const drag = this.#drag;
+    if (drag?.moved) {
+      const el = this.#nodeEls.get(drag.id);
+      if (el) {
+        this.#callbacks.onNodeMoved?.(
+          drag.id,
+          (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
+          (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
+        );
+      }
+    }
+    this.#drag = null;
+    this.#endPan();
+    this.#cancelLinkDrag();
+
+    const a = e.touches.item(0);
+    const b = e.touches.item(1);
+    if (!a || !b) return;
+    this.#pinch = {
+      d0: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
+      z0: this.#zoom,
+    };
+  }
+
+  #onTouchMove(e: TouchEvent): void {
+    if (this.#pinch) {
+      if (e.touches.length < 2) {
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      const a = e.touches.item(0);
+      const b = e.touches.item(1);
+      if (!a || !b) return;
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const z = clampZoom((this.#pinch.z0 * d) / this.#pinch.d0);
+      if (Math.abs(z - this.#zoom) > 1e-6) {
+        this.#zoomAt(z, (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      }
+      return;
+    }
+
+    const st = this.#touch;
+    if (!st || e.touches.length !== 1) return;
+    const t = e.touches.item(0);
+    if (!t) return;
+    e.preventDefault();
+    st.clientX = t.clientX;
+    st.clientY = t.clientY;
+
+    // 长按已经用掉这次触摸：之后怎么滑都不算拖卡（旧版踩过的坑）
+    if (st.longPressed) return;
+
+    if (!st.moved && Math.hypot(t.clientX - st.startX, t.clientY - st.startY) > TOUCH_SLOP) {
+      st.moved = true;
+      if (st.timer) {
+        clearTimeout(st.timer);
+        st.timer = null;
+      }
+    }
+    if (!st.moved) return;
+
+    if (st.kind === "blank") {
+      if (!this.#pan) return;
+      this.#applyScroll(
+        this.#pan.idealX - (t.clientX - this.#pan.startX),
+        this.#pan.idealY - (t.clientY - this.#pan.startY),
+      );
+      return;
+    }
+    if (st.kind === "link") {
+      if (this.#linkDrag) this.#updateLinkDrag(t.clientX, t.clientY);
+      return;
+    }
+    if (st.kind === "drag") this.#schedulePointer(t.clientX, t.clientY);
+  }
+
+  #onTouchEnd(e: TouchEvent): void {
+    if (this.#pinch) {
+      e.preventDefault();
+      if (e.touches.length === 0) this.#pinch = null;
+      return;
+    }
+
+    const st = this.#touch;
+    if (!st) return;
+    e.preventDefault();
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    const t = e.changedTouches.item(0);
+    if (!t) {
+      this.#cancelTouch();
+      return;
+    }
+    this.#touch = null;
+
+    if (st.kind === "link") {
+      this.#finishLinkDrag(t.clientX, t.clientY);
+      return;
+    }
+    if (st.kind === "link-hit") return;
+    if (st.kind === "blank") {
+      this.#endPan();
+      if (!st.moved && !st.longPressed) this.#handleTouchTap(t.clientX, t.clientY, "blank", null);
+      return;
+    }
+
+    // 拖卡收尾：把还压在帧里的最后一步先画掉
+    this.#flushPointer(t.clientX, t.clientY);
+    const drag = this.#drag;
+    this.#drag = null;
+    if (st.longPressed || !drag) return;
+
+    if (!drag.moved) {
+      const el = this.#nodeEls.get(drag.id);
+      if (el?.classList.contains("masked")) {
+        this.#callbacks.onRevealNode?.(drag.id);
+        return;
+      }
+      this.#handleTouchTap(t.clientX, t.clientY, "node", drag.id);
+      return;
+    }
+
+    const el = this.#nodeEls.get(drag.id);
+    if (!el) return;
+    this.#callbacks.onNodeMoved?.(
+      drag.id,
+      (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
+      (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
+    );
+  }
+
+  /** 手指没有 dblclick，自己数：320ms 内同位置再点一下 = 双击 */
+  #handleTouchTap(x: number, y: number, kind: "node" | "blank", id: string | null): void {
+    const now = performance.now();
+    const prev = this.#lastTap;
+    const double =
+      prev !== null &&
+      now - prev.t <= DOUBLE_TAP_MS &&
+      prev.kind === kind &&
+      prev.id === id &&
+      Math.hypot(x - prev.x, y - prev.y) <= DOUBLE_TAP_DIST;
+
+    if (!double) {
+      this.#lastTap = { t: now, x, y, kind, id };
+      return;
+    }
+    this.#lastTap = null;
+
+    if (kind === "node" && id) {
+      if (this.#reviewMode) return;
+      this.#callbacks.onEditNode?.(id);
+      return;
+    }
+    if (this.#reviewMode) return;
+
+    const p = this.#screenToContent(x, y);
+    this.#callbacks.onCreateNode?.(p.x - 40, p.y - 15);
+  }
+
+  #cancelTouch(): void {
+    const st = this.#touch;
+    if (st?.timer) clearTimeout(st.timer);
+    this.#touch = null;
+    this.#pinch = null;
+    this.#endPan();
+    this.#cancelLinkDrag();
+
+    const drag = this.#drag;
+    this.#drag = null;
+    if (!drag?.moved) return;
+    const el = this.#nodeEls.get(drag.id);
+    if (!el) return;
+    this.#callbacks.onNodeMoved?.(
+      drag.id,
+      (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
+      (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
+    );
+  }
+
+  #bindEvents(): void {
+    // 右键节点 = 弹出菜单
+    this.nodeLayer.addEventListener("contextmenu", (e) => {
+      const target = e.target as HTMLElement;
+      const nodeEl = target.closest(".mm-node") as HTMLElement | null;
+      if (!nodeEl) return;
+      e.preventDefault();
+      if (nodeEl.classList.contains("ghost")) return;
+      const id = nodeEl.dataset.id!;
+      // 右键时也选中，避免菜单操作作用在别的节点上
+      if (this.#selectedId !== id) {
+        this.#selectedId = id;
+        this.#callbacks.onSelectNode?.(id);
+      }
+      this.#callbacks.onNodeContextMenu?.(id, e.clientX, e.clientY);
+    });
+
+    // 右键连线 = 标签 / 删除
+    this.linkLayer.addEventListener("contextmenu", (e) => {
+      if (this.#reviewMode) return;
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const hit = target.closest(".mm-link-hit");
+      if (!(hit instanceof SVGPathElement)) return;
+      e.preventDefault();
+      const from = hit.dataset.from;
+      const to = hit.dataset.to;
+      if (from && to) this.#callbacks.onLinkContextMenu?.(from, to, e.clientX, e.clientY);
+    });
+
+    // 双击空白 = 新建节点；双击卡片 = 原地编辑
+    // ★ 必须挂在 canvas 上：nodeLayer 是 pointer-events:none，空白处根本收不到事件。
+    this.canvas.addEventListener("dblclick", (e) => {
+      if (this.#reviewMode) return;
+      const target = e.target as HTMLElement;
+      if (
+        target.closest(
+          ".mm-node-editor, .mm-node-detail-toggle, .mm-fold-btn, .mm-link-handle",
+        )
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) return; // Ctrl 连点不是双击编辑
+      if (target.closest(".mm-link-hit")) return; // 双击连线不该顺手建卡
+
+      const nodeEl = target.closest(".mm-node") as HTMLElement | null;
+      if (nodeEl) {
+        if (
+          nodeEl.classList.contains("ghost") ||
+          nodeEl.classList.contains("editing") ||
+          nodeEl.classList.contains("masked")
+        ) {
+          return;
+        }
+        this.#callbacks.onEditNode?.(nodeEl.dataset.id!);
+        return;
+      }
+      const p = this.#screenToContent(e.clientX, e.clientY);
+      this.#callbacks.onCreateNode?.(p.x - 40, p.y - 15);
+    });
+
+    // 空白处按住拖动 = 平移画布（与旧版一致）
+    this.canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const target = e.target as Element;
+      if (target.closest(".mm-node, .mm-link-hit")) return;
+
+      if (this.#edit) this.#finishEdit("done");
+      e.preventDefault();
+      const ideal = this.#idealScroll();
+      this.#pan = {
+        startX: e.clientX,
+        startY: e.clientY,
+        idealX: ideal.left,
+        idealY: ideal.top,
+      };
+      this.canvas.classList.add("panning");
+    });
+
+    // 鼠标按下 = 开始拖卡
+    this.nodeLayer.addEventListener("mousedown", (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest(".mm-node-editor")) return; // 编辑框里自己处理光标
+      // 编辑操作行 / 折叠 / 答案按钮自己处理
+      if (target.closest(".mm-node-edit-actions, .mm-fold-btn, .mm-node-detail-toggle")) return;
+
+      let nodeEl = target.closest(".mm-node") as HTMLElement | null;
+      if (!nodeEl || nodeEl.classList.contains("ghost")) return;
+
+      const id = nodeEl.dataset.id;
+      if (!id) return;
+
+      // 点在正在编辑的卡片留白上：保持编辑，不开始拖动
+      if (nodeEl.classList.contains("editing")) {
+        nodeEl.querySelector<HTMLTextAreaElement>(".mm-node-editor")?.focus({ preventScroll: true });
+        return;
+      }
+
+      // 点到别的卡片：先提交当前编辑；mousedown 的 preventDefault 会吃掉 blur
+      if (this.#edit) {
+        this.#finishEdit("done");
+        const fresh = this.#nodeEls.get(id);
+        if (!fresh) return;
+        nodeEl = fresh;
+      }
+
+      // 圆点：拖出关系线
+      if (target.closest(".mm-link-handle")) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.#startLinkDrag(id, e.clientX, e.clientY);
+        return;
+      }
+
+      // Ctrl / ⌘ + 点击：批量关系线（第一下是起点，松开 Ctrl 提交）
+      if (!this.#reviewMode && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        this.#toggleChainNode(id);
+        return;
+      }
+
+      const node = this.#map.nodes.find((x) => x.id === id);
+      if (!node) return;
+
+      this.#drag = {
+        id,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: node.x,
+        origY: node.y,
+        moved: false,
+      };
+
+      // 选中
+      if (this.#selectedId !== id) {
+        this.#selectedId = id;
+        this.#callbacks.onSelectNode?.(id);
+      }
+
+      // 复习模式：被遮的卡片，长按 520ms = 揭示整支
+      if (nodeEl.classList.contains("masked")) {
+        this.#longPressed = false;
+        if (this.#longPressTimer) clearTimeout(this.#longPressTimer);
+        this.#longPressTimer = setTimeout(() => {
+          this.#longPressed = true;
+          this.#longPressTimer = null;
+          this.#callbacks.onRevealBranch?.(id);
+        }, 520);
+      }
+
+      e.preventDefault();
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      this.#schedulePointer(e.clientX, e.clientY);
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      // 把还压在帧里的最后一步先画掉，再按最终位置收尾
+      this.#flushPointer(e.clientX, e.clientY);
+
+      // 清掉长按计时器（没触发长按就是普通的点击/拖动）
+      if (this.#longPressTimer) {
+        clearTimeout(this.#longPressTimer);
+        this.#longPressTimer = null;
+      }
+
+      if (this.#pan) {
+        this.#endPan();
+        return;
+      }
+
+      if (this.#linkDrag) {
+        this.#finishLinkDrag(e.clientX, e.clientY);
+        this.#longPressed = false;
+        return;
+      }
+
+      if (!this.#drag) {
+        this.#longPressed = false;
+        return;
+      }
+      const { id, moved } = this.#drag;
+      this.#drag = null;
+
+      if (!moved) {
+        const el = this.#nodeEls.get(id);
+
+        // ① 遮字态下点击 = 揭示这一张（长按已经处理过整支，不再重复）
+        if (el?.classList.contains("masked")) {
+          if (!this.#longPressed) {
+            this.#callbacks.onRevealNode?.(id);
+          }
+          this.#longPressed = false;
+          return;
+        }
+
+        // ② 已揭示的卡片：再点一次不做跳转（两个模块彼此独立）
+        this.#longPressed = false;
+      }
+
+      if (!moved) return;
+
+      const el = this.#nodeEls.get(id);
+      if (!el) return;
+      const x = (parseFloat(el.style.left) || 0) + this.#layerOrigin.x;
+      const y = (parseFloat(el.style.top) || 0) + this.#layerOrigin.y;
+      this.#callbacks.onNodeMoved?.(id, x, y);
+      // 不在这里 render：DOM 和连线在拖动中已经更新，数据落库后的重绘会锚定视口，不会跳。
+    });
+
+    // Esc 取消拖线 / 批量连线（拦住主程序的「取消选中」，两者不要同时发生）
+    window.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (this.#linkDrag) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.#cancelLinkDrag();
+        return;
+      }
+      if (this.#chainSource) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.#cancelChain();
+      }
+    });
+
+    // 松开 Ctrl / ⌘ = 提交批量连线（一次撤销）
+    window.addEventListener("keyup", (e) => {
+      if ((e.key === "Control" || e.key === "Meta") && this.#chainSource) {
+        this.#commitChain();
+      }
+    });
+
+    window.addEventListener("blur", () => {
+      this.#endPan();
+      this.#cancelLinkDrag();
+      this.#commitChain();
+    });
+
+    // 滚轮 = 围绕光标缩放（与旧版一致，不需要按 Ctrl）
+    this.wrap.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.deltaY === 0) return;
+        e.preventDefault();
+        this.#scheduleZoom(e.deltaY < 0 ? 1.1 : 0.9, e.clientX, e.clientY);
+      },
+      { passive: false },
+    );
+  }
+
+  /** 把滚轮倍数累加成目标缩放，一帧应用一次 */
+  #scheduleZoom(factor: number, clientX: number, clientY: number): void {
+    this.#wheelZoom = clampZoom((this.#wheelZoom ?? this.#zoom) * factor);
+    this.#wheelAnchor = { x: clientX, y: clientY };
+    if (this.#wheelFrame !== null) return;
+
+    this.#wheelFrame = requestAnimationFrame(() => {
+      this.#wheelFrame = null;
+      const z = this.#wheelZoom;
+      const anchor = this.#wheelAnchor;
+      this.#wheelZoom = null;
+      this.#wheelAnchor = null;
+      if (z !== null) this.#zoomAt(z, anchor?.x, anchor?.y);
+    });
+  }
+
+  /** 滑块 / 适应窗口这类直接指定缩放的入口，要作废压在帧里的滚轮目标 */
+  #cancelWheelZoom(): void {
+    this.#wheelZoom = null;
+    this.#wheelAnchor = null;
+    if (this.#wheelFrame !== null) {
+      cancelAnimationFrame(this.#wheelFrame);
+      this.#wheelFrame = null;
+    }
+  }
+
+  /** 拖动节点时只重画与它相连的线（其余线的 d 一个字节都不用改） */
+  #redrawLinksOf(id: string): void {
+    for (const entry of this.#linksByNode.get(id) ?? []) this.#writeLink(entry);
+  }
+
+  /**
+   * 补「卡片尺寸变了但没人触发 render」的盲区：字号档只改 --fs-k，
+   * 卡片被 CSS 重排，连线还按旧 box 画，端点就漂出卡外（实测悬空断线）。
+   * 只改 w/h：卡片左上角锚定，尺寸变了 x/y 不动；拖卡与缩放都不会走到这里
+   * （一个只挪位置、一个走 transform，border-box 尺寸不变）。
+   */
+  #onCardResize(entries: ResizeObserverEntry[]): void {
+    for (const en of entries) {
+      const el = en.target as HTMLElement;
+      const id = el.dataset.id;
+      if (!id) continue;
+      const box = this.#nodeBoxes.get(id);
+      if (!box) continue;
+      const bb = en.borderBoxSize?.[0];
+      const w = Math.round(bb ? bb.inlineSize : el.offsetWidth);
+      const h = Math.round(bb ? bb.blockSize : el.offsetHeight);
+      // 切到笔记页签时整层 display:none，RO 会上报 0×0：跳过，别把缓存写死。
+      // 切回来时 RO 再报真实尺寸；若期间字号也改过，真实尺寸与缓存对得上号才会动。
+      if (w < 2 || h < 2) continue;
+      if (Math.abs(w - box.w) <= 1 && Math.abs(h - box.h) <= 1) continue;
+      box.w = w;
+      box.h = h;
+      this.#redrawLinksOf(id);
+    }
+  }
+
+  #writeLink(entry: LinkEls): void {
+    const a = this.#nodeBoxes.get(entry.from);
+    const b = this.#nodeBoxes.get(entry.to);
+    if (!a || !b) return;
+
+    const d = linkPathD(a, b);
+    if (d !== entry.d) {
+      entry.d = d;
+      entry.path.setAttribute("d", d);
+      entry.hit.setAttribute("d", d);
+    }
+
+    if (entry.label) {
+      const placement = labelPlacement(a, b, 16);
+      entry.label.setAttribute("x", String(placement.x));
+      entry.label.setAttribute("y", String(placement.y));
+      entry.label.setAttribute(
+        "transform",
+        `rotate(${placement.angle.toFixed(2)} ${placement.x} ${placement.y})`,
+      );
+    }
+  }
+
+  /**
+   * 合帧落地
+   *
+   * mousemove 只记录最后一个坐标，画面一帧更新一次：
+   * 卡片和相连的线必定在同一次提交里画出来，不存在谁比谁慢一帧。
+   */
+  #schedulePointer(x: number, y: number): void {
+    this.#pointer = { x, y };
+    if (this.#pointerFrame !== null) return;
+    this.#pointerFrame = requestAnimationFrame(() => {
+      this.#pointerFrame = null;
+      const p = this.#pointer;
+      if (p) this.#handlePointer(p.x, p.y);
+    });
+  }
+
+  /** 松手前把还压在帧里的那一步立刻画掉，否则最后一小段位移会丢 */
+  #flushPointer(x: number, y: number): void {
+    if (this.#pointerFrame === null) return;
+    cancelAnimationFrame(this.#pointerFrame);
+    this.#pointerFrame = null;
+    this.#handlePointer(x, y);
+  }
+
+  #handlePointer(clientX: number, clientY: number): void {
+    if (this.#pan) {
+      this.#applyScroll(
+        this.#pan.idealX - (clientX - this.#pan.startX),
+        this.#pan.idealY - (clientY - this.#pan.startY),
+      );
+      return;
+    }
+    if (this.#linkDrag) {
+      this.#updateLinkDrag(clientX, clientY);
+      return;
+    }
+    if (!this.#drag) return;
+    const dx = (clientX - this.#drag.startX) / this.#zoom;
+    const dy = (clientY - this.#drag.startY) / this.#zoom;
+
+    // 死区 4px，避免点击时误判为拖动
+    if (!this.#drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+
+    // 一旦真的开始拖动，取消长按判定（拖动 ≠ 长按）
+    if (this.#longPressTimer) {
+      clearTimeout(this.#longPressTimer);
+      this.#longPressTimer = null;
+    }
+
+    this.#drag.moved = true;
+
+    const el = this.#nodeEls.get(this.#drag.id);
+    if (!el) return;
+    // 坐标可以为负：画布是无限的，撞不到任何边界
+    const nx = Math.round(this.#drag.origX + dx);
+    const ny = Math.round(this.#drag.origY + dy);
+    const lx = nx - this.#layerOrigin.x;
+    const ly = ny - this.#layerOrigin.y;
+    if (el.style.left === `${lx}px` && el.style.top === `${ly}px`) return;
+    el.style.left = `${lx}px`;
+    el.style.top = `${ly}px`;
+
+    const box = this.#nodeBoxes.get(this.#drag.id);
+    if (box) {
+      box.x = nx;
+      box.y = ny;
+    }
+    this.#redrawLinksOf(this.#drag.id);
+  }
+}
+
+
+
+
+
+

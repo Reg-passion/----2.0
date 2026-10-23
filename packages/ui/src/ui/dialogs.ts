@@ -1,0 +1,259 @@
+/**
+ * 应用内对话框（替代浏览器原生 prompt / confirm / alert）
+ *
+ * 为什么不用原生弹窗：
+ *   1. 样式跟整套 token 化的界面脱节，顶栏/卡片都是自绘的，突然弹一个系统框很跳。
+ *   2. 更严重的是「会静默失效」：嵌进 webview 或某些自动化宿主里，prompt() 直接返回
+ *      null、confirm() 直接返回 false —— 实测点「重命名笔记」毫无反应，
+ *      用户只会以为这个功能坏了。
+ *
+ * 三种形态共用同一套遮罩、Esc、点空白取消、焦点归还，调用点不必各自拼 DOM。
+ */
+
+export interface AskTextOptions {
+  title: string;
+  value?: string;
+  placeholder?: string;
+  multiline?: boolean;
+  hint?: string;
+  okText?: string;
+}
+
+export interface ConfirmOptions {
+  title: string;
+  /** 支持 \n 换行（用 pre-line 渲染） */
+  message: string;
+  okText?: string;
+  cancelText?: string;
+  /** 删除类操作：确认按钮走危险色，且键盘默认落在「取消」上 */
+  danger?: boolean;
+}
+
+interface MountSpec {
+  title: string;
+  body: HTMLElement;
+  hint?: string;
+  okText: string;
+  cancelText: string | null;
+  danger: boolean;
+  /** 打开后焦点落在哪个按钮上 */
+  focus: "ok" | "cancel";
+  /** 回车是否直接确认 */
+  enterSubmits: boolean;
+  onOk: () => void;
+  onCancel: () => void;
+}
+
+function mount(spec: MountSpec): void {
+  const opener = document.activeElement as HTMLElement | null;
+
+  const mask = document.createElement("div");
+  mask.className = "mm-modal-mask";
+
+  const panel = document.createElement("div");
+  panel.className = "mm-modal mm-modal-prompt";
+
+  const head = document.createElement("div");
+  head.className = "mm-modal-head";
+  const heading = document.createElement("div");
+  heading.textContent = spec.title;
+  head.append(heading);
+
+  const foot = document.createElement("div");
+  foot.className = "mm-modal-foot";
+
+  if (spec.hint) {
+    const hint = document.createElement("span");
+    hint.className = "mm-prompt-hint";
+    hint.style.marginRight = "auto";
+    hint.style.marginTop = "0";
+    hint.textContent = spec.hint;
+    foot.append(hint);
+  }
+
+  let cancel: HTMLButtonElement | null = null;
+  if (spec.cancelText) {
+    cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "mm-btn";
+    cancel.textContent = spec.cancelText;
+  }
+
+  const ok = document.createElement("button");
+  ok.type = "button";
+  ok.className = "mm-btn " + (spec.danger ? "danger" : "primary");
+  ok.textContent = spec.okText;
+
+  if (cancel) foot.append(cancel);
+  foot.append(ok);
+
+  panel.append(head, spec.body, foot);
+  mask.append(panel);
+  document.body.append(mask);
+
+  let done = false;
+  const finish = (fn: () => void): void => {
+    if (done) return;
+    done = true;
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+    if (opener?.isConnected) opener.focus();
+    fn();
+  };
+
+  const onKey = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      finish(spec.onCancel);
+      return;
+    }
+    if (e.key === "Enter" && spec.enterSubmits) {
+      e.preventDefault();
+      e.stopPropagation();
+      finish(spec.onOk);
+    }
+  };
+
+  document.addEventListener("keydown", onKey);
+  cancel?.addEventListener("click", () => finish(spec.onCancel));
+  ok.addEventListener("click", () => finish(spec.onOk));
+  mask.addEventListener("mousedown", (e) => {
+    if (e.target === mask) finish(spec.onCancel);
+  });
+
+  (spec.focus === "cancel" && cancel ? cancel : ok).focus();
+}
+
+function messageEl(message: string): HTMLElement {
+  const p = document.createElement("div");
+  p.className = "mm-modal-message";
+  p.textContent = message;
+  return p;
+}
+
+/** 要一句话：确定给文本、取消 / Esc 给 null */
+export function askText(opts: AskTextOptions): Promise<string | null> {
+  return new Promise((resolve) => {
+    const control: HTMLInputElement | HTMLTextAreaElement = opts.multiline
+      ? Object.assign(document.createElement("textarea"), {
+          className: "mm-prompt-textarea",
+          rows: 5,
+          value: opts.value ?? "",
+          placeholder: opts.placeholder ?? "",
+        })
+      : Object.assign(document.createElement("input"), {
+          type: "text",
+          className: "mm-input",
+          value: opts.value ?? "",
+          placeholder: opts.placeholder ?? "",
+        });
+
+    mount({
+      title: opts.title,
+      body: control,
+      hint: opts.hint,
+      okText: opts.okText ?? "确定",
+      cancelText: "取消",
+      danger: false,
+      focus: "ok",
+      enterSubmits: true,
+      onOk: () => resolve(control.value),
+      onCancel: () => resolve(null),
+    });
+
+    control.focus();
+    if (control instanceof HTMLInputElement) control.select();
+    else control.setSelectionRange(control.value.length, control.value.length);
+  });
+}
+
+/** 要不要继续：确定 true，取消 / Esc / 点空白 false */
+export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
+  return new Promise((resolve) => {
+    mount({
+      title: opts.title,
+      body: messageEl(opts.message),
+      okText: opts.okText ?? "确定",
+      cancelText: opts.cancelText ?? "取消",
+      danger: Boolean(opts.danger),
+      // 删除类确认默认把焦点给「取消」：回车不该顺手删掉东西
+      focus: opts.danger ? "cancel" : "ok",
+      enterSubmits: false,
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
+/** 只是告知 */
+export function alertDialog(message: string, title = "提示"): Promise<void> {
+  return new Promise((resolve) => {
+    mount({
+      title,
+      body: messageEl(message),
+      okText: "知道了",
+      cancelText: null,
+      danger: false,
+      focus: "ok",
+      enterSubmits: true,
+      onOk: () => resolve(),
+      onCancel: () => resolve(),
+    });
+  });
+}
+
+export interface ShowTextOptions {
+  title: string;
+  /** 上面那段说明，支持 \n */
+  message: string;
+  /** 要交给用户的整段文本（备份 JSON 之类） */
+  value: string;
+  okText?: string;
+  /** 打开即聚焦全选，用于剪贴板没能用、必须人工复制的场合 */
+  selectValue?: boolean;
+}
+
+/**
+ * 落不了盘时把文本原样摊在框里，让用户自己复制走
+ *
+ * 剪贴板通常已经装好了，这时不聚焦：全选 118KB 没意义，手机上还会顶出软键盘。
+ * 只有复制也失败时才聚焦全选，让人 Ctrl+C 或长按选「全部复制」一步到位。
+ * 回车不能关框（在 textarea 里回车是换行），所以只留一个「关闭」。
+ */
+export function showTextDialog(opts: ShowTextOptions): Promise<void> {
+  return new Promise((resolve) => {
+    const box = document.createElement("div");
+    const ta = document.createElement("textarea");
+    ta.className = "mm-prompt-textarea";
+    ta.spellcheck = false;
+    ta.setAttribute("autocapitalize", "off");
+    ta.setAttribute("autocomplete", "off");
+    ta.value = opts.value;
+    ta.style.minHeight = "180px";
+    ta.style.fontFamily =
+      'ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace';
+    ta.style.fontSize = "11px";
+    ta.style.lineHeight = "1.45";
+    ta.style.whiteSpace = "pre";
+    ta.style.wordBreak = "normal";
+    box.append(messageEl(opts.message), ta);
+
+    mount({
+      title: opts.title,
+      body: box,
+      okText: opts.okText ?? "关闭",
+      cancelText: null,
+      danger: false,
+      focus: "ok",
+      enterSubmits: false,
+      onOk: () => resolve(),
+      onCancel: () => resolve(),
+    });
+
+    if (opts.selectValue) {
+      ta.focus();
+      ta.setSelectionRange(0, ta.value.length);
+    }
+  });
+}

@@ -1,0 +1,2472 @@
+/**
+ * 电脑端应用 —— 思维导图 2.0
+ *
+ * 两个模块，彼此独立：
+ *   导图：学科 / 章 / 节点，自动排版、撤销重做、遮字复习
+ *   文字笔记：笔记库 + 问答卡 / 挖空卡 + 翻面背诵
+ *
+ * 现在不做「导图 ↔ 笔记」的关联；先让两个模块各自完整。
+ */
+
+import type {
+  Card,
+  Chapter,
+  DB,
+  MapDoc,
+  Node,
+  Note,
+  Settings,
+  Subject,
+  SubMap,
+  ViewState,
+} from "../../../packages/core/src/model/db.ts";
+import {
+  defaultViewState,
+  emptyChapter,
+  emptyDB,
+  emptyMapDoc,
+  emptySubject,
+} from "../../../packages/core/src/model/db.ts";
+import {
+  makeChapterId,
+  makeFileId,
+  makeNodeId,
+  makeSubjectId,
+} from "../../../packages/core/src/model/ids.ts";
+import {
+  collectExportCollapsed,
+  collectLegacyCollapsed,
+  normalizeDB,
+  normalizeSettings,
+} from "../../../packages/core/src/model/normalize.ts";
+import {
+  countContent,
+  countsLine,
+  exportFileName,
+  makePreImportSnapshot,
+  parsePreImportSnapshot,
+  serializeExport,
+  snapshotTimeLabel,
+  type PreImportSnapshot,
+} from "../../../packages/core/src/model/export.ts";
+import { createStore } from "../../../packages/core/src/store/createStore.ts";
+import {
+  KEYS,
+  createDebouncedSaver,
+  loadJSON,
+  saveJSON,
+  type StorageLike,
+} from "../../../packages/core/src/store/persist.ts";
+import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
+import { descendantSet } from "../../../packages/core/src/graph/descendants.ts";
+import {
+  addRelationLink,
+  canAddRelationLink,
+} from "../../../packages/core/src/graph/relation.ts";
+import {
+  suggestChildPosition,
+  suggestSiblingPosition,
+  tidyLayout,
+} from "../../../packages/core/src/graph/layout.ts";
+import {
+  activateMask,
+  computeMaskMap,
+  createMaskState,
+  deactivateMask,
+  findCenterId,
+  hideAll,
+  maskProgress,
+  revealAll,
+  revealBranch,
+  revealNode,
+} from "../../../packages/core/src/mask/mask.ts";
+import {
+  addCard,
+  createCard,
+  createNote,
+  deleteNote,
+  listNotes,
+  moveCard,
+  removeCard,
+  setCardType,
+  toggleCardStar,
+  updateCardAnswer,
+  updateCardQuestion,
+} from "../../../packages/core/src/notes/notes.ts";
+import { countHoles } from "../../../packages/core/src/cloze/parse.ts";
+import type { ParsedBlock } from "../../../packages/core/src/import/paste.ts";
+import { CanvasView } from "../../../packages/ui/src/canvas/CanvasView.ts";
+import type {
+  InlineEditCommit,
+  InlineEditNext,
+} from "../../../packages/ui/src/canvas/CanvasView.ts";
+import { NoteView } from "../../../packages/ui/src/note/NoteView.ts";
+import { ContextMenu, type MenuItem } from "../../../packages/ui/src/ui/ContextMenu.ts";
+import { PasteImport } from "../../../packages/ui/src/ui/PasteImport.ts";
+import {
+  alertDialog,
+  askText,
+  confirmDialog,
+  showTextDialog,
+} from "../../../packages/ui/src/ui/dialogs.ts";
+import { copyText, saveTextFile } from "../../../packages/ui/src/ui/exportFile.ts";
+
+// ─────────────────────────── 图标 ───────────────────────────
+
+type IconName =
+  | "undo"
+  | "redo"
+  | "more"
+  | "plus"
+  | "minus"
+  | "fit"
+  | "layout"
+  | "eye"
+  | "rail"
+  | "sun"
+  | "moon";
+
+const ICONS: Record<IconName, string[]> = {
+  undo: ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"],
+  redo: ["m15 14 5-5-5-5", "M20 9H9.5a5.5 5.5 0 0 0 0 11H13"],
+  more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
+  plus: ["M12 5v14", "M5 12h14"],
+  minus: ["M5 12h14"],
+  fit: [
+    "M8 3H5a2 2 0 0 0-2 2v3",
+    "M16 3h3a2 2 0 0 1 2 2v3",
+    "M8 21H5a2 2 0 0 1-2-2v-3",
+    "M16 21h3a2 2 0 0 0 2-2v-3",
+  ],
+  layout: [
+    "M3 3h7v9H3z",
+    "M14 3h7v5h-7z",
+    "M14 12h7v9h-7z",
+    "M3 16h7v5H3z",
+  ],
+  eye: [
+    "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z",
+    "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z",
+  ],
+  sun: [
+    "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z",
+    "M12 2v2.5",
+    "M12 19.5V22",
+    "M2 12h2.5",
+    "M19.5 12H22",
+    "M4.9 4.9l1.8 1.8",
+    "M17.3 17.3l1.8 1.8",
+    "M17.3 6.7l1.8-1.8",
+    "M4.9 19.1l1.8-1.8",
+  ],
+  moon: ["M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"],
+  rail: ["M3.5 6.5A2.5 2.5 0 0 1 6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z", "M9.5 4v16"],
+};
+
+/**
+ * 字号档 → 字阶倍率
+ *
+ * CSS 里七档字阶都写成 calc(<基准> * var(--fs-k))，所以搬一个数就整条阶梯等比平移。
+ * 倍率必须以行内自定义属性的方式落到 <html> 上：改成 :root[data-font=...] 规则去覆盖，
+ * Chromium 不会重算 body 自己的 font-size，正文会停在旧倍率。
+ */
+const FONT_SCALE: Record<Settings["fontSize"], string> = {
+  sm: "0.92",
+  md: "1",
+  lg: "1.12",
+};
+
+function icon(name: IconName): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+// ─────────────────────────── 示例数据 ───────────────────────────
+
+function demoDB(): DB {
+  const db = emptyDB();
+  const sid = makeSubjectId();
+  const cid = makeChapterId();
+
+  const subject = emptySubject(sid, "政治");
+  const chapter = emptyChapter(cid, "导论 马克思主义中国化时代化");
+
+  const rootId = makeNodeId();
+  const aId = makeNodeId();
+  const a2Id = makeNodeId();
+  const bId = makeNodeId();
+  const b2Id = makeNodeId();
+  const cId = makeNodeId();
+
+  chapter.map = {
+    nodes: [
+      {
+        id: rootId,
+        text: "为什么要马克思主义中国化时代化",
+        x: 60,
+        y: 300,
+        raw: 1,
+        side: "中心卡 · 题干",
+      },
+      { id: aId, text: "是马克思主义理论本身发展的内在要求", x: 420, y: 165 },
+      {
+        id: a2Id,
+        text: "马克思主义只有实现中国化时代化，才能不断发展自身，始终保持蓬勃生机和旺盛活力",
+        x: 780,
+        y: 140,
+      },
+      { id: bId, text: "是解决中国实际问题的客观需要", x: 420, y: 340 },
+      {
+        id: b2Id,
+        text: "只有与中国国情相结合，与时代发展同进步，马克思主义才能真正解决中国实际问题",
+        x: 780,
+        y: 320,
+      },
+      {
+        id: cId,
+        text: "时代不同，国情不同：马克思主义诞生于 19 世纪发达资本主义国家，传到中国时是 20 世纪落后的农业大国",
+        x: 420,
+        y: 500,
+      },
+    ],
+    links: [
+      { from: rootId, to: aId },
+      { from: aId, to: a2Id },
+      { from: rootId, to: bId },
+      { from: bId, to: b2Id },
+      { from: rootId, to: cId },
+    ],
+  };
+
+  // 笔记 1：问答 + 挖空混排
+  const note = createNote("马克思主义中国化时代化");
+  const c1 = createCard(
+    "为什么要马克思主义中国化时代化？",
+    "第一，是马克思主义理论本身发展的内在要求。\n第二，是解决中国实际问题的客观需要。",
+    "basic",
+  );
+  c1.star = 1;
+  note.cards.push(
+    c1,
+    createCard(
+      "内在要求",
+      "马克思主义只有实现（中国化时代化），才能不断发展（自身），始终保持蓬勃生机和旺盛活力。",
+      "cloze",
+    ),
+    createCard(
+      "客观需要",
+      "只有与（中国国情）相结合，与（时代发展）同进步，马克思主义才能真正解决中国实际问题。",
+      "cloze",
+    ),
+  );
+  note.updatedAt = Date.now();
+
+  // 笔记 2：再来一组，展示笔记库
+  const note2 = createNote("社会主义改造理论");
+  const c2 = createCard(
+    "资本主义工商业的社会主义改造采取了什么方法？",
+    "用（和平赎买）的方法，采取从低级到高级的（国家资本主义）过渡形式。",
+    "basic",
+  );
+  c2.star = 1;
+  note2.cards.push(
+    createCard(
+      "资本主义工商业的改造",
+      "第一，用（　　）的方法改造资本主义工商业。\n第二，采取从低级到高级的（国家资本主义）的过渡形式。\n第三，把资本主义工商业者改造成为自食其力的社会主义劳动者。",
+      "cloze",
+    ),
+    c2,
+  );
+  note2.updatedAt = Date.now() - 1000;
+
+  subject.notes[note.id] = note;
+  subject.notes[note2.id] = note2;
+  subject.chapters[cid] = chapter;
+  subject.order = [cid];
+
+  db.subjects[sid] = subject;
+  db.subjectOrder = [sid];
+  return db;
+}
+
+// ─────────────────────────── 启动 ───────────────────────────
+
+function boot(): void {
+  const storage = getStorage();
+
+  const loaded = loadJSON<unknown>(storage, KEYS.db);
+  if (!loaded.ok && loaded.error) void alertDialog(loaded.error, "存档读不出来");
+  const initialDB: DB = loaded.value ? normalizeDB(loaded.value) : demoDB();
+
+  const loadedView = loadJSON<Partial<ViewState>>(storage, KEYS.view);
+  const initialView: ViewState = {
+    ...defaultViewState(),
+    ...(loadedView.ok && loadedView.value ? loadedView.value : {}),
+  };
+  // 旧存档可能带着已经移除的阅读器页；统一拉回两个模块
+  initialView.pane = initialView.pane === "note" ? "note" : "map";
+  initialView.railOpen = initialView.railOpen !== false;
+
+  const mask = createMaskState();
+
+  const dbStore = createStore<DB>(initialDB);
+  const viewStore = createStore<ViewState>(initialView);
+
+  // 设置是独立存档：读坏了不该弹「存档读不出来」，认不出的值默默回默认
+  const initialSettings = normalizeSettings(loadJSON<unknown>(storage, KEYS.settings).value);
+  const settingsStore = createStore<Settings>(initialSettings);
+
+  const saver = createDebouncedSaver(() => {
+    saveJSON(storage, KEYS.db, dbStore.get());
+    saveJSON(storage, KEYS.view, viewStore.get());
+    saveJSON(storage, KEYS.settings, settingsStore.get());
+  }, 400);
+
+  // ── 撤销 / 重做（内容级快照；逐字符改卡不进历史，批量导入进） ──
+  const undoStack: DB[] = [];
+  const redoStack: DB[] = [];
+
+  // ── 当前定位 ──
+  function subjectNow(db: DB = dbStore.get()): Subject | null {
+    const id = viewStore.get().current.subjectId;
+    return id ? db.subjects[id] ?? null : null;
+  }
+
+  function chapterNow(db: DB = dbStore.get()): Chapter | null {
+    const subject = subjectNow(db);
+    const id = viewStore.get().current.chapterId;
+    return subject && id ? subject.chapters[id] ?? null : null;
+  }
+
+  /** 当前正在看的那份图：subMapId 指到子图就看图，否则看章主图 */
+  function subMapNow(db: DB = dbStore.get()): SubMap | null {
+    const chapter = chapterNow(db);
+    const id = viewStore.get().current.subMapId;
+    return chapter && id ? chapter.subMaps[id] ?? null : null;
+  }
+
+  function mapNow(db: DB = dbStore.get()): MapDoc | null {
+    const chapter = chapterNow(db);
+    if (!chapter) return null;
+    const subId = viewStore.get().current.subMapId;
+    return (subId ? chapter.subMaps[subId] : null) ?? chapter.map;
+  }
+
+  function noteById(db: DB, id: string | null | undefined): Note | null {
+    if (!id) return null;
+    const subject = subjectNow(db);
+    return subject?.notes[id] ?? null;
+  }
+
+  function currentNote(db: DB = dbStore.get()): Note | null {
+    return noteById(db, viewStore.get().noteId);
+  }
+
+  function ensureSelection(): void {
+    const db = dbStore.get();
+    const v = viewStore.get();
+
+    let sid: string | null = v.current.subjectId;
+    if (!sid || !db.subjects[sid]) sid = db.subjectOrder[0] ?? null;
+
+    const subject = sid ? db.subjects[sid] ?? null : null;
+    let cid: string | null = null;
+    let nid: string | null = null;
+
+    if (subject) {
+      cid =
+        v.current.chapterId && subject.chapters[v.current.chapterId]
+          ? v.current.chapterId
+          : subject.order[0] ?? null;
+      nid =
+        v.noteId && subject.notes[v.noteId]
+          ? v.noteId
+          : listNotes(subject)[0]?.id ?? null;
+    }
+
+    const chapter = subject && cid ? subject.chapters[cid] ?? null : null;
+    // 子图可能被删掉、也可能停在另一章的子图上，两种都要退回章主图
+    const fid =
+      v.current.subMapId && chapter?.subMaps[v.current.subMapId] ? v.current.subMapId : null;
+    const doc = fid && chapter ? chapter.subMaps[fid] : chapter?.map;
+    const sel = v.selectedNodeId;
+    const selOk = sel && doc?.nodes.some((n) => n.id === sel) ? sel : null;
+
+    if (
+      sid !== v.current.subjectId ||
+      cid !== v.current.chapterId ||
+      fid !== v.current.subMapId ||
+      nid !== v.noteId ||
+      selOk !== v.selectedNodeId
+    ) {
+      viewStore.update((draft) => {
+        draft.current.subjectId = sid;
+        draft.current.chapterId = cid;
+        draft.current.subMapId = fid;
+        draft.noteId = nid;
+        draft.selectedNodeId = selOk;
+      });
+    }
+  }
+
+  ensureSelection();
+
+  // ── DOM 骨架 ──
+  document.body.innerHTML = "";
+
+  const topbar = document.createElement("header");
+  topbar.className = "mm-topbar";
+
+  const railToggle = document.createElement("button");
+  railToggle.type = "button";
+  railToggle.className = "mm-icon-btn mm-rail-toggle";
+  railToggle.title = "显示 / 隐藏学科导轨";
+  railToggle.setAttribute("aria-label", "显示或隐藏学科导轨");
+  railToggle.setAttribute("aria-pressed", "true");
+
+  const brand = document.createElement("div");
+  brand.className = "mm-brand";
+
+  const seal = document.createElement("span");
+  seal.className = "mm-seal";
+  seal.textContent = "图";
+  seal.setAttribute("aria-hidden", "true");
+
+  const title = document.createElement("h1");
+  title.className = "mm-title";
+  title.textContent = "思维导图";
+  const subTitle = document.createElement("small");
+  subTitle.textContent = "2.0";
+  title.append(subTitle);
+  brand.append(seal, title);
+
+  const tabs = document.createElement("nav");
+  tabs.className = "mm-module-tabs";
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "模块");
+
+  const mapTab = document.createElement("button");
+  mapTab.type = "button";
+  mapTab.className = "mm-tab active";
+  mapTab.textContent = "导图";
+  mapTab.setAttribute("role", "tab");
+  mapTab.setAttribute("aria-selected", "true");
+
+  const noteTab = document.createElement("button");
+  noteTab.type = "button";
+  noteTab.className = "mm-tab";
+  noteTab.textContent = "文字笔记";
+  noteTab.setAttribute("role", "tab");
+  noteTab.setAttribute("aria-selected", "false");
+
+  tabs.append(mapTab, noteTab);
+
+  // 当前路径：只在导轨收起时出现，导轨开着就由导轨自己表态
+  const crumb = document.createElement("div");
+  crumb.className = "mm-crumb";
+  const crumbPath = document.createElement("span");
+  const crumbLeaf = document.createElement("strong");
+  crumb.append(crumbPath, crumbLeaf);
+
+  const spacer = document.createElement("div");
+  spacer.className = "mm-spacer";
+
+  const reviewBtn = document.createElement("button");
+  reviewBtn.type = "button";
+  reviewBtn.className = "mm-btn primary mm-review-btn";
+  reviewBtn.title = "遮住文字，按结构回忆";
+  reviewBtn.setAttribute("aria-pressed", "false");
+  const reviewLabel = document.createElement("span");
+  reviewLabel.className = "mm-btn-label";
+  reviewLabel.textContent = "复习模式";
+  reviewBtn.append(icon("eye"), reviewLabel);
+
+  const tools = document.createElement("div");
+  tools.className = "mm-tools";
+
+  const historyGroup = document.createElement("div");
+  historyGroup.className = "mm-tool-group";
+
+  const undoBtn = document.createElement("button");
+  undoBtn.type = "button";
+  undoBtn.className = "mm-icon-btn";
+  undoBtn.title = "撤销（Ctrl+Z）";
+  undoBtn.setAttribute("aria-label", "撤销");
+  undoBtn.append(icon("undo"));
+  undoBtn.disabled = true;
+
+  const redoBtn = document.createElement("button");
+  redoBtn.type = "button";
+  redoBtn.className = "mm-icon-btn";
+  redoBtn.title = "重做（Ctrl+Y）";
+  redoBtn.setAttribute("aria-label", "重做");
+  redoBtn.append(icon("redo"));
+  redoBtn.disabled = true;
+
+  historyGroup.append(undoBtn, redoBtn);
+
+  const sep1 = document.createElement("div");
+  sep1.className = "mm-header-sep";
+
+  const tidyBtn = document.createElement("button");
+  tidyBtn.type = "button";
+  tidyBtn.className = "mm-btn";
+  tidyBtn.title = "按层级重新排布整张图";
+  const tidyLabel = document.createElement("span");
+  tidyLabel.className = "mm-btn-label";
+  tidyLabel.textContent = "整理排版";
+  tidyBtn.append(icon("layout"), tidyLabel);
+
+  const sep2 = document.createElement("div");
+  sep2.className = "mm-header-sep";
+
+  const zoomGroup = document.createElement("div");
+  zoomGroup.className = "mm-zoom-group";
+
+  const zoomOutBtn = document.createElement("button");
+  zoomOutBtn.type = "button";
+  zoomOutBtn.className = "mm-icon-btn";
+  zoomOutBtn.title = "缩小";
+  zoomOutBtn.setAttribute("aria-label", "缩小");
+  zoomOutBtn.append(icon("minus"));
+
+  const zoomLabel = document.createElement("span");
+  zoomLabel.className = "mm-zoom-label";
+  zoomLabel.textContent = "100%";
+
+  const zoomInBtn = document.createElement("button");
+  zoomInBtn.type = "button";
+  zoomInBtn.className = "mm-icon-btn";
+  zoomInBtn.title = "放大";
+  zoomInBtn.setAttribute("aria-label", "放大");
+  zoomInBtn.append(icon("plus"));
+
+  zoomGroup.append(zoomOutBtn, zoomLabel, zoomInBtn);
+
+  const fitBtn = document.createElement("button");
+  fitBtn.type = "button";
+  fitBtn.className = "mm-btn";
+  fitBtn.title = "适应窗口";
+  const fitLabel = document.createElement("span");
+  fitLabel.className = "mm-btn-label";
+  fitLabel.textContent = "适应窗口";
+  fitBtn.append(icon("fit"), fitLabel);
+
+  // 导图专属工具单独成组：笔记面板只留撤销 / 重做可见
+  const mapTools = document.createElement("div");
+  mapTools.className = "mm-map-tools";
+  mapTools.append(sep1, tidyBtn, sep2, zoomGroup, fitBtn);
+
+  // 外观对两个模块都生效，所以放在 mapTools 外面，切到笔记页也留着
+  const appearance = document.createElement("div");
+  appearance.className = "mm-tool-group mm-appearance";
+
+  const themeBtn = document.createElement("button");
+  themeBtn.type = "button";
+  themeBtn.className = "mm-icon-btn";
+  themeBtn.setAttribute("aria-label", "切换深浅色");
+
+  const fontField = document.createElement("label");
+  fontField.className = "mm-field";
+  const fontFieldLabel = document.createElement("span");
+  fontFieldLabel.className = "mm-field-label";
+  fontFieldLabel.textContent = "字号";
+  const fontSelect = document.createElement("select");
+  fontSelect.className = "mm-select mm-select-font";
+  fontSelect.setAttribute("aria-label", "界面字号");
+  fontSelect.append(new Option("小", "sm"), new Option("标准", "md"), new Option("大", "lg"));
+  fontField.append(fontFieldLabel, fontSelect);
+  appearance.append(themeBtn, fontField);
+
+  tools.append(mapTools, historyGroup, appearance);
+  topbar.append(railToggle, brand, tabs, crumb, spacer, reviewBtn, tools);
+
+  const main = document.createElement("div");
+  main.className = "mm-main";
+
+  // 左侧导轨：学科 → 章 → 子图，三层用缩进和竖线表层级，不铺底色
+  const rail = document.createElement("nav");
+  rail.className = "mm-rail";
+  rail.setAttribute("aria-label", "学科 / 章 / 子图");
+
+  const railHead = document.createElement("div");
+  railHead.className = "mm-rail-head";
+  const railLabel = document.createElement("span");
+  railLabel.className = "mm-rail-label";
+  railLabel.textContent = "学科";
+  const newSubjectBtn = document.createElement("button");
+  newSubjectBtn.type = "button";
+  newSubjectBtn.className = "mm-icon-btn";
+  newSubjectBtn.title = "新建学科";
+  newSubjectBtn.setAttribute("aria-label", "新建学科");
+  newSubjectBtn.append(icon("plus"));
+  const manageBtn = document.createElement("button");
+  manageBtn.type = "button";
+  manageBtn.className = "mm-icon-btn";
+  manageBtn.title = "学科 / 章管理";
+  manageBtn.setAttribute("aria-label", "学科 / 章管理");
+  manageBtn.append(icon("more"));
+  railHead.append(railLabel, newSubjectBtn, manageBtn);
+
+  const railScroll = document.createElement("div");
+  railScroll.className = "mm-rail-scroll";
+
+  const railFoot = document.createElement("div");
+  railFoot.className = "mm-rail-foot";
+
+  rail.append(railHead, railScroll, railFoot);
+
+  const mapPane = document.createElement("div");
+  mapPane.className = "mm-map-pane";
+
+  const maskToolbar = document.createElement("div");
+  maskToolbar.className = "mm-mask-toolbar";
+  maskToolbar.style.display = "none";
+
+  const maskAllBtn = document.createElement("button");
+  maskAllBtn.className = "mm-btn";
+  maskAllBtn.textContent = "全部遮住";
+  maskAllBtn.addEventListener("click", () => {
+    hideAll(mask);
+    syncFromView();
+  });
+
+  const revealAllBtn = document.createElement("button");
+  revealAllBtn.className = "mm-btn";
+  revealAllBtn.textContent = "全部揭示";
+  revealAllBtn.addEventListener("click", () => {
+    const map = mapNow();
+    if (map) revealAll(mask, map);
+    syncFromView();
+  });
+
+  const maskInfo = document.createElement("span");
+  maskInfo.className = "mm-mask-info";
+
+  const maskHint = document.createElement("span");
+  maskHint.className = "mm-mask-hint";
+  maskHint.textContent = "单击揭示 · 长按揭示整支";
+
+  maskToolbar.append(maskAllBtn, revealAllBtn, maskInfo, maskHint);
+
+  const emptyHint = document.createElement("div");
+  emptyHint.className = "mm-map-empty-hint";
+  const emptyMark = document.createElement("span");
+  emptyMark.className = "mm-empty-mark";
+  emptyMark.append(icon("plus"));
+  const emptyText = document.createElement("div");
+  emptyText.className = "mm-empty-text";
+  const emptyTitle = document.createElement("strong");
+  emptyTitle.textContent = "双击空白处";
+  const emptySub = document.createElement("span");
+  emptySub.textContent = "写下第一个知识点";
+  emptyText.append(emptyTitle, emptySub);
+  emptyHint.append(emptyMark, emptyText);
+
+  mapPane.append(maskToolbar, emptyHint);
+  main.append(rail, mapPane);
+
+  // ── 手机端：底部操作条 + 导轨抽屉遮罩 ──
+  // 操作条是 body 的 flex 子项，不浮在画布上，键盘弹出时也不会挡住内容。
+  const mobileBar = document.createElement("nav");
+  mobileBar.className = "mm-mobile-bar";
+  mobileBar.setAttribute("aria-label", "移动端操作");
+
+  function mobileBtn(name: IconName, label: string, extra = ""): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = extra ? `mm-mobile-btn ${extra}` : "mm-mobile-btn";
+    btn.setAttribute("aria-label", label);
+    const text = document.createElement("span");
+    text.className = "mm-mobile-label";
+    text.textContent = label;
+    btn.append(icon(name), text);
+    return btn;
+  }
+
+  const mobileRailBtn = mobileBtn("rail", "目录");
+  const mobileUndoBtn = mobileBtn("undo", "撤销");
+  const mobileRedoBtn = mobileBtn("redo", "重做");
+  const mobileAddBtn = mobileBtn("plus", "添加", "primary mm-mobile-map-only");
+  const mobileZoomBtn = mobileBtn("fit", "缩放", "mm-mobile-map-only");
+  const mobileMoreBtn = mobileBtn("more", "更多");
+  mobileUndoBtn.disabled = true;
+  mobileRedoBtn.disabled = true;
+  mobileBar.append(
+    mobileRailBtn,
+    mobileUndoBtn,
+    mobileRedoBtn,
+    mobileAddBtn,
+    mobileZoomBtn,
+    mobileMoreBtn,
+  );
+
+  const railScrim = document.createElement("div");
+  railScrim.className = "mm-rail-scrim";
+  railScrim.setAttribute("aria-hidden", "true");
+
+  document.body.append(topbar, main, railScrim, mobileBar);
+
+  // ── 画布 ──
+  let pendingCenterNodeId: string | null = null;
+
+  const canvas = new CanvasView({
+    root: mapPane,
+    callbacks: {
+      onCreateNode: (x, y) => {
+        if (!mapNow()) {
+          void alertDialog("先建一个学科和一章，导图才有地方落。", "还没有章");
+          return;
+        }
+        canvas.startNewNode(x, y);
+      },
+      onSelectNode: (id) => {
+        viewStore.update((v) => {
+          v.selectedNodeId = id;
+        });
+        saver.schedule();
+        syncFromView();
+      },
+      onEditNode: (id) => {
+        canvas.startEditNode(id);
+      },
+      onNodeMoved: (id, x, y) => {
+        mutateDB((db) => {
+          const n = mapNow(db)?.nodes.find((item) => item.id === id);
+          if (n && (n.x !== x || n.y !== y)) {
+            n.x = x;
+            n.y = y;
+          }
+        });
+      },
+      onToggleFold: (id) => {
+        viewStore.update((v) => {
+          // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
+      if (v.collapsed[id]) delete v.collapsed[id];
+      else v.collapsed[id] = true;
+        });
+        saver.schedule();
+        syncFromView();
+      },
+      onZoomChange: (z) => {
+        zoomLabel.textContent = `${Math.round(z * 100)}%`;
+      },
+      onNodeContextMenu: (id, clientX, clientY) => openNodeMenu(id, clientX, clientY),
+      onCreateLinks: (from, targets) => createRelationLinks(from, targets),
+      onLinkContextMenu: (from, to, clientX, clientY) =>
+        openLinkMenu(from, to, clientX, clientY),
+      onRevealNode: (id) => {
+        revealNode(mask, id);
+        syncFromView();
+      },
+      onRevealBranch: (id) => {
+        const map = mapNow();
+        if (map) revealBranch(mask, map, id);
+        syncFromView();
+      },
+      onInlineEditCommit: (edit) => commitInlineEdit(edit),
+    },
+  });
+
+  if (viewStore.get().mode === "review") activateMask(mask);
+
+  // ── 笔记模块 ──
+  const noteView = new NoteView({
+    root: main,
+    callbacks: {
+      onSelectNote: (noteId) => {
+        viewStore.update((v) => {
+          v.noteId = noteId;
+        });
+        saver.schedule();
+        syncFromView();
+      },
+      onCreateNote: () => void createNoteFlow(),
+      onRenameNote: (noteId, title) => {
+        mutateDB((db) => {
+          const note = noteById(db, noteId);
+          if (!note) return;
+          note.title = title;
+          note.updatedAt = Date.now();
+        }, false);
+      },
+      onDeleteNote: (noteId) => {
+        const subject = subjectNow();
+        if (!subject) return;
+        mutateDB((db) => {
+          const s = subjectNow(db);
+          if (s) deleteNote(s, noteId);
+        }, false);
+        viewStore.update((v) => {
+          v.noteId = null;
+        });
+        ensureSelection();
+        saver.schedule();
+        syncFromView();
+      },
+      onAddCard: (type) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (note) addCard(note, "", "", type);
+        }, false);
+      },
+      onRemoveCard: (cardId) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (note) removeCard(note, cardId);
+        }, false);
+      },
+      onUpdateCard: (cardId, patch) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (!note) return;
+          if (patch.question !== undefined) updateCardQuestion(note, cardId, patch.question);
+          if (patch.answer !== undefined) updateCardAnswer(note, cardId, patch.answer);
+        }, false);
+      },
+      onSetCardType: (cardId, type) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (note) setCardType(note, cardId, type);
+        }, false);
+      },
+      onToggleStar: (cardId) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (note) toggleCardStar(note, cardId);
+        }, false);
+      },
+      onMoveCard: (cardId, direction) => {
+        mutateDB((db) => {
+          const note = currentNote(db);
+          if (note) moveCard(note, cardId, direction);
+        }, false);
+      },
+      onImport: () => importIntoNote(),
+    },
+  });
+
+  // ── 浮层 ──
+  const contextMenu = new ContextMenu();
+  const pasteImport = new PasteImport();
+
+  // ─────────────────────────── 数据写入 ───────────────────────────
+
+  function pushHistory(): void {
+    undoStack.push(structuredClone(dbStore.get()));
+    if (undoStack.length > 80) undoStack.shift();
+    redoStack.length = 0;
+  }
+
+  function mutateDB(recipe: (db: DB) => void, record = true): void {
+    if (record) pushHistory();
+    dbStore.update(recipe);
+    saver.schedule();
+  }
+
+  function restoreDB(snapshot: DB): void {
+    dbStore.update((db) => {
+      db.schemaVersion = snapshot.schemaVersion;
+      db.subjects = snapshot.subjects;
+      db.subjectOrder = snapshot.subjectOrder;
+    });
+    ensureSelection();
+    saver.schedule();
+    syncFromView();
+  }
+
+  function undo(): void {
+    const prev = undoStack.pop();
+    if (!prev) return;
+    redoStack.push(structuredClone(dbStore.get()));
+    restoreDB(prev);
+  }
+
+  function redo(): void {
+    const next = redoStack.pop();
+    if (!next) return;
+    undoStack.push(structuredClone(dbStore.get()));
+    restoreDB(next);
+  }
+
+  // ─────────────────────────── 导图操作 ───────────────────────────
+
+  function selectNode(id: string | null): void {
+    viewStore.update((v) => {
+      v.selectedNodeId = id;
+    });
+    saver.schedule();
+    syncFromView();
+  }
+
+  function beginChildEditor(parentId: string): void {
+    const map = mapNow();
+    if (!map || !map.nodes.some((n) => n.id === parentId)) return;
+    const pos = suggestChildPosition(map, parentId);
+    canvas.startNewNode(pos.x, pos.y, parentId);
+  }
+
+  function beginSiblingEditor(siblingId: string): void {
+    const map = mapNow();
+    if (!map || !map.nodes.some((n) => n.id === siblingId)) return;
+    const parentId = buildAdjacency(map).parents.get(siblingId)?.[0] ?? null;
+    const pos = suggestSiblingPosition(map, siblingId);
+    canvas.startNewNode(pos.x, pos.y, parentId);
+  }
+
+  /** 内联编辑提交：新节点只在这里写库，一次创建 = 一步撤销 */
+  function commitInlineEdit(edit: InlineEditCommit): InlineEditNext | null {
+    if (!mapNow()) return null;
+    if (edit.nodeId == null && !edit.text.trim()) return null;
+
+    let nodeId = edit.nodeId;
+
+    if (nodeId == null) {
+      const id = makeNodeId();
+      nodeId = id;
+      mutateDB((db) => {
+        const m = mapNow(db);
+        if (!m) return;
+        m.nodes.push({
+          id,
+          text: edit.text,
+          x: Math.round(edit.x),
+          y: Math.round(edit.y),
+        });
+        if (edit.parentId && m.nodes.some((n) => n.id === edit.parentId)) {
+          m.links.push({ from: edit.parentId, to: id });
+        }
+      });
+      selectNode(id);
+    } else {
+      const current = mapNow()?.nodes.find((n) => n.id === nodeId);
+      if (!current) return null;
+      if (current.text !== edit.text) {
+        mutateDB((db) => {
+          const n = mapNow(db)?.nodes.find((item) => item.id === nodeId);
+          if (n) n.text = edit.text;
+        });
+      }
+    }
+
+    if (!nodeId) return null;
+
+    if (edit.action === "outdent") {
+      outdentNode(nodeId);
+      selectNode(nodeId);
+      return null;
+    }
+    if (edit.action === "done") return null;
+
+    const map = mapNow();
+    if (!map) return null;
+
+    if (edit.action === "child") {
+      const pos = suggestChildPosition(map, nodeId);
+      return { x: pos.x, y: pos.y, parentId: nodeId };
+    }
+
+    const parentId = buildAdjacency(map).parents.get(nodeId)?.[0] ?? null;
+    const pos = suggestSiblingPosition(map, nodeId);
+    return { x: pos.x, y: pos.y, parentId };
+  }
+
+  /** Shift+Tab：把节点提到父节点的同一级（防环） */
+  function outdentNode(id: string): void {
+    const map = mapNow();
+    if (!map) return;
+
+    const adj = buildAdjacency(map);
+    const parentId = adj.parents.get(id)?.[0];
+    if (!parentId) return;
+
+    const grandId = adj.parents.get(parentId)?.[0] ?? null;
+    if (grandId && (grandId === id || descendantSet(map, id).has(grandId))) return;
+
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      m.links = m.links.filter((l) => !(l.from === parentId && l.to === id));
+      if (grandId) m.links.push({ from: grandId, to: id });
+
+      const pos = suggestSiblingPosition(m, parentId);
+      const n = m.nodes.find((item) => item.id === id);
+      if (n) {
+        n.x = Math.round(pos.x);
+        n.y = Math.round(pos.y);
+      }
+    });
+  }
+
+  async function editSideNote(id: string): Promise<void> {
+    const node = mapNow()?.nodes.find((n) => n.id === id);
+    if (!node) return;
+
+    const text = await askText({
+      title: "答案 / 补充文字",
+      value: node.side ?? "",
+      placeholder: "折叠在卡片里的内容：答案、解释、出处、易错点…",
+      multiline: true,
+      hint: "留空并保存 = 删除答案区",
+      okText: "保存",
+    });
+    if (text == null) return;
+
+    mutateDB((db) => {
+      const n = mapNow(db)?.nodes.find((item) => item.id === id);
+      if (!n) return;
+      if (text.trim()) n.side = text;
+      else delete n.side;
+    });
+  }
+
+  async function deleteNode(id: string): Promise<void> {
+    const node = mapNow()?.nodes.find((n) => n.id === id);
+    if (!node) return;
+    const ok = await confirmDialog({
+      title: "删除节点",
+      message: `删除节点「${node.text || "（空）"}」及其连线？`,
+      okText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+
+    const selected = viewStore.get().selectedNodeId;
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      m.nodes = m.nodes.filter((n) => n.id !== id);
+      m.links = m.links.filter((l) => l.from !== id && l.to !== id);
+    });
+    if (selected === id) selectNode(null);
+  }
+
+  function toggleCenter(id: string): void {
+    const node = mapNow()?.nodes.find((n) => n.id === id);
+    if (!node) return;
+
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      const target = m.nodes.find((n) => n.id === id);
+      if (!target) return;
+      const wasCenter = Boolean(target.raw);
+      for (const n of m.nodes) delete n.raw;
+      if (!wasCenter) target.raw = 1;
+    });
+  }
+
+  function toggleFold(id: string): void {
+    viewStore.update((v) => {
+      // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
+      if (v.collapsed[id]) delete v.collapsed[id];
+      else v.collapsed[id] = true;
+    });
+    saver.schedule();
+    syncFromView();
+  }
+
+  function openNodeMenu(nodeId: string, clientX: number, clientY: number): void {
+    const map = mapNow();
+    const node = map?.nodes.find((n) => n.id === nodeId);
+    if (!map || !node) return;
+
+    const collapsible = (buildAdjacency(map).children.get(nodeId)?.length ?? 0) > 0;
+    const collapsed = viewStore.get().collapsed[nodeId] ?? node.isCollapsed ?? false;
+
+    const items: MenuItem[] = [
+      { label: "编辑文字", onClick: () => canvas.startEditNode(nodeId) },
+      { label: "新建子节点", onClick: () => beginChildEditor(nodeId) },
+      { label: "新建同级", onClick: () => beginSiblingEditor(nodeId) },
+      {
+        label: node.side ? "编辑答案 / 补充…" : "添加答案 / 补充…",
+        divider: true,
+        onClick: () => void editSideNote(nodeId),
+      },
+    ];
+
+    if (node.side?.trim()) {
+      items.push({
+        label: canvas.isDetailOpen(nodeId) ? "收起答案" : "展开答案",
+        onClick: () => canvas.toggleDetail(nodeId),
+      });
+    }
+
+    if (collapsible) {
+      items.push({
+        label: collapsed ? "展开分支" : "折叠分支",
+        onClick: () => toggleFold(nodeId),
+      });
+    }
+
+    items.push({
+      label: node.raw ? "取消中心卡" : "设为中心卡",
+      onClick: () => toggleCenter(nodeId),
+    });
+
+    const childSub = node.child ? chapterNow()?.subMaps[node.child] : null;
+    if (childSub) {
+      items.push(
+        {
+          label: `打开子图「${childSub.name}」`,
+          divider: true,
+          onClick: () => openSubMap(childSub.id),
+        },
+        { label: "重命名子图…", onClick: () => void renameSubMapFlow(childSub.id) },
+        { label: "删除子图", danger: true, onClick: () => void deleteSubMap(childSub.id) },
+      );
+    } else {
+      items.push({
+        label: "建子图…",
+        divider: true,
+        onClick: () => void createSubMapFlow(nodeId),
+      });
+    }
+
+    items.push({
+      label: "删除节点",
+      divider: true,
+      danger: true,
+      onClick: () => void deleteNode(nodeId),
+    });
+
+    contextMenu.open(clientX, clientY, items);
+  }
+
+  /** 拖圆点 / Ctrl 批量连线：一次写入，一次撤销 */
+  function createRelationLinks(from: string, targets: string[]): void {
+    const map = mapNow();
+    if (!map) return;
+    const valid = targets.filter((to) => canAddRelationLink(map, from, to));
+    if (valid.length === 0) return;
+
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      for (const to of valid) addRelationLink(m, from, to);
+    });
+  }
+
+  function openLinkMenu(from: string, to: string, clientX: number, clientY: number): void {
+    const link = mapNow()?.links.find((l) => l.from === from && l.to === to);
+    if (!link) return;
+    const relation = link.kind === "relation";
+
+    contextMenu.open(clientX, clientY, [
+      {
+        label: link.label ? "编辑连线标签…" : "添加连线标签…",
+        onClick: () => void editLinkLabel(from, to),
+      },
+      {
+        label: relation ? "删除关系线" : "删除父子连线",
+        divider: true,
+        danger: true,
+        onClick: () => void deleteLink(from, to),
+      },
+    ]);
+  }
+
+  async function editLinkLabel(from: string, to: string): Promise<void> {
+    const link = mapNow()?.links.find((l) => l.from === from && l.to === to);
+    if (!link) return;
+
+    const label = await askText({
+      title: link.kind === "relation" ? "关系线标签" : "连线标签",
+      value: link.label ?? "",
+      placeholder: "例如：前提 / 对立统一 / 区别 / 应用",
+      hint: "留空并保存 = 去掉标签",
+      okText: "保存",
+    });
+    if (label == null) return;
+
+    mutateDB((db) => {
+      const l = mapNow(db)?.links.find((item) => item.from === from && item.to === to);
+      if (!l) return;
+      const text = label.trim();
+      if (text) l.label = text;
+      else delete l.label;
+    });
+  }
+
+  async function deleteLink(from: string, to: string): Promise<void> {
+    const link = mapNow()?.links.find((l) => l.from === from && l.to === to);
+    if (!link) return;
+    if (link.kind !== "relation") {
+      const ok = await confirmDialog({
+        title: "删除父子连线",
+        message: "删除这条父子连线？子节点会保留，但层级关系会断开。",
+        okText: "删除",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      m.links = m.links.filter((l) => !(l.from === from && l.to === to));
+    });
+  }
+
+  function tidyMap(): void {
+    const map = mapNow();
+    if (!map || map.nodes.length === 0) {
+      void alertDialog("当前章还没有节点。", "没东西可整理");
+      return;
+    }
+
+    const positions = tidyLayout(map);
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      for (const n of m.nodes) {
+        const p = positions.get(n.id);
+        if (p) {
+          n.x = p.x;
+          n.y = p.y;
+        }
+      }
+    });
+
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  // ─────────────────────────── 学科 / 章 ───────────────────────────
+
+  /** 菜单永远贴着触发它的那个按钮长出来（导轨行尾的 ⋯ 也用它） */
+  function openManageMenu(anchor: HTMLElement): void {
+    const subject = subjectNow();
+    const chapter = chapterNow();
+    const rect = anchor.getBoundingClientRect();
+
+    const items: MenuItem[] = [{ label: "新建学科…", onClick: () => void createSubjectFlow() }];
+
+    if (subject) {
+      items.push(
+        {
+          label: "重命名当前学科…",
+          divider: true,
+          onClick: () => void renameSubjectFlow(subject.id),
+        },
+        { label: "删除当前学科", danger: true, onClick: () => void deleteSubject(subject.id) },
+        { label: "新建章…", divider: true, onClick: () => void createChapterFlow(subject.id) },
+      );
+    }
+    if (chapter) {
+      items.push(
+        {
+          label: "重命名当前章…",
+          onClick: () => void renameChapterFlow(subject?.id ?? "", chapter.id),
+        },
+        {
+          label: "删除当前章",
+          danger: true,
+          onClick: () => void deleteChapter(subject?.id ?? "", chapter.id),
+        },
+      );
+    }
+
+    items.push(
+      {
+        label: "导出数据文件…",
+        divider: true,
+        onClick: () => void exportDataFile(),
+      },
+      {
+        label: "导入数据文件…",
+        onClick: () => pickImportFile(),
+      },
+    );
+
+    // 留着底才给这一项：它是「导入」专属的退路
+    const preImport = readPreImportSnapshot();
+    if (preImport) {
+      items.push({
+        label: `撤回上次导入（${snapshotTimeLabel(preImport.at, new Date())}留底）`,
+        divider: true,
+        danger: true,
+        onClick: () => void revertImportFlow(preImport),
+      });
+    }
+
+    contextMenu.open(rect.left, rect.bottom + 6, items);
+  }
+
+  /**
+   * 导出全部内容成一个 json
+   *
+   * 带内容库 + 折叠快照；当前章、缩放各在视图态键里，不带出去。
+   */
+  async function exportDataFile(): Promise<void> {
+    // 卡片文字在笔记面板里压着 220ms 才回写，不先冲一下导出的就是旧文本
+    noteView.flush();
+    const db = dbStore.get();
+    const counts = countContent(db);
+    if (counts.subjects === 0) {
+      await alertDialog("还没有学科，导出来只会是个空文件。", "没东西可导出");
+      return;
+    }
+
+    const name = exportFileName(new Date());
+    const text = serializeExport(db, viewStore.get().collapsed);
+    const saved = await saveTextFile(name, text);
+    if (saved.ok) {
+      await alertDialog(
+        `${countsLine(counts)}\n\n已存到${saved.where}：${saved.name ?? name}\n\n` +
+          "折叠状态一起带走，导过去还是这个样子；当前章和缩放不带。\n" +
+          "在别的浏览器或手机上打开「导入数据文件…」读回来即可。",
+        "导出完成",
+      );
+      return;
+    }
+
+    // 落盘失败（宿主没给下载通道）→ 复制 + 把整段文本摊出来让人自己带走
+    const copied = await copyText(text);
+    await showTextDialog({
+      title: `导出：${name}`,
+      message:
+        `${saved.reason}\n\n` +
+        (copied
+          ? "已复制到剪贴板，粘进任意文本文件存成 .json 即可。\n"
+          : "剪贴板也没能用，请长按下面文本框全选复制。\n") +
+        `完整内容（${(new Blob([text]).size / 1024).toFixed(0)} KB）：`,
+      value: text,
+      // 剪贴板已经装上了就别再聚焦：118KB 全选一次，手机上还会把软键盘顶出来
+      selectValue: !copied,
+    });
+  }
+
+  /**
+   * 选一个备份文件
+   *
+   * 常驻复用同一个 input：取消选择不会触发 change，每点一次新建一个的话
+   * 那个隐藏节点就永远留在 DOM 里（实测取消三次就攒了三个）。
+   * 复用带来的代价是每次要先清 value，否则重复选同一个文件不触发 change。
+   */
+  let importInput: HTMLInputElement | null = null;
+  function pickImportFile(): void {
+    if (!importInput) {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "application/json,.json";
+      input.style.display = "none";
+      input.addEventListener("change", () => {
+        const file = input.files?.[0];
+        input.value = "";
+        if (file) void importDataFile(file);
+      });
+      document.body.append(input);
+      importInput = input;
+    }
+    importInput.value = "";
+    importInput.click();
+  }
+
+  async function importDataFile(file: File): Promise<void> {
+    // 覆盖前先把笔记面板压着的改动落进库里，不然这份底里少最后一次编辑
+    noteView.flush();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+    } catch {
+      await alertDialog(`「${file.name}」不是有效的 JSON 文件。`, "导入失败");
+      return;
+    }
+
+    const next = normalizeDB(parsed);
+    if (next.subjectOrder.length === 0) {
+      await alertDialog("文件里没有找到可识别的学科 / 章节。", "导入失败");
+      return;
+    }
+    // 折叠态在 2.0 是视图态：旧备份写在节点上，本机备份放在顶层快照里，两种都捞
+    const collapsed = { ...collectExportCollapsed(parsed), ...collectLegacyCollapsed(parsed) };
+
+    const counts = countContent(next);
+    const had = countContent(dbStore.get());
+    const ok = await confirmDialog({
+      title: "导入数据",
+      message:
+        `将导入 ${countsLine(counts)}。\n\n` +
+        (had.subjects > 0
+          ? `当前 ${countsLine(had)} 会被整库覆盖。\n` +
+            "覆盖前自动留一份底，之后可在「学科 / 章管理」里撤回上次导入；" +
+            "这份底存在本机，刷新、重启都还在。"
+          : "现在库里没有内容，直接导入即可。"),
+      okText: "导入并覆盖",
+      danger: true,
+    });
+    if (!ok) return;
+
+    if (had.subjects > 0) writePreImportSnapshot();
+    applyWholeDB(next, collapsed);
+    await alertDialog(`已导入 ${countsLine(counts)}。`, "导入完成");
+  }
+
+  /** 整库换内容 + 回到干净的一章：导入和撤回走同一条落库路径 */
+  function applyWholeDB(next: DB, collapsed: Record<string, true>): void {
+    mutateDB((db) => {
+      db.subjects = next.subjects;
+      db.subjectOrder = next.subjectOrder;
+    });
+    viewStore.update((v) => {
+      v.current.subjectId = null;
+      v.current.chapterId = null;
+      v.current.subMapId = null;
+      v.selectedNodeId = null;
+      v.noteId = null;
+      v.collapsed = collapsed;
+      v.depthLevel = 0;
+      v.pane = "map";
+      v.mode = "edit";
+    });
+    ensureSelection();
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => canvas.fit());
+  }
+
+  function writePreImportSnapshot(): void {
+    try {
+      saveJSON(
+        storage,
+        KEYS.preimport,
+        makePreImportSnapshot(dbStore.get(), viewStore.get().collapsed, Date.now()),
+      );
+    } catch {
+      // 留底写不下（配额满）也不该挡住导入：用户已经明确点过「导入并覆盖」
+    }
+  }
+
+  function readPreImportSnapshot(): PreImportSnapshot | null {
+    return parsePreImportSnapshot(loadJSON<unknown>(storage, KEYS.preimport).value);
+  }
+
+  /**
+   * 换回导入前那份底
+   *
+   * 换之前把当前内容再钉一次底，所以撤错了还能再撤一次换回来。
+   */
+  async function revertImportFlow(snap: PreImportSnapshot): Promise<void> {
+    const back = countContent(snap.db);
+    const now = countContent(dbStore.get());
+    const ok = await confirmDialog({
+      title: "撤回上次导入",
+      message:
+        `换回 ${snapshotTimeLabel(snap.at, new Date())} 留的底：${countsLine(back)}。\n\n` +
+        `现在库里的 ${countsLine(now)} 会顶掉这份底；撤错了可以再撤一次换回来。`,
+      okText: "换回去",
+      danger: true,
+    });
+    if (!ok) return;
+
+    noteView.flush();
+    writePreImportSnapshot();
+    applyWholeDB(snap.db, snap.collapsed);
+    await alertDialog(`已换回 ${countsLine(back)}。`, "撤回完成");
+  }
+
+  async function createSubjectFlow(): Promise<void> {
+    const name = await askText({
+      title: "新建学科",
+      placeholder: "例如：政治 / 英语 / 信息技术",
+      okText: "创建",
+    });
+    if (!name?.trim()) return;
+
+    const sid = makeSubjectId();
+    const cid = makeChapterId();
+    const subject = emptySubject(sid, name.trim());
+    const chapter = emptyChapter(cid, "新章");
+    subject.chapters[cid] = chapter;
+    subject.order = [cid];
+
+    mutateDB((db) => {
+      db.subjects[sid] = subject;
+      db.subjectOrder.push(sid);
+    });
+    viewStore.update((v) => {
+      v.current.subjectId = sid;
+      v.current.chapterId = cid;
+      v.current.subMapId = null;
+      v.selectedNodeId = null;
+      v.noteId = null;
+    });
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => canvas.fit());
+  }
+
+  async function renameSubjectFlow(sid: string): Promise<void> {
+    const subject = dbStore.get().subjects[sid];
+    if (!subject) return;
+    const name = await askText({
+      title: "重命名学科",
+      value: subject.name,
+      okText: "保存",
+    });
+    if (!name?.trim() || name.trim() === subject.name) return;
+    mutateDB((db) => {
+      const s = db.subjects[sid];
+      if (s) s.name = name.trim();
+    });
+  }
+
+  async function deleteSubject(sid: string): Promise<void> {
+    const subject = dbStore.get().subjects[sid];
+    if (!subject) return;
+    const noteCount = Object.keys(subject.notes).length;
+    const ok = await confirmDialog({
+      title: "删除学科",
+      message:
+        `删除学科「${subject.name}」？\n` +
+        `${subject.order.length} 章、${noteCount} 份笔记会一起删除。`,
+      okText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+    mutateDB((db) => {
+      delete db.subjects[sid];
+      db.subjectOrder = db.subjectOrder.filter((id) => id !== sid);
+    });
+    viewStore.update((v) => {
+      if (v.current.subjectId === sid) {
+        v.current.subjectId = null;
+        v.current.chapterId = null;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+        v.noteId = null;
+      }
+    });
+    ensureSelection();
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  async function createChapterFlow(sid: string): Promise<void> {
+    const subject = dbStore.get().subjects[sid];
+    if (!subject) {
+      await alertDialog("先建一个学科，章挂在学科下面。", "还没有学科");
+      return;
+    }
+    const name = await askText({
+      title: "新建章",
+      value: "新章",
+      placeholder: "例如：第三章 社会主义改造理论",
+      okText: "创建",
+    });
+    if (!name?.trim()) return;
+
+    const cid = makeChapterId();
+    mutateDB((db) => {
+      const s = db.subjects[sid];
+      if (!s) return;
+      s.chapters[cid] = emptyChapter(cid, name.trim());
+      s.order.push(cid);
+    });
+    viewStore.update((v) => {
+      v.current.subjectId = sid;
+      v.current.chapterId = cid;
+      v.current.subMapId = null;
+      v.selectedNodeId = null;
+    });
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  async function renameChapterFlow(sid: string, cid: string): Promise<void> {
+    const chapter = dbStore.get().subjects[sid]?.chapters[cid];
+    if (!chapter) return;
+    const name = await askText({
+      title: "重命名章",
+      value: chapter.name,
+      okText: "保存",
+    });
+    if (!name?.trim() || name.trim() === chapter.name) return;
+    mutateDB((db) => {
+      const ch = db.subjects[sid]?.chapters[cid];
+      if (ch) ch.name = name.trim();
+    });
+  }
+
+  async function deleteChapter(sid: string, cid: string): Promise<void> {
+    const subject = dbStore.get().subjects[sid];
+    const chapter = subject?.chapters[cid];
+    if (!subject || !chapter) return;
+    const ok = await confirmDialog({
+      title: "删除章",
+      message: `删除章「${chapter.name}」？\n章里的节点和连线会一起删除（笔记不受影响）。`,
+      okText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+
+    mutateDB((db) => {
+      const s = db.subjects[sid];
+      if (!s) return;
+      delete s.chapters[cid];
+      s.order = s.order.filter((id) => id !== cid);
+    });
+    viewStore.update((v) => {
+      if (v.current.chapterId === cid) {
+        v.current.chapterId = null;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+      }
+    });
+    ensureSelection();
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  // ─────────────────────────── 子图 ───────────────────────────
+
+  function openSubMap(fid: string | null): void {
+    viewStore.update((v) => {
+      v.current.subMapId = fid;
+      v.selectedNodeId = null;
+    });
+    saver.schedule();
+    syncFromView();
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  /** 在某个节点上开一张子图：挂在当前章下面，节点用 child 指过去 */
+  async function createSubMapFlow(nodeId: string): Promise<void> {
+    const chapter = chapterNow();
+    const node = mapNow()?.nodes.find((n) => n.id === nodeId);
+    if (!chapter || !node) return;
+
+    const guess = node.text.trim().replace(/\s+/g, " ").slice(0, 20) || "子图";
+    const name = await askText({
+      title: "新建子图",
+      value: guess,
+      placeholder: "例如：新民主主义革命理论",
+      okText: "创建",
+    });
+    if (!name?.trim()) return;
+
+    const fid = makeFileId();
+    mutateDB((db) => {
+      const ch = chapterNow(db);
+      if (!ch) return;
+      ch.subMaps[fid] = { id: fid, name: name.trim(), owner: null, nodes: [], links: [] };
+      if (!ch.subMapOrder.includes(fid)) ch.subMapOrder.push(fid);
+      const n = mapNow(db)?.nodes.find((x) => x.id === nodeId);
+      if (n) n.child = fid;
+    });
+    openSubMap(fid);
+  }
+
+  /** 导轨上的「新建子图」：不挂在节点上，独立一张图，照样挂在当前章下面 */
+  async function createLooseSubMapFlow(): Promise<void> {
+    if (!chapterNow()) {
+      await alertDialog("先建一章，子图挂在章下面。", "还没有章");
+      return;
+    }
+    const name = await askText({
+      title: "新建子图",
+      placeholder: "例如：新民主主义革命理论",
+      okText: "创建",
+    });
+    if (!name?.trim()) return;
+
+    const fid = makeFileId();
+    mutateDB((db) => {
+      const ch = chapterNow(db);
+      if (!ch) return;
+      ch.subMaps[fid] = { id: fid, name: name.trim(), owner: null, nodes: [], links: [] };
+      if (!ch.subMapOrder.includes(fid)) ch.subMapOrder.push(fid);
+    });
+    openSubMap(fid);
+  }
+
+  async function renameSubMapFlow(fid: string): Promise<void> {
+    const sub = chapterNow()?.subMaps[fid];
+    if (!sub) return;
+    const name = await askText({
+      title: "重命名子图",
+      value: sub.name,
+      okText: "保存",
+    });
+    if (!name?.trim() || name.trim() === sub.name) return;
+    mutateDB((db) => {
+      const s = chapterNow(db)?.subMaps[fid];
+      if (s) s.name = name.trim();
+    });
+  }
+
+  async function deleteSubMap(fid: string): Promise<void> {
+    const chapter = chapterNow();
+    const sub = chapter?.subMaps[fid];
+    if (!chapter || !sub) return;
+    const ok = await confirmDialog({
+      title: "删除子图",
+      message:
+        `删除子图「${sub.name}」？\n` +
+        `里面的 ${sub.nodes.length} 个节点会一起删除，章主图不受影响。`,
+      okText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+
+    mutateDB((db) => {
+      const ch = chapterNow(db);
+      if (!ch) return;
+      delete ch.subMaps[fid];
+      ch.subMapOrder = ch.subMapOrder.filter((x) => x !== fid);
+      // 指过来的节点要一起清掉，否则节点菜单点进去是空的
+      for (const doc of [ch.map, ...Object.values(ch.subMaps)]) {
+        for (const n of doc.nodes) if (n.child === fid) delete n.child;
+      }
+    });
+    if (viewStore.get().current.subMapId === fid) {
+      viewStore.update((v) => {
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+      });
+      requestAnimationFrame(() => {
+        canvas.resize();
+        canvas.fit();
+      });
+    }
+    saver.schedule();
+    syncFromView();
+  }
+
+  // ─────────────────────────── 笔记操作 ───────────────────────────
+
+  async function createNoteFlow(): Promise<void> {
+    const subject = subjectNow();
+    if (!subject) {
+      await alertDialog("先建一个学科，笔记载在学科下面。", "还没有学科");
+      return;
+    }
+    const title = await askText({
+      title: "新建笔记",
+      value: "新笔记",
+      placeholder: "例如：第三章 社会主义改造理论",
+      okText: "创建",
+    });
+    if (!title?.trim()) return;
+
+    const note = createNote(title.trim());
+    mutateDB((db) => {
+      const s = subjectNow(db);
+      if (s) s.notes[note.id] = note;
+    }, false);
+    viewStore.update((v) => {
+      v.noteId = note.id;
+      v.pane = "note";
+    });
+    saver.schedule();
+    syncFromView();
+  }
+
+  function blocksToCards(blocks: ParsedBlock[]): Card[] {
+    return blocks.map((block) => {
+      const text = block.text.trim();
+      if (countHoles(text) > 0) return createCard("", text, "cloze");
+
+      const lines = text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const first = lines[0] ?? "";
+
+      const looksLikeQuestion =
+        /[？?]$/.test(first) ||
+        /^(简述|为什么|如何|怎样|谈谈|试述|说明|分析|论述)/.test(first);
+
+      if (looksLikeQuestion) {
+        return createCard(first, lines.slice(1).join("\n"), "basic");
+      }
+      if (block.isHeading) {
+        return createCard(first, lines.slice(1).join("\n"), "basic");
+      }
+      return createCard("", text, "basic");
+    });
+  }
+
+  function importIntoNote(): void {
+    const note = currentNote();
+    if (!note) return;
+
+    pasteImport.open({
+      defaultTitle: note.title,
+      hideTitle: true,
+      onConfirm: async ({ blocks }) => {
+        const cards = blocksToCards(blocks);
+        if (cards.length === 0) {
+          await alertDialog("切出来的块都是空的。", "没什么可导入");
+          return;
+        }
+        // ★ 记一次历史：批量灌卡是有分量的动作，错了要能一步退回，
+        //   而逐字符改卡仍然不记（否则每敲一个字压一帧快照）。
+        mutateDB((db) => {
+          const target = noteById(db, viewStore.get().noteId);
+          if (!target) return;
+          target.cards.push(...cards);
+          target.updatedAt = Date.now();
+        });
+      },
+      onCancel: () => {},
+    });
+  }
+
+  // ─────────────────────────── 导轨 ───────────────────────────
+
+  /**
+   * 导轨行：外层只是排版盒，选中 / 更多各是一个平级按钮 ——
+   * button 套 button 是非法嵌套，读屏会把两个动作糊成一个。
+   * 左轨由 .active 画在行上，点哪儿都算选中这一行。
+   */
+  function railRow(
+    label: string,
+    active: boolean,
+    onPick: () => void,
+    menu?: () => MenuItem[],
+  ): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "mm-rail-item" + (active ? " active" : "");
+
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "mm-rail-pick";
+    if (active) pick.setAttribute("aria-current", "true");
+
+    const text = document.createElement("span");
+    text.className = "mm-rail-text";
+    text.textContent = label;
+    text.title = label;
+    pick.append(text);
+    pick.addEventListener("click", onPick);
+    row.append(pick);
+
+    if (menu) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "mm-rail-more";
+      more.setAttribute("aria-label", `${label} 的更多操作`);
+      more.append(icon("more"));
+      more.addEventListener("click", () => {
+        const rect = more.getBoundingClientRect();
+        contextMenu.open(rect.left, rect.bottom + 6, menu());
+      });
+      row.append(more);
+    }
+    return row;
+  }
+
+  function railAddRow(label: string, onPick: () => void): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "mm-rail-item mm-rail-add";
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "mm-rail-pick";
+    const text = document.createElement("span");
+    text.className = "mm-rail-text";
+    text.textContent = label;
+    pick.append(icon("plus"), text);
+    pick.addEventListener("click", onPick);
+    row.append(pick);
+    return row;
+  }
+
+  function subjectMenu(s: Subject): MenuItem[] {
+    return [
+      { label: "新建章…", onClick: () => void createChapterFlow(s.id) },
+      { label: "重命名学科…", divider: true, onClick: () => void renameSubjectFlow(s.id) },
+      { label: "删除学科", danger: true, onClick: () => void deleteSubject(s.id) },
+    ];
+  }
+
+  function chapterMenu(sid: string, c: Chapter): MenuItem[] {
+    return [
+      { label: "新建子图…", onClick: () => void createLooseSubMapFlow() },
+      { label: "重命名章…", divider: true, onClick: () => void renameChapterFlow(sid, c.id) },
+      { label: "删除章", danger: true, onClick: () => void deleteChapter(sid, c.id) },
+    ];
+  }
+
+  function subMapMenu(fid: string): MenuItem[] {
+    return [
+      { label: "重命名子图…", onClick: () => void renameSubMapFlow(fid) },
+      { label: "删除子图", danger: true, onClick: () => void deleteSubMap(fid) },
+    ];
+  }
+
+  /** 换图/换章之后把视图拉回来：导图页才需要，笔记页动画布没有意义 */
+  function refocusMap(): void {
+    if (viewStore.get().pane !== "map") return;
+    requestAnimationFrame(() => {
+      canvas.resize();
+      canvas.fit();
+    });
+  }
+
+  function openSubject(sid: string): void {
+    const subject = dbStore.get().subjects[sid];
+    if (!subject) return;
+    noteView.flush();
+    viewStore.update((v) => {
+      v.current.subjectId = sid;
+      v.current.chapterId = subject.order[0] ?? null;
+      v.current.subMapId = null;
+      v.selectedNodeId = null;
+      v.noteId = listNotes(subject)[0]?.id ?? null;
+    });
+    saver.schedule();
+    syncFromView();
+    refocusMap();
+  }
+
+  function openChapter(cid: string): void {
+    const v = viewStore.get();
+    if (v.current.chapterId === cid && !v.current.subMapId) return;
+    viewStore.update((draft) => {
+      draft.current.chapterId = cid;
+      draft.current.subMapId = null;
+      draft.selectedNodeId = null;
+    });
+    saver.schedule();
+    syncFromView();
+    refocusMap();
+  }
+
+  let railSig = "";
+
+  function railParts() {
+    const db = dbStore.get();
+    const v = viewStore.get();
+    const subjects = db.subjectOrder
+      .map((id) => db.subjects[id])
+      .filter((s): s is Subject => Boolean(s));
+    const subject = v.current.subjectId ? db.subjects[v.current.subjectId] ?? null : null;
+    const chapters = subject
+      ? subject.order.map((id) => subject.chapters[id]).filter((c): c is Chapter => Boolean(c))
+      : [];
+    const chapter = subject && v.current.chapterId
+      ? subject.chapters[v.current.chapterId] ?? null
+      : null;
+    const subs = chapter
+      ? chapter.subMapOrder
+          .map((fid) => chapter.subMaps[fid])
+          .filter((f): f is SubMap => Boolean(f))
+      : [];
+    return { v, subjects, subject, chapters, chapter, subs };
+  }
+
+  function renderRail(): void {
+    const { v, subjects, subject, chapters, chapter, subs } = railParts();
+
+    const sig = [
+      v.current.subjectId,
+      v.current.chapterId,
+      v.current.subMapId,
+      subjects.map((s) => `${s.id}:${s.name}`).join("|"),
+      chapters.map((c) => `${c.id}:${c.name}`).join("|"),
+      subs.map((f) => `${f.id}:${f.name}`).join("|"),
+    ].join("#");
+
+    if (sig === railSig) return;
+    railSig = sig;
+    railScroll.innerHTML = "";
+
+    if (subjects.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "mm-rail-empty";
+      empty.textContent = "还没有学科，点上面的 ＋ 建一个。";
+      railScroll.append(empty);
+      return;
+    }
+
+    for (const s of subjects) {
+      railScroll.append(railRow(s.name, s.id === v.current.subjectId, () => openSubject(s.id), () => subjectMenu(s)));
+      if (s.id !== v.current.subjectId || !subject) continue;
+
+      const groupBox = document.createElement("div");
+      groupBox.className = "mm-rail-sub mm-rail-map-only";
+      for (const c of chapters) {
+        const active = c.id === v.current.chapterId;
+        groupBox.append(
+          railRow(c.name, active, () => openChapter(c.id), () => chapterMenu(subject.id, c)),
+        );
+        if (!active || !chapter || c.id !== chapter.id) continue;
+
+        const subBox = document.createElement("div");
+        subBox.className = "mm-rail-sub";
+        subBox.append(railRow("章主图", !v.current.subMapId, () => openSubMap(null)));
+        for (const f of subs) {
+          subBox.append(
+            railRow(f.name, f.id === v.current.subMapId, () => openSubMap(f.id), () => subMapMenu(f.id)),
+          );
+        }
+        subBox.append(railAddRow("新建子图", () => void createLooseSubMapFlow()));
+        groupBox.append(subBox);
+      }
+      groupBox.append(railAddRow("新建章", () => void createChapterFlow(subject.id)));
+      railScroll.append(groupBox);
+    }
+  }
+
+  function renderCrumb(): void {
+    const { v, subject, chapter } = railParts();
+    const sub = v.current.subMapId && chapter ? chapter.subMaps[v.current.subMapId] ?? null : null;
+    crumbPath.textContent = subject
+      ? chapter
+        ? `${subject.name} · ${chapter.name}`
+        : subject.name
+      : "还没有学科";
+    crumbLeaf.textContent = sub ? sub.name : chapter ? "章主图" : "—";
+    crumb.title = `${crumbPath.textContent} / ${crumbLeaf.textContent}`;
+  }
+
+  let lastPane: "map" | "note" | null = null;
+  // 若启动时停在笔记页，画布处于隐藏状态，首次切回导图需要主动适配一次
+  let mapShownOnce = initialView.pane === "map";
+
+  // ── 手机端布局状态 ──
+  const phoneQuery = window.matchMedia("(max-width: 760px)");
+  // 抽屉是临时态：桌面上「导轨常开」的偏好不该让手机一进来就挡住画布
+  let mobileRailOpen = false;
+
+  function railIsOpen(): boolean {
+    return phoneQuery.matches ? mobileRailOpen : viewStore.get().railOpen;
+  }
+
+  function applyRailState(): void {
+    const open = railIsOpen();
+    document.body.dataset.rail = open ? "on" : "off";
+    railToggle.setAttribute("aria-pressed", String(open));
+    mobileRailBtn.setAttribute("aria-expanded", String(phoneQuery.matches && mobileRailOpen));
+    railScrim.setAttribute("aria-hidden", String(!(phoneQuery.matches && mobileRailOpen)));
+  }
+
+  function setMobileRail(open: boolean): void {
+    if (mobileRailOpen === open) return;
+    mobileRailOpen = open;
+    applyRailState();
+  }
+
+  function toggleRail(): void {
+    if (phoneQuery.matches) {
+      setMobileRail(!mobileRailOpen);
+      return;
+    }
+    viewStore.update((v) => {
+      v.railOpen = !v.railOpen;
+    });
+    saver.schedule();
+    // 导轨占的宽度一变，画布可用区域就跟着变，不重算一次会留白或裁切
+    requestAnimationFrame(() => canvas.resize());
+  }
+
+  function syncFromView(): void {
+    const st = viewStore.get();
+    const db = dbStore.get();
+    const showMap = st.pane === "map";
+
+    document.body.dataset.mode = st.mode;
+    document.body.dataset.pane = st.pane;
+
+    mapTab.classList.toggle("active", showMap);
+    noteTab.classList.toggle("active", !showMap);
+    mapTab.setAttribute("aria-selected", String(showMap));
+    noteTab.setAttribute("aria-selected", String(!showMap));
+    // 导轨开关的按下态直接交给 aria-pressed，CSS 认它，不必再维护第二个类
+    applyRailState();
+    // 撤销 / 重做对两个模块都有意义（笔记的批量导入要能退），所以两个面板都留着
+    mapTools.style.display = showMap ? "" : "none";
+    reviewBtn.style.display = showMap ? "" : "none";
+
+    reviewLabel.textContent = st.mode === "edit" ? "复习模式" : "退出复习";
+    reviewBtn.setAttribute("aria-pressed", String(st.mode === "review"));
+    reviewBtn.classList.toggle("primary", st.mode === "edit");
+    undoBtn.disabled = undoStack.length === 0;
+    redoBtn.disabled = redoStack.length === 0;
+    mobileUndoBtn.disabled = undoBtn.disabled;
+    mobileRedoBtn.disabled = redoBtn.disabled;
+    // 复习时不添卡，避免把抽背现场改成编辑现场
+    mobileAddBtn.disabled = !showMap || st.mode === "review";
+
+    renderRail();
+    renderCrumb();
+
+    const subject = st.current.subjectId ? db.subjects[st.current.subjectId] ?? null : null;
+    const notes = subject ? listNotes(subject) : [];
+    const chapter = chapterNow(db);
+    railFoot.textContent = showMap
+      ? chapter
+        ? `${mapNow(db)?.nodes.length ?? 0} 节点 · ${chapter.subMapOrder.length} 子图`
+        : "还没有章"
+      : `${notes.length} 份笔记`;
+
+    mapPane.style.display = showMap ? "" : "none";
+    noteView.pane.style.display = showMap ? "none" : "";
+
+    if (showMap) {
+      const map = mapNow(db) ?? emptyMapDoc();
+      canvas.setData(map, st.collapsed, st.selectedNodeId);
+      zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
+      emptyHint.style.display = map.nodes.length === 0 ? "" : "none";
+
+      if (st.mode === "review" && mask.active) {
+        const centerId = findCenterId(map);
+        canvas.setMask(computeMaskMap(mask, map, centerId));
+        const p = maskProgress(mask, map);
+        maskInfo.textContent = `已揭示 ${p.revealed} / ${p.total}`;
+        maskToolbar.style.display = "";
+      } else {
+        canvas.setMask(null);
+        maskInfo.textContent = "";
+        maskToolbar.style.display = "none";
+      }
+    } else {
+      maskToolbar.style.display = "none";
+    }
+
+    noteView.setNotes(notes, st.noteId);
+
+    const paneChanged = lastPane !== st.pane;
+    lastPane = st.pane;
+    if (showMap && paneChanged) {
+      const centerId = pendingCenterNodeId;
+      const needsInitialView = !mapShownOnce;
+      mapShownOnce = true;
+      pendingCenterNodeId = null;
+      requestAnimationFrame(() => {
+        canvas.resize();
+        if (needsInitialView) canvas.fit();
+        else if (centerId) canvas.centerOnNode(centerId);
+      });
+    }
+  }
+
+  // ─────────────────────────── 顶栏交互 ───────────────────────────
+
+  function setPane(pane: "map" | "note"): void {
+    if (viewStore.get().pane === pane) return;
+    if (phoneQuery.matches) setMobileRail(false);
+    noteView.flush();
+    if (pane === "map") {
+      pendingCenterNodeId = viewStore.get().selectedNodeId;
+    }
+    viewStore.update((v) => {
+      v.pane = pane;
+    });
+    saver.schedule();
+    syncFromView();
+  }
+
+  mapTab.addEventListener("click", () => setPane("map"));
+  noteTab.addEventListener("click", () => setPane("note"));
+
+  // ── 导轨：开合 + 新建学科 + 管理 ──
+  railToggle.addEventListener("click", toggleRail);
+
+  // ── 手机底部操作条 ──
+  mobileRailBtn.addEventListener("click", toggleRail);
+  mobileUndoBtn.addEventListener("click", undo);
+  mobileRedoBtn.addEventListener("click", redo);
+  railScrim.addEventListener("click", () => setMobileRail(false));
+
+  // 抽屉里点中条目就收起来；只认「选中」那一下，⋯ 菜单不在此列
+  railScroll.addEventListener("click", (e) => {
+    if (!phoneQuery.matches || !mobileRailOpen) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (target?.closest(".mm-rail-pick")) {
+      // 让本行的打开动作先落地：renderRail 可能当场把这行换掉
+      setTimeout(() => setMobileRail(false), 0);
+    }
+  });
+
+  function openMobileMenuAbove(anchor: HTMLElement, items: MenuItem[]): void {
+    const rect = anchor.getBoundingClientRect();
+    contextMenu.open(rect.left, rect.top - 8, items, { above: anchor });
+  }
+
+  mobileAddBtn.addEventListener("click", () => {
+    if (viewStore.get().mode === "review") return;
+    const selected = viewStore.get().selectedNodeId;
+    const items: MenuItem[] = [];
+    if (selected) {
+      items.push(
+        { label: "新建子节点", onClick: () => beginChildEditor(selected) },
+        { label: "新建同级节点", onClick: () => beginSiblingEditor(selected) },
+        { label: "在画布中央新建", divider: true, onClick: () => canvas.startNewNodeAtCenter() },
+      );
+    } else {
+      items.push({ label: "在画布中央新建", onClick: () => canvas.startNewNodeAtCenter() });
+    }
+    openMobileMenuAbove(mobileAddBtn, items);
+  });
+
+  mobileZoomBtn.addEventListener("click", () => {
+    openMobileMenuAbove(mobileZoomBtn, [
+      { label: "放大", onClick: () => canvas.setZoom(canvas.zoom * 1.15) },
+      { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
+      { label: "适应窗口", onClick: () => canvas.fit() },
+      { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
+    ]);
+  });
+
+  mobileMoreBtn.addEventListener("click", () => {
+    const st = viewStore.get();
+    const settings = settingsStore.get();
+    const items: MenuItem[] = [];
+    if (st.pane === "map") {
+      items.push({ label: "整理排版", onClick: tidyMap });
+      items.push({
+        label: st.mode === "review" ? "退出复习模式" : "进入复习模式",
+        onClick: toggleReview,
+      });
+    }
+    items.push({
+      label: settings.theme === "dark" ? "切换到浅色" : "切换到深色",
+      divider: st.pane === "map",
+      onClick: () => {
+        settingsStore.update((s) => {
+          s.theme = s.theme === "dark" ? "light" : "dark";
+        });
+      },
+    });
+    for (const [value, label] of [
+      ["sm", "小"],
+      ["md", "标准"],
+      ["lg", "大"],
+    ] as const) {
+      items.push({
+        label: `${settings.fontSize === value ? "✓ " : ""}字号：${label}`,
+        onClick: () => {
+          settingsStore.update((s) => {
+            s.fontSize = value;
+          });
+        },
+      });
+    }
+    openMobileMenuAbove(mobileMoreBtn, items);
+  });
+
+  // 跨断点时收起抽屉，并按另一套规则恢复导轨显隐
+  phoneQuery.addEventListener("change", () => {
+    mobileRailOpen = false;
+    applyRailState();
+    requestAnimationFrame(() => canvas.resize());
+  });
+
+  newSubjectBtn.addEventListener("click", () => void createSubjectFlow());
+  manageBtn.addEventListener("click", () => openManageMenu(manageBtn));
+
+  undoBtn.addEventListener("click", undo);
+  redoBtn.addEventListener("click", redo);
+  tidyBtn.addEventListener("click", tidyMap);
+
+  // ── 外观：主题与字号 ──
+  function applySettings(s: Settings): void {
+    const root = document.documentElement;
+    root.dataset.theme = s.theme;
+    root.dataset.font = s.fontSize;
+    root.style.setProperty("--fs-k", FONT_SCALE[s.fontSize]);
+    // 图标画的是「现在是哪一种」，动作交给 title
+    themeBtn.innerHTML = "";
+    themeBtn.append(icon(s.theme === "dark" ? "moon" : "sun"));
+    themeBtn.title = s.theme === "dark" ? "切换到浅色" : "切换到深色";
+    themeBtn.setAttribute("aria-pressed", String(s.theme === "dark"));
+    fontSelect.value = s.fontSize;
+  }
+
+  themeBtn.addEventListener("click", () => {
+    settingsStore.update((s) => {
+      s.theme = s.theme === "dark" ? "light" : "dark";
+    });
+  });
+
+  fontSelect.addEventListener("change", () => {
+    const next = fontSelect.value as Settings["fontSize"];
+    settingsStore.update((s) => {
+      s.fontSize = next;
+    });
+  });
+
+  settingsStore.subscribe((s) => {
+    applySettings(s);
+    saver.schedule();
+  });
+
+  applySettings(settingsStore.get());
+
+  fitBtn.addEventListener("click", () => canvas.fit());
+  zoomInBtn.addEventListener("click", () => canvas.setZoom(canvas.zoom * 1.15));
+  zoomOutBtn.addEventListener("click", () => canvas.setZoom(canvas.zoom / 1.15));
+
+  function toggleReview(): void {
+    const next = viewStore.get().mode === "edit" ? "review" : "edit";
+    viewStore.update((v) => {
+      v.mode = next;
+    });
+    if (next === "review") activateMask(mask);
+    else deactivateMask(mask);
+    saver.schedule();
+    syncFromView();
+  }
+
+  reviewBtn.addEventListener("click", toggleReview);
+
+  // ── 键盘 ──
+  window.addEventListener("keydown", (e) => {
+    if (document.querySelector(".mm-modal-mask, .mm-context-menu")) return;
+
+    if (e.key === "Escape" && mobileRailOpen) {
+      setMobileRail(false);
+      return;
+    }
+
+    // target 不一定是元素（programmatic dispatch 会落在 window / document 上），
+    // 按 NoteView 的同款写法先判定，别对着非元素调 closest。
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    const typing = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
+    const mod = e.ctrlKey || e.metaKey;
+
+    // 正在输入框里打字时，快捷键（含 Ctrl+Z）交给输入框自己处理
+    if (typing) return;
+
+    // 撤销 / 重做：两个面板都要能用（笔记的批量导入同样要能退）
+    if (mod && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      redo();
+      return;
+    }
+
+    // 以下是画布专属键位
+    if (viewStore.get().pane !== "map") return;
+
+    const selected = viewStore.get().selectedNodeId;
+
+    if (e.key === "Tab") {
+      if (!selected) return;
+      e.preventDefault();
+      beginChildEditor(selected);
+      return;
+    }
+    if (e.key === "Enter") {
+      if (!selected) return;
+      e.preventDefault();
+      beginSiblingEditor(selected);
+      return;
+    }
+    if (e.key === "F2") {
+      if (!selected) return;
+      e.preventDefault();
+      canvas.startEditNode(selected);
+      return;
+    }
+    if (e.key === "Delete") {
+      if (!selected) return;
+      e.preventDefault();
+      void deleteNode(selected);
+      return;
+    }
+    if (e.key === "Escape") {
+      if (viewStore.get().mode === "review") toggleReview();
+      else if (selected) selectNode(null);
+    }
+  });
+
+  // ── 初次渲染 ──
+  dbStore.subscribe(() => syncFromView());
+  viewStore.subscribe(() => syncFromView());
+  syncFromView();
+
+  const fitWhenReady = (delay: number): void => {
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        canvas.resize();
+        canvas.fit();
+        zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
+      }, delay);
+    });
+  };
+
+  fitWhenReady(0);
+  fitWhenReady(120);
+
+  if (document.fonts?.ready) {
+    document.fonts.ready.then(() => {
+      canvas.resize();
+      canvas.fit();
+      zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
+    });
+  }
+
+  window.addEventListener("resize", () => canvas.resize());
+  window.addEventListener("beforeunload", () => {
+    noteView.flush();
+    saver.flush();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      noteView.flush();
+      saver.flush();
+    }
+  });
+}
+
+// ─────────────────────────── 存储 ───────────────────────────
+
+function getStorage(): StorageLike {
+  try {
+    const test = "__mm_test__";
+    localStorage.setItem(test, "1");
+    localStorage.removeItem(test);
+    return localStorage;
+  } catch {
+    const mem = new Map<string, string>();
+    return {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => void mem.set(k, v),
+      removeItem: (k) => void mem.delete(k),
+    };
+  }
+}
+
+// 启动
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}

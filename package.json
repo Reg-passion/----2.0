@@ -1,0 +1,20 @@
+{
+  "name": "mindmap2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "思维导图 2.0 —— 导图是线索，笔记是内容",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings run-tests.mjs",
+    "test:core": "node --experimental-strip-types --no-warnings run-tests.mjs packages/core",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json && node scripts/build-assets.mjs",
+    "serve": "node scripts/serve.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
