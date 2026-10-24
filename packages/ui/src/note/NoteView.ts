@@ -22,6 +22,99 @@ import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
 import { alertDialog, askText, confirmDialog } from "../ui/dialogs.ts";
 
+const PHONE_MEDIA = "(max-width: 760px)";
+
+function isPhone(): boolean {
+  return window.matchMedia(PHONE_MEDIA).matches;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
+}
+
+/**
+ * 编辑器里要显示的正文：合法【关键词】的括号藏起来，只留高亮文字。
+ * 存储格式不动，仍是【】；这里只改显示。
+ */
+function keywordMarkup(value: string): string {
+  const marks = findMarks(value);
+  if (marks.length === 0) return escapeHtml(value);
+  let html = "";
+  let at = 0;
+  for (const mark of marks) {
+    html += escapeHtml(value.slice(at, mark.start));
+    // 括号只做隐形占位（visibility:hidden 仍占字宽），否则折行位置会和
+    // 真正带【】排版的 textarea 对不上，光标就会错位
+    html +=
+      `<span class="mm-kw-edit"><span class="mm-kw-bracket">【</span>` +
+      `${escapeHtml(mark.text)}<span class="mm-kw-bracket">】</span></span>`;
+    at = mark.end;
+  }
+  html += escapeHtml(value.slice(at));
+  // 末尾换行会被 pre-wrap 吃掉，补一个零宽字符保住最后一行的高度
+  if (value.endsWith("\n")) html += "\u200b";
+  return html;
+}
+
+/** textarea 里第 index 个字符在屏幕上的位置（用同款样式量的隐藏镜像） */
+function caretPoint(
+  ta: HTMLTextAreaElement,
+  index: number,
+): { left: number; top: number; height: number } {
+  const cs = getComputedStyle(ta);
+  const mirror = document.createElement("div");
+  const s = mirror.style;
+  s.position = "fixed";
+  s.left = "0";
+  s.top = "0";
+  s.visibility = "hidden";
+  s.pointerEvents = "none";
+  s.boxSizing = "border-box";
+  // clientWidth 已经扣掉边框和滚动条：镜像按它排版，折行位置才和 textarea 一模一样
+  s.width = `${ta.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
+  for (const prop of [
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-variant",
+    "letter-spacing",
+    "word-spacing",
+    "text-align",
+    "text-transform",
+    "text-indent",
+    "line-height",
+    "white-space",
+    "overflow-wrap",
+    "word-break",
+    "tab-size",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+  ]) {
+    s.setProperty(prop, cs.getPropertyValue(prop));
+  }
+  mirror.textContent = ta.value.slice(0, index);
+  const marker = document.createElement("span");
+  marker.textContent = ta.value.slice(index, index + 1) || "\u200b";
+  mirror.append(marker);
+  document.body.append(mirror);
+  const box = marker.getBoundingClientRect();
+  const taBox = ta.getBoundingClientRect();
+  const height = parseFloat(cs.lineHeight) || box.height;
+  mirror.remove();
+  return {
+    left: taBox.left + box.left - ta.scrollLeft,
+    top: taBox.top + box.top - ta.scrollTop,
+    height,
+  };
+}
+
 export interface NoteViewCallbacks {
   onSelectNote?: (noteId: string) => void;
   onCreateNote?: () => void;
@@ -44,6 +137,15 @@ export interface NoteViewOptions {
 interface PendingEdit {
   patch: { question?: string; answer?: string };
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** 一个支持「划线标记关键词」的编辑框上下文 */
+interface KeywordArea {
+  ta: HTMLTextAreaElement;
+  cardId: string;
+  field: "question" | "answer";
+  refresh: () => void;
+  sync: () => void;
 }
 
 interface StudySession {
@@ -76,6 +178,10 @@ export class NoteView {
   #structureKey: string | null = null;
   #study: StudySession | null = null;
   #pending = new Map<string, PendingEdit>();
+  #kwAreas = new WeakMap<HTMLTextAreaElement, KeywordArea>();
+  #kwSyncFrame = 0;
+  #markFloat: HTMLButtonElement;
+  #markCtx: KeywordArea | null = null;
 
   constructor(opts: NoteViewOptions) {
     this.#cb = opts.callbacks ?? {};
@@ -145,6 +251,39 @@ export class NoteView {
     // 背诵快捷键：只在背诵模式生效；输入框/下拉里不抢键
     window.addEventListener("keydown", (e) => this.#onKeyDown(e));
     window.addEventListener("beforeunload", () => this.flush());
+
+    // ── 选区旁浮出的「标记」按钮 ──
+    this.#markFloat = document.createElement("button");
+    this.#markFloat.type = "button";
+    this.#markFloat.className = "mm-btn primary mm-btn-sm mm-kw-float";
+    this.#markFloat.textContent = "标记";
+    this.#markFloat.title = "把选中的文字标成关键词（存成【】）";
+    // 别让按钮抢走 textarea 的选区
+    this.#markFloat.addEventListener("mousedown", (e) => e.preventDefault());
+    this.#markFloat.addEventListener("click", () => this.#markSelection());
+    document.body.append(this.#markFloat);
+
+    // 鼠标拖选常常在 textarea 外松手，所以监听放在 document 上
+    document.addEventListener("mouseup", () => this.#syncMarkFloat());
+    window.addEventListener("keyup", () => this.#syncMarkFloat());
+    document.addEventListener(
+      "scroll",
+      () => {
+        if (!this.#markCtx) return;
+        this.#hideMarkFloat();
+      },
+      true,
+    );
+    window.addEventListener("blur", () => this.#hideMarkFloat());
+    window.addEventListener("resize", () => {
+      this.#hideMarkFloat();
+      // 宽度一变，滚动条出现与否会变，显示层要让出同样的宽度
+      if (this.#kwSyncFrame) cancelAnimationFrame(this.#kwSyncFrame);
+      this.#kwSyncFrame = requestAnimationFrame(() => {
+        this.#kwSyncFrame = 0;
+        this.#syncKeywordOverlays();
+      });
+    });
   }
 
   // ─────────────────────────── 公开 API ───────────────────────────
@@ -263,6 +402,7 @@ export class NoteView {
   // ─────────────────────────── 内容路由 ───────────────────────────
 
   #renderContent(): void {
+    this.#hideMarkFloat();
     this.#content.innerHTML = "";
     this.#titleEl = null;
     this.#metaEl = null;
@@ -412,7 +552,7 @@ export class NoteView {
 
     const hint = document.createElement("span");
     hint.className = "mm-note-toolbar-hint";
-    hint.textContent = "挖空写法：（关键词）　选中文字 → 点「挖空选中」";
+    hint.textContent = "挖空：（关键词）选中 → 点「挖空选中」　关键词：选中 → 点「标记」";
 
     toolbar.append(addBasic, addCloze, hint);
 
@@ -456,6 +596,8 @@ export class NoteView {
     }
 
     this.#content.append(head, toolbar, list);
+    // 卡片刚插进文档才有布局；第一帧补一次同步，显示层才能让出滚动条的宽度
+    this.#syncKeywordOverlays();
   }
 
   async #renameCurrent(note: Note): Promise<void> {
@@ -564,23 +706,30 @@ export class NoteView {
     fields.className = "mm-note-card-fields";
 
     if (type === "basic") {
-      const qTa = this.#textArea(
+      // 输入框先建，计数文案要引用它们；refreshCount 用一层闭包绕开先后顺序
+      let refreshCount = (): void => {};
+      const qArea = this.#keywordArea(
         card,
         "question",
         2,
         "输入问题，例如：为什么要马克思主义中国化时代化？",
+        () => refreshCount(),
       );
-      const aTa = this.#textArea(
+      const aArea = this.#keywordArea(
         card,
         "answer",
         5,
-        "输入要点。想盯住的词用【】包起来，背的时候可以把它遮住。",
+        "输入要点。选中想盯住的词 → 点「标记」，背的时候可以把它遮住。",
+        () => refreshCount(),
       );
+      const qTa = qArea.ta;
+      const aTa = aArea.ta;
+
       fields.append(
         this.#fieldLabel("正面 · 问题"),
-        qTa,
+        qArea.wrap,
         this.#fieldLabel("背面 · 答案"),
-        aTa,
+        aArea.wrap,
       );
 
       // 标的是最后一次聚焦的那个框：题干里的限定词同样值得盯
@@ -595,14 +744,15 @@ export class NoteView {
       const tools = document.createElement("div");
       tools.className = "mm-cloze-tools";
 
+      // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留
       const markBtn = document.createElement("button");
-      markBtn.className = "mm-btn mm-btn-sm";
+      markBtn.className = "mm-btn mm-btn-sm mm-kw-bottom-mark";
       markBtn.textContent = "标记关键词";
       markBtn.title = "选中文字后点这里包上【】；没选就插入空标记，光标已经在括号里，直接填词";
 
       const kwCount = document.createElement("span");
       kwCount.className = "mm-cloze-count";
-      const refreshCount = (): void => {
+      refreshCount = (): void => {
         const n = countMarks(qTa.value) + countMarks(aTa.value);
         kwCount.textContent = n > 0 ? `${n} 处关键词` : "还没标关键词";
       };
@@ -622,10 +772,9 @@ export class NoteView {
         const field = ta === qTa ? "question" : "answer";
         this.#queueUpdate(card.id, { [field]: ta.value });
         refreshCount();
+        if (field === "question") qArea.sync();
+        else aArea.sync();
       });
-
-      qTa.addEventListener("input", refreshCount);
-      aTa.addEventListener("input", refreshCount);
 
       tools.append(markBtn, kwCount);
       fields.append(tools);
@@ -717,6 +866,144 @@ export class NoteView {
     input.placeholder = placeholder;
     input.addEventListener("input", () => this.#queueUpdate(card.id, { [field]: input.value }));
     return input;
+  }
+
+  /**
+   * 问答卡的输入框（桌面端关键词划线标记）
+   *
+   * textarea 的文字是透明的，下面垫一层排版完全同步的显示层：
+   * 那里把合法【关键词】的括号藏起来、只留高亮。存储格式不变。
+   * 手机端由 CSS 关掉显示层、恢复 textarea 自己的正文，交互和原来一样。
+   */
+  #keywordArea(
+    card: Card,
+    field: "question" | "answer",
+    rows: number,
+    placeholder: string,
+    refresh: () => void,
+  ): { wrap: HTMLElement; ta: HTMLTextAreaElement; sync: () => void } {
+    const wrap = document.createElement("div");
+    wrap.className = "mm-kw-wrap";
+
+    const display = document.createElement("div");
+    display.className = `mm-kw-highlight${field === "question" ? " question" : ""}`;
+    display.setAttribute("aria-hidden", "true");
+
+    const ta = document.createElement("textarea");
+    ta.className = `mm-field-input ${field} mm-kw-input`;
+    ta.rows = rows;
+    ta.value = card[field];
+    ta.placeholder = placeholder;
+
+    const sync = (): void => {
+      display.innerHTML = keywordMarkup(ta.value);
+      display.scrollTop = ta.scrollTop;
+      display.scrollLeft = ta.scrollLeft;
+      const cs = getComputedStyle(ta);
+      const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
+      const borderRight = parseFloat(cs.borderRightWidth) || 0;
+      // 出现纵向滚动条后正文变窄，显示层也要让出同样的宽度，否则折行错位
+      const gutter = Math.max(0, ta.offsetWidth - ta.clientWidth - borderLeft - borderRight);
+      display.style.right = `${borderRight + gutter}px`;
+    };
+
+    this.#kwAreas.set(ta, { ta, cardId: card.id, field, refresh, sync });
+
+    ta.addEventListener("input", () => {
+      this.#queueUpdate(card.id, { [field]: ta.value });
+      sync();
+      refresh();
+      this.#hideMarkFloat();
+    });
+    ta.addEventListener("scroll", () => {
+      display.scrollTop = ta.scrollTop;
+      display.scrollLeft = ta.scrollLeft;
+    });
+    ta.addEventListener("select", () => {
+      if (ta.selectionStart === ta.selectionEnd) this.#hideMarkFloat();
+    });
+    ta.addEventListener("focus", sync);
+    ta.addEventListener("blur", () => this.#hideMarkFloat());
+
+    sync();
+    wrap.append(display, ta);
+    return { wrap, ta, sync };
+  }
+
+  #syncKeywordOverlays(): void {
+    for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
+      this.#kwAreas.get(ta)?.sync();
+    }
+  }
+
+  // ─────────────────────────── 划线标记关键词 ───────────────────────────
+
+  #syncMarkFloat(): void {
+    const ta = document.activeElement;
+    if (!(ta instanceof HTMLTextAreaElement)) {
+      this.#hideMarkFloat();
+      return;
+    }
+    const ctx = this.#kwAreas.get(ta);
+    if (!ctx || isPhone() || !ta.isConnected) {
+      this.#hideMarkFloat();
+      return;
+    }
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? 0;
+    if (end <= start) {
+      this.#hideMarkFloat();
+      return;
+    }
+    this.#showMarkFloat(ctx);
+  }
+
+  #showMarkFloat(ctx: KeywordArea): void {
+    const ta = ctx.ta;
+    const point = caretPoint(ta, ta.selectionEnd ?? 0);
+    this.#markCtx = ctx;
+    this.#markFloat.classList.add("on");
+
+    const gap = 8;
+    const w = this.#markFloat.offsetWidth;
+    const h = this.#markFloat.offsetHeight;
+    let left = point.left + 12;
+    // 选区上方放不下就落到这一行下面
+    let top = point.top - h - gap;
+    if (top < gap) top = point.top + point.height + gap;
+    left = Math.min(Math.max(gap, left), window.innerWidth - w - gap);
+    top = Math.min(Math.max(gap, top), window.innerHeight - h - gap);
+
+    this.#markFloat.style.left = `${Math.round(left)}px`;
+    this.#markFloat.style.top = `${Math.round(top)}px`;
+  }
+
+  #hideMarkFloat(): void {
+    if (!this.#markCtx && !this.#markFloat.classList.contains("on")) return;
+    this.#markCtx = null;
+    this.#markFloat.classList.remove("on");
+  }
+
+  #markSelection(): void {
+    const ctx = this.#markCtx;
+    if (!ctx) return;
+    const ta = ctx.ta;
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? 0;
+    if (end <= start) {
+      this.#hideMarkFloat();
+      return;
+    }
+    const selected = ta.value.slice(start, end);
+    const inserted = `【${selected}】`;
+    ta.setRangeText(inserted, start, end, "end");
+    const caret = start + inserted.length - 1;
+    ta.focus();
+    ta.setSelectionRange(caret, caret);
+    this.#queueUpdate(ctx.cardId, { [ctx.field]: ta.value });
+    ctx.sync();
+    ctx.refresh();
+    this.#hideMarkFloat();
   }
 
   // ─────────────────────────── 延迟保存 ───────────────────────────

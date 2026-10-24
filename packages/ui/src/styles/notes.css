@@ -437,6 +437,102 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* ─────────────────────── 关键词划线标记（桌面） ───────────────────────
+   textarea 自己的文字透明，显示层负责画「去掉【】、关键词高亮」的正文。
+   两层字体 / 行高 / 内距必须同源，差一点光标就会跑偏。 */
+.mm-kw-wrap {
+  position: relative;
+}
+
+.mm-kw-highlight {
+  display: none;
+}
+
+/* 只改底色，不能加 padding / 字重 / 字距，否则和 textarea 的字逐字错位 */
+.mm-kw-edit {
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+  border-radius: 2px;
+}
+
+/* 括号隐形但占位，保证折行与 textarea 完全一致 */
+.mm-kw-bracket {
+  visibility: hidden;
+}
+
+.mm-kw-float {
+  position: fixed;
+  z-index: 60;
+  display: none;
+  box-shadow: var(--el-2);
+}
+
+.mm-kw-float.on {
+  display: inline-flex;
+}
+
+@media (min-width: 761px) {
+  .mm-kw-highlight {
+    display: block;
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    bottom: 1px;
+    left: 1px;
+    padding: var(--s-2) 10px;
+    overflow: hidden;
+    pointer-events: none;
+    font-family: inherit;
+    font-size: var(--fs-body);
+    line-height: var(--lh-body);
+    color: var(--ink);
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+    border-radius: var(--r-2);
+  }
+
+  .mm-kw-highlight.question {
+    font-weight: 600;
+  }
+
+  .mm-kw-wrap {
+    background: var(--paper);
+    border-radius: var(--r-2);
+    transition: background var(--d-1) var(--ease);
+  }
+
+  .mm-kw-wrap:focus-within {
+    background: var(--panel);
+  }
+
+  .mm-kw-wrap > .mm-kw-input {
+    position: relative;
+    display: block;
+    background: transparent;
+    color: transparent;
+    caret-color: var(--accent);
+  }
+
+  .mm-kw-wrap > .mm-kw-input:focus {
+    background: transparent;
+  }
+
+  .mm-kw-wrap > .mm-kw-input::placeholder {
+    color: var(--dim);
+  }
+
+  /* 选中的字要透出底下的显示层，所以用半透明底色、字继续透明 */
+  .mm-kw-wrap > .mm-kw-input::selection {
+    color: transparent;
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .mm-kw-bottom-mark {
+    display: none;
+  }
+}
+
 /* ─────────────────────────── 背诵视图 ─────────────────────────── */
 
 .mm-study {
