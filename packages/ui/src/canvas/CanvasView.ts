@@ -108,6 +108,14 @@ const PHONE_MEDIA = "(max-width: 760px)";
 /** 手机上 fit 的可读地板：再低卡里的字就没必要读了，宁可不全（全览另有入口） */
 const READABLE_ZOOM = 0.8;
 
+/**
+ * 手机编辑操作行在卡片下沿再往下占的高度（内容坐标）
+ *
+ * CSS：top: 100% + 6px，min-height 52 + padding 8 + 边框 2。留够它，
+ * 键盘把视口压矮后才不会只剩输入框、按钮全被压到操作条后面。
+ */
+const EDIT_ACTIONS_ROOM = 72;
+
 function isPhoneLayout(): boolean {
   return window.matchMedia(PHONE_MEDIA).matches;
 }
@@ -515,14 +523,17 @@ export class CanvasView {
 
   /** 手机：把选中卡（没有就中心卡）摆到视口正中 */
   #scrollToAnchor(): void {
-    const selected = this.#selectedId
-      ? this.#map.nodes.find((n) => n.id === this.#selectedId)
-      : undefined;
+    // 只看真的画在屏幕上的卡：选中的卡可能被折叠藏起来了，对准它等于对准一块空地
+    const shown = (id: string): boolean => this.#nodeBoxes.has(id);
+    const selected =
+      this.#selectedId && shown(this.#selectedId)
+        ? this.#map.nodes.find((n) => n.id === this.#selectedId)
+        : undefined;
     const lv = levelsOf(this.#map);
     const anchor =
       selected ??
-      this.#map.nodes.find((n) => (lv.get(n.id) ?? 0) === 0) ??
-      this.#map.nodes[0];
+      this.#map.nodes.find((n) => shown(n.id) && (lv.get(n.id) ?? 0) === 0) ??
+      this.#map.nodes.find((n) => shown(n.id));
     if (!anchor) return;
     const box = this.#nodeBoxes.get(anchor.id);
     const cx = anchor.x + (box ? box.w / 2 : NODE_MIN_W / 2);
@@ -537,10 +548,14 @@ export class CanvasView {
     this.#applyScroll(pos.left, pos.top);
   }
 
-  /** 把某个节点移到视口中央 */
+  /** 把某个节点移到视口中央；节点被折叠藏起来时退回整图适配，别把镜头停在空地 */
   centerOnNode(id: string): void {
     const n = this.#map.nodes.find((x) => x.id === id);
     if (!n) return;
+    if (!this.#nodeBoxes.has(id)) {
+      this.#fitTo(true);
+      return;
+    }
     const box = this.#nodeBoxes.get(id);
     const cx = n.x + (box ? box.w / 2 : NODE_MIN_W / 2);
     const cy = n.y + (box ? box.h / 2 : NODE_MIN_H / 2);
@@ -572,8 +587,46 @@ export class CanvasView {
 
   /** 重新测量并渲染（容器尺寸变化后调用） */
   resize(): void {
-    this.#finishEdit("done");
-    this.render();
+    // ★ 手机软键盘弹出/收起走的就是 window.resize。这里若结束编辑，刚双击出来的空卡
+    //   会被当成「空内容取消」连编辑框一起删掉，焦点随之丢失、键盘也收回去。
+    //   编辑中只重算空间并盯住正在编辑的卡片：卡片尺寸由内容层宽高决定，不受视口尺寸影响。
+    if (!this.#edit) {
+      this.render();
+      return;
+    }
+    this.#applySpace();
+    this.#recenterEditing();
+  }
+
+  /** 键盘改变可视高度后，把「卡片 + 手机操作行」整体摆回视野中央 */
+  #recenterEditing(): void {
+    const st = this.#edit;
+    const vp = this.#viewport();
+    if (!st || vp.width <= 0 || vp.height <= 0) return;
+    const w = st.el.offsetWidth || NODE_MIN_W;
+    const h = st.el.offsetHeight || NODE_MIN_H;
+    const room = isPhoneLayout() ? EDIT_ACTIONS_ROOM : 0;
+    const pos = scrollToCenter(
+      st.x + w / 2,
+      st.y + (h + room) / 2,
+      this.#space,
+      { width: vp.width, height: vp.height },
+      this.#zoom,
+    );
+    this.#applyScroll(pos.left, pos.top);
+  }
+
+  /** 输入把卡片撑高后操作行可能掉出可视区：只把它拽回来，不整体重排视野 */
+  #keepEditorVisible(): void {
+    const st = this.#edit;
+    if (!st || !isPhoneLayout()) return;
+    const wrapRect = this.wrap.getBoundingClientRect();
+    const actions = st.el.querySelector<HTMLElement>(".mm-node-edit-actions");
+    const box = (actions ?? st.el).getBoundingClientRect();
+    const over = box.bottom - (wrapRect.bottom - 8);
+    if (over <= 1) return;
+    const ideal = this.#idealScroll();
+    this.#applyScroll(ideal.left, ideal.top + over / this.#zoom);
   }
 
   /**
@@ -1029,6 +1082,12 @@ export class CanvasView {
         el.style.left = `${b.x - originX}px`;
         el.style.top = `${b.y - originY}px`;
       }
+      // 临时卡不在 #nodeBoxes 里，但它同样按层原点定位
+      const st = this.#edit;
+      if (st?.ghost) {
+        st.el.style.left = `${st.x - originX}px`;
+        st.el.style.top = `${st.y - originY}px`;
+      }
     }
 
     const transform = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
@@ -1065,9 +1124,23 @@ export class CanvasView {
    *   缩放因此比拖卡还卡。
    *   尺寸在 #renderNodes 插入 DOM 后量过一次即可：改文字、增删卡、折叠都会触发整层重绘，
    *   拖卡与整理只挪 x/y（#syncPositions / #handlePointer 就地更新 box.x/box.y），缓存不会陈旧。
+   *
+   *   唯一例外是编辑中的临时卡：它不在 #nodeBoxes 里，却是用户眼前的内容。漏掉它，
+   *   在内容范围外双击建卡时画布空间包不住这张卡，卡片会被 .mm-canvas 的 overflow 裁掉。
+   *   临时卡只在这个窗口期存在，多量一次换「看得见」值得。
    */
   #contentBox(): ContentBox | null {
-    return computeContentBox([...this.#nodeBoxes.values()]);
+    const boxes: NodeBox[] = [...this.#nodeBoxes.values()];
+    const st = this.#edit;
+    if (st?.ghost) {
+      boxes.push({
+        x: st.x,
+        y: st.y,
+        w: st.el.offsetWidth || NODE_MIN_W,
+        h: st.el.offsetHeight || NODE_MIN_H,
+      });
+    }
+    return computeContentBox(boxes);
   }
 
   #viewport(): Viewport {
@@ -1116,8 +1189,19 @@ export class CanvasView {
     state.el.append(hint);
     state.el.append(this.#createEditActions());
 
+    // 临时卡会撑大内容包围盒（它可能建在内容外面），先让空间包住它再摆视野，
+    // 否则后续 #recenterEditing 用的是「还不认识这张卡」的旧空间。
+    // 空间变大时内容偏移也会变，钉住视口中心的内容点，刚点出来的卡才不会跑离手指/鼠标。
+    if (state.ghost) {
+      const anchor = this.#viewportAnchor();
+      this.#applySpace();
+      this.#restoreAnchor(anchor);
+    }
+
     state.textarea.focus({ preventScroll: true });
     this.#resizeEditor(state.textarea);
+    // 进编辑时只按卡片中心摆位的话，长卡片下面那排按钮会贴着/越过可视区下沿
+    if (isPhoneLayout()) this.#recenterEditing();
   }
 
   /** 手机端：没有 Enter / Tab，编辑时给三个可点按钮 */
@@ -1171,6 +1255,7 @@ export class CanvasView {
   #resizeEditor(ta: HTMLTextAreaElement): void {
     ta.style.height = "auto";
     ta.style.height = `${Math.max(20, ta.scrollHeight)}px`;
+    if (this.#edit?.textarea === ta) this.#keepEditorVisible();
   }
 
   #onEditorKeyDown(e: KeyboardEvent): void {
@@ -1235,7 +1320,13 @@ export class CanvasView {
     st.el.querySelector(".mm-node-edit-hint")?.remove();
     st.el.querySelector(".mm-node-edit-actions")?.remove();
     st.el.classList.remove("editing");
-    if (st.ghost) st.el.remove();
+    if (!st.ghost) return;
+    // 临时卡曾经参与内容包围盒：缩回空间会让画布尺寸和内容偏移一起变。
+    // 先把视口对着的内容点记下来，缩完再钉回去，别让整张图跳一下。
+    const anchor = this.#viewportAnchor();
+    st.el.remove();
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
   }
 
   // ─────────────────────────── 交互 ───────────────────────────
