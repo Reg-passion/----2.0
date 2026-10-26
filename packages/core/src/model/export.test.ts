@@ -59,17 +59,17 @@ describe("countContent 内容统计", () => {
       chapters: 0,
       subMaps: 0,
       nodes: 0,
-      notes: 0,
+      cards: 0,
     });
   });
 
   it("章主图和子图节点合在一起算", () => {
     const c = countContent(sampleDB());
-    expect(c).toEqual({ subjects: 1, chapters: 1, subMaps: 1, nodes: 3, notes: 1 });
+    expect(c).toEqual({ subjects: 1, chapters: 1, subMaps: 1, nodes: 3, cards: 1 });
   });
 
-  it("一句人话：没笔记时不提笔记", () => {
-    expect(countsLine(countContent(sampleDB()))).toBe("1 个学科、1 章、1 张子图、3 个节点、1 篇笔记");
+  it("一句人话：没卡时不提卡", () => {
+    expect(countsLine(countContent(sampleDB()))).toBe("1 个学科、1 章、1 张子图、3 个节点、1 张卡");
     const noNotes = sampleDB();
     delete noNotes.subjects["s_pol"]!.notes["nt1"];
     expect(countsLine(countContent(noNotes))).toBe("1 个学科、1 章、1 张子图、3 个节点");

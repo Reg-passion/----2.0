@@ -14,30 +14,31 @@ export interface ContentCounts {
   chapters: number;
   subMaps: number;
   nodes: number;
-  notes: number;
+  /** 随身记里的卡片总数（每科一本随身记，本数没有信息量） */
+  cards: number;
 }
 
 export function countContent(db: DB): ContentCounts {
   let chapters = 0;
   let subMaps = 0;
   let nodes = 0;
-  let notes = 0;
+  let cards = 0;
   for (const subject of Object.values(db.subjects)) {
     chapters += Object.keys(subject.chapters).length;
-    notes += Object.keys(subject.notes).length;
+    for (const note of Object.values(subject.notes)) cards += note.cards.length;
     for (const chapter of Object.values(subject.chapters)) {
       nodes += chapter.map.nodes.length;
       subMaps += Object.keys(chapter.subMaps).length;
       for (const sub of Object.values(chapter.subMaps)) nodes += sub.nodes.length;
     }
   }
-  return { subjects: Object.keys(db.subjects).length, chapters, subMaps, nodes, notes };
+  return { subjects: Object.keys(db.subjects).length, chapters, subMaps, nodes, cards };
 }
 
 /** 一句人话，导入确认和导出完成共用 */
 export function countsLine(c: ContentCounts): string {
   const head = `${c.subjects} 个学科、${c.chapters} 章、${c.subMaps} 张子图、${c.nodes} 个节点`;
-  return c.notes > 0 ? `${head}、${c.notes} 篇笔记` : head;
+  return c.cards > 0 ? `${head}、${c.cards} 张卡` : head;
 }
 
 /**

@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   文字笔记模块 —— 笔记库 + 卡片编辑 + Anki 式翻转背诵
+   卡库模块 —— 造卡台 + 卡库编辑 + Anki 式翻转背诵
    刻度全部取自 main.css 的 token（间距 / 字阶 / 圆角 / 阴影 / 动效）
    ═══════════════════════════════════════════════════════════════ */
 
@@ -21,32 +21,459 @@
   min-height: 0;
 }
 
-/* 左：笔记库 */
-.mm-notes-side {
-  flex: 0 0 268px;
+.mm-notes-empty {
+  padding: var(--s-8) var(--s-3);
+  text-align: center;
+  font-size: var(--fs-small);
+  line-height: var(--lh-body);
+  color: var(--dim);
+  white-space: pre-wrap;
+}
+
+/* ─────────────────────────── 科目行 ─────────────────────────── */
+
+.mm-subject-item {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  transition: background var(--d-1) var(--ease), border-color var(--d-1) var(--ease),
+    box-shadow var(--d-1) var(--ease);
+}
+
+.mm-subject-item:hover {
+  background: var(--line-soft);
+}
+
+.mm-subject-item.active {
+  background: var(--panel);
+  border-color: var(--line);
+  box-shadow: inset 3px 0 0 var(--accent), var(--el-1);
+}
+
+.mm-subject-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 4px 9px 10px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.mm-subject-title {
+  font-size: var(--fs-ui);
+  color: var(--ink);
+  line-height: var(--lh-ui);
+  word-break: break-word;
+}
+
+.mm-subject-item.active .mm-subject-title {
+  font-weight: 600;
+}
+
+.mm-subject-meta {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.mm-subject-more {
+  flex: 0 0 32px;
+  border: 0;
+  border-radius: 0 var(--r-2) var(--r-2) 0;
+  background: transparent;
+  color: var(--dim);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.mm-subject-more:hover {
+  color: var(--ink);
+  background: var(--line-soft);
+}
+
+/* ─────────────────────────── 造卡台（手机首页） ───────────────────────────
+   一次造一张：类型切换 + 正面/背面（或挖空原文 + 实时预览），
+   划一下或点「保存并下一张」，这张飞进卡库、下一张空白卡滑上来。 */
+
+.mm-deck-page {
+  display: none;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+}
+
+.mm-deck-top {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4) 0;
+}
+
+.mm-deck-chip {
+  min-width: 0;
+  max-width: 62%;
+  height: var(--ctl-h);
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  box-shadow: var(--el-1);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+}
+
+.mm-deck-chip:hover {
+  border-color: var(--accent-line);
+}
+
+.mm-deck-chip:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mm-deck-lib {
+  flex: 0 0 auto;
+  margin-left: auto;
+  height: var(--ctl-h);
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--d-1) var(--ease), color var(--d-1) var(--ease);
+}
+
+.mm-deck-lib:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-strong);
+}
+
+.mm-deck-lib:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mm-deck-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+/* 卡堆底片：永远藏在当前卡后面，存一张顶上来一张 */
+.mm-deck-under {
+  position: absolute;
+  left: var(--s-4);
+  right: var(--s-4);
+  top: var(--s-4);
+  height: 48px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-3);
+  background: var(--paper);
+  pointer-events: none;
+  transition: transform var(--d-2) var(--ease), opacity var(--d-2) var(--ease);
+}
+
+.mm-deck-under.u1 {
+  transform: translateY(-9px) scale(0.965);
+}
+
+.mm-deck-under.u2 {
+  transform: translateY(-17px) scale(0.93);
+  opacity: 0.6;
+}
+
+/* 存卡瞬间：底片向下补位，接力成新的当前卡 */
+.mm-deck-stage.saving .mm-deck-under {
+  transform: translateY(0) scale(1);
+  opacity: 1;
+}
+
+.mm-deck-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  padding: var(--s-4);
+}
+
+.mm-deck-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.mm-deck-card {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
-  padding: var(--s-4) var(--s-3);
+  padding: var(--s-4);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-3);
+  box-shadow: var(--el-2);
+  /* 横向划动归手势，纵向滚动归页面 */
+  touch-action: pan-y;
+  transition: transform var(--d-2) var(--ease);
+}
+
+.mm-deck-seg {
+  display: flex;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
   background: var(--paper);
-  border-right: 1px solid var(--line);
+}
+
+.mm-deck-seg-btn {
+  flex: 1;
+  height: 32px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--d-1) var(--ease), color var(--d-1) var(--ease);
+}
+
+.mm-deck-seg-btn.on {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.mm-deck-fields {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
   min-height: 0;
 }
 
-.mm-notes-side-head {
+.mm-deck-field {
+  width: 100%;
+  padding: var(--s-2) 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  font-family: inherit;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ink);
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+}
+
+.mm-deck-field:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mm-deck-preview {
+  padding: var(--s-2) 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mm-deck-preview-tip {
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
+.mm-deck-hint {
+  flex: 0 0 auto;
+  text-align: center;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+}
+
+.mm-deck-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 40px 0;
+  text-align: center;
+}
+
+.mm-deck-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-4) var(--s-3);
+  border-top: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.mm-deck-import {
+  flex: 0 0 auto;
+}
+
+.mm-deck-save {
+  flex: 1;
+}
+
+/* 存卡 / 上新卡的动画：只动 transform 和透明度，掉帧就毁手感 */
+@keyframes mm-deck-out-left {
+  to {
+    transform: translateX(-130%) rotate(-8deg);
+    opacity: 0;
+  }
+}
+
+@keyframes mm-deck-out-right {
+  to {
+    transform: translateX(130%) rotate(8deg);
+    opacity: 0;
+  }
+}
+
+@keyframes mm-deck-out-up {
+  to {
+    transform: translateY(-130%);
+    opacity: 0;
+  }
+}
+
+@keyframes mm-deck-in {
+  from {
+    transform: translateY(18px) scale(0.985);
+    opacity: 0;
+  }
+}
+
+.mm-deck-card.out-left {
+  animation: mm-deck-out-left 200ms var(--ease) forwards;
+}
+
+.mm-deck-card.out-right {
+  animation: mm-deck-out-right 200ms var(--ease) forwards;
+}
+
+.mm-deck-card.out-up {
+  animation: mm-deck-out-up 200ms var(--ease) forwards;
+}
+
+.mm-deck-card.enter {
+  animation: mm-deck-in 220ms var(--ease);
+}
+
+/* ─────────────────────────── 科目弹层（造卡台唤起） ─────────────────────────── */
+
+.mm-subj-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+}
+
+.mm-subj-sheet-mask {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--ink) 24%, transparent);
+}
+
+.mm-subj-sheet-panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 72vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  padding: var(--s-4) var(--s-4) var(--s-5);
+  background: var(--paper);
+  border-radius: var(--r-4) var(--r-4) 0 0;
+  box-shadow: var(--el-2);
+  animation: mm-sheet-up 200ms var(--ease);
+}
+
+@keyframes mm-sheet-up {
+  from {
+    transform: translateY(40%);
+    opacity: 0;
+  }
+}
+
+.mm-subj-sheet-list {
+  flex: 1;
+  min-height: 0;
+  padding: 0 2px;
+}
+
+.mm-subj-sheet-close {
+  flex: 0 0 32px;
+  height: 32px;
+  margin-left: auto;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-body);
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--d-1) var(--ease), color var(--d-1) var(--ease);
+}
+
+.mm-subj-sheet-close:hover {
+  background: var(--line-soft);
+  color: var(--ink);
+}
+
+.mm-subjects-head {
   display: flex;
   align-items: center;
   gap: var(--s-2);
   padding: 0 var(--s-1);
 }
 
-.mm-notes-side-label {
-  font: 600 var(--fs-body) var(--font-display);
+.mm-subjects-label {
+  font: 600 var(--fs-lead) var(--font-display);
   letter-spacing: 0.02em;
   color: var(--ink);
 }
 
-.mm-notes-side-count {
+.mm-subjects-count {
   min-width: 20px;
   height: 18px;
   padding: 0 6px;
@@ -60,102 +487,14 @@
   font-variant-numeric: tabular-nums;
 }
 
-.mm-notes-side-head .mm-btn {
-  margin-left: auto;
-}
-
-.mm-notes-search {
-  width: 100%;
-  height: var(--ctl-h);
-  padding: 0 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-2);
-  background: var(--panel);
-  font-family: inherit;
-  font-size: var(--fs-ui);
-  color: var(--ink);
-  box-shadow: var(--el-1);
-  outline: none;
-  transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
-}
-
-.mm-notes-search::placeholder {
-  color: var(--dim);
-}
-
-.mm-notes-search:focus-visible {
-  border-color: var(--accent);
-  box-shadow: var(--ring);
-}
-
-.mm-notes-list {
-  flex: 1;
-  min-height: 0;
+.mm-subjects-list {
   overflow: auto;
   display: flex;
   flex-direction: column;
   gap: var(--s-1);
-  padding-right: 2px;
 }
 
-.mm-notes-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--r-2);
-  background: transparent;
-  text-align: left;
-  font-family: inherit;
-  cursor: pointer;
-  transition: background var(--d-1) var(--ease), border-color var(--d-1) var(--ease),
-    box-shadow var(--d-1) var(--ease);
-}
-
-.mm-notes-item:hover {
-  background: var(--line-soft);
-}
-
-.mm-notes-item.active {
-  background: var(--panel);
-  border-color: var(--line);
-  box-shadow: inset 3px 0 0 var(--accent), var(--el-1);
-}
-
-.mm-notes-item-title {
-  font-size: var(--fs-ui);
-  color: var(--ink);
-  line-height: var(--lh-ui);
-  word-break: break-word;
-}
-
-.mm-notes-item.active .mm-notes-item-title {
-  font-weight: 600;
-}
-
-.mm-notes-item-meta {
-  font-size: var(--fs-micro);
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-}
-
-.mm-notes-empty {
-  padding: var(--s-8) var(--s-3);
-  text-align: center;
-  font-size: var(--fs-small);
-  line-height: var(--lh-body);
-  color: var(--dim);
-  white-space: pre-wrap;
-}
-
-.mm-notes-side-hint {
-  padding: 0 var(--s-1);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-ui);
-  color: var(--dim);
-}
+/* ─────────────────────────── 科目行（弹层里复用） ─────────────────────────── */
 
 /* 右：笔记内容 */
 .mm-note-main {
@@ -224,6 +563,12 @@
   min-width: 0;
 }
 
+.mm-note-kicker-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
 .mm-note-kicker {
   font-size: var(--fs-micro);
   font-weight: 600;
@@ -231,6 +576,19 @@
   color: var(--accent);
   text-transform: uppercase;
   margin-bottom: var(--s-1);
+}
+
+/* 手机上才有的「‹ 科目」返回；桌面侧栏常开，用不着 */
+.mm-note-back {
+  display: none;
+  margin-bottom: var(--s-1);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  color: var(--dim);
+  cursor: pointer;
 }
 
 .mm-note-title-row {
@@ -242,8 +600,8 @@
 
 .mm-note-title {
   margin: 0;
-  font: 600 var(--fs-display)/var(--lh-tight) var(--font-display);
-  letter-spacing: 0.01em;
+  font: 800 var(--fs-display)/var(--lh-tight) var(--font-display);
+  letter-spacing: var(--tr-tight);
   color: var(--ink);
   word-break: break-word;
   cursor: text;
@@ -276,6 +634,11 @@
   margin-left: auto;
   font-size: var(--fs-small);
   color: var(--dim);
+}
+
+/* 快捷输入条：手机随身记页的常驻随手记入口（桌面用工具栏按钮） */
+.mm-quick-add {
+  display: none;
 }
 
 .mm-note-card-list {
@@ -380,6 +743,33 @@
 .mm-card-icon-btn:disabled {
   opacity: 0.25;
   cursor: default;
+}
+
+/* 拖拽手柄：按住可在卡列表里拖动排序；触摸上不许把拖动当滚动 */
+.mm-card-grip {
+  cursor: grab;
+  touch-action: none;
+}
+
+.mm-card-grip:active {
+  cursor: grabbing;
+  /* 手柄正在被按住拖行，别再缩一下 */
+  transform: none;
+}
+
+.mm-note-card.dragging {
+  position: relative;
+  z-index: 2;
+  opacity: 0.92;
+  border-style: dashed;
+  border-color: var(--accent);
+  box-shadow: var(--el-2);
+}
+
+/* 拖行期间列表里不许选中文字，指针也换成抓取 */
+.mm-note-card-list.drag-active {
+  user-select: none;
+  cursor: grabbing;
 }
 
 .mm-note-card-fields {
@@ -924,10 +1314,6 @@
 /* ─────────────────────────── 窄屏 ─────────────────────────── */
 
 @media (max-width: 900px) {
-  .mm-notes-side {
-    flex-basis: 220px;
-  }
-
   .mm-note-content {
     padding-left: var(--s-5);
     padding-right: var(--s-5);
@@ -969,48 +1355,6 @@
 @media (max-width: 680px) {
   .mm-notes-layout {
     flex-direction: column;
-  }
-
-  .mm-notes-side {
-    flex: 0 0 auto;
-    max-height: 184px;
-    gap: var(--s-2);
-    padding: 10px 12px;
-    border-right: none;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .mm-notes-side-head .mm-btn,
-  .mm-notes-search {
-    height: 36px;
-  }
-
-  .mm-notes-side-hint {
-    display: none;
-  }
-
-  .mm-notes-list {
-    flex-direction: row;
-    gap: var(--s-2);
-    overflow-x: auto;
-    overflow-y: hidden;
-  }
-
-  .mm-notes-item {
-    flex: 0 0 156px;
-    min-width: 0;
-    padding: 7px 9px;
-  }
-
-  .mm-notes-item-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* 背诵时整屏给卡片 */
-  .mm-notes-pane.studying .mm-notes-side {
-    display: none;
   }
 
   .mm-note-content {
@@ -1128,32 +1472,123 @@
    触屏上没有 hover 兜底，36px 的按钮按错的代价是一整段答案被删掉。 */
 
 @media (max-width: 760px) {
-  .mm-notes-side {
-    max-height: 208px;
-    padding: var(--s-3) var(--s-3) var(--s-2);
+  /* 两级页面：造卡台（home）盖掉卡库布局 */
+  .mm-notes-pane.home .mm-deck-page {
+    display: flex;
   }
 
-  .mm-notes-side-head .mm-btn,
-  .mm-notes-search {
+  .mm-notes-pane.home .mm-notes-layout {
+    display: none;
+  }
+
+  /* ── 造卡台：顶部芯片、底部按钮都按 44 走 ── */
+  .mm-deck-chip,
+  .mm-deck-lib {
     height: 44px;
     font-size: var(--fs-body);
   }
 
-  /* 触屏滚动条常驻，会把这行封面顶掉一截 */
-  .mm-notes-list {
-    scrollbar-width: none;
-    padding-bottom: var(--s-1);
+  .mm-deck-foot {
+    padding-bottom: calc(var(--s-3) + env(safe-area-inset-bottom));
   }
 
-  .mm-notes-list::-webkit-scrollbar {
-    width: 0;
-    height: 0;
+  .mm-deck-save,
+  .mm-deck-import {
+    height: 44px;
+    font-size: var(--fs-body);
   }
 
-  .mm-notes-item {
-    flex-basis: 168px;
-    min-height: 56px;
-    padding: var(--s-2) 10px;
+  .mm-deck-seg-btn {
+    height: 40px;
+    font-size: var(--fs-body);
+  }
+
+  .mm-deck-field {
+    font-size: var(--fs-body);
+  }
+
+  /* ── 科目弹层：行高照 44，底部让过手势条 ── */
+  .mm-subj-sheet-panel {
+    padding-bottom: calc(var(--s-5) + env(safe-area-inset-bottom));
+  }
+
+  .mm-subj-sheet-close {
+    flex-basis: 44px;
+    width: 44px;
+    height: 44px;
+    font-size: var(--fs-lead);
+  }
+
+  .mm-subjects-head .mm-btn {
+    height: 44px;
+    font-size: var(--fs-body);
+  }
+
+  /* 输入条自己就是底部留白；内容区的底部内边距会把 sticky 顶离底边 */
+  .mm-note-content:has(> .mm-quick-add) {
+    padding-bottom: 0;
+  }
+
+  .mm-note-back {
+    display: inline-flex;
+    min-height: 44px;
+    align-items: center;
+    font-size: var(--fs-body);
+  }
+
+  /* 快捷输入条钉在滚动区底部：随手记一句，回车成卡 */
+  .mm-quick-add {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    gap: var(--s-2);
+    padding: var(--s-2) 0;
+    background: var(--canvas);
+    border-top: 1px solid var(--line);
+  }
+
+  .mm-quick-input {
+    flex: 1;
+    min-width: 0;
+    height: 44px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-full);
+    background: var(--panel);
+    font-family: inherit;
+    font-size: var(--fs-body);
+    color: var(--ink);
+    outline: none;
+  }
+
+  .mm-quick-input::placeholder {
+    color: var(--dim);
+  }
+
+  .mm-quick-input:focus-visible {
+    border-color: var(--accent);
+    box-shadow: var(--ring);
+  }
+
+  .mm-quick-add .mm-btn {
+    flex: 0 0 auto;
+  }
+
+  .mm-subjects-head .mm-btn {
+    height: 44px;
+    font-size: var(--fs-body);
+  }
+
+  /* 触屏上科目行整行可点，行高照 44 走；⋯ 是删除入口，同样不可按错 */
+  .mm-subject-pick {
+    min-height: 44px;
+    padding: 10px 4px 10px 10px;
+  }
+
+  .mm-subject-more {
+    flex: 0 0 44px;
+    min-height: 44px;
+    font-size: var(--fs-lead);
   }
 
   /* 卡片上的每一排动作都按 44 走：星标、上下移、删除都不可逆或难找回 */
@@ -1174,6 +1609,11 @@
   /* 一排四个 44 的图标 + 下拉 + 序号，390 宽的屏只剩十几像素余量：把缝收到 4 */
   .mm-note-card-head {
     gap: var(--s-1);
+  }
+
+  /* 触屏上拖动比连点上下移顺手，两颗 ↑↓ 让位给拖拽手柄，窄屏才放得下 */
+  .mm-note-card-head .mm-card-icon-btn.updown {
+    display: none;
   }
 
   .mm-note-card-num {
@@ -1211,5 +1651,24 @@
   /* 触屏上没有空格键 */
   .mm-hint-kbd {
     display: none;
+  }
+
+  /* 卡库只管改和背：制卡（含导入、随手记）全归造卡台，手机端收掉这几处入口；
+     桌面不在本媒体块内，工具栏按钮照常可用 */
+  .mm-note-head-actions .mm-btn:not(.primary),
+  .mm-note-toolbar .mm-btn,
+  .mm-note-empty-actions,
+  .mm-quick-add {
+    display: none;
+  }
+
+  /* 快捷条藏了，:has 的零底距跟着失效，还用统一底距 */
+  .mm-note-content:has(> .mm-quick-add) {
+    padding-bottom: var(--s-8);
+  }
+
+  /* 头部只剩背诵一个动作：拉通整行当主按钮 */
+  .mm-note-head-actions .mm-btn.primary {
+    flex: 1;
   }
 }

@@ -1,56 +1,34 @@
 import {
   addCard,
-  cardCount,
+  cardFromText,
   cardType,
   createCard,
   createNote,
-  deleteNote,
-  findNodesLinkedTo,
+  ensureNotebook,
   isCardType,
-  isNoteEmpty,
-  linkNoteToNode,
-  listNotes,
   moveCard,
+  moveCardTo,
+  notebookOf,
   noteStats,
   removeCard,
   setCardType,
   studyCards,
   toggleCardStar,
-  unlinkNoteFromNode,
   updateCardAnswer,
   updateCardQuestion,
 } from "./notes.ts";
-import { emptyChapter, emptySubject, type Chapter, type Subject } from "../model/db.ts";
-
-function makeSubject(): { subject: Subject; chapter: Chapter; n1: string; n2: string; n3: string } {
-  const subject = emptySubject("s1", "政治");
-  const chapter = emptyChapter("c1", "第一章");
-  subject.chapters["c1"] = chapter;
-  subject.order = ["c1"];
-
-  chapter.map.nodes = [
-    { id: "n1", text: "题干", x: 0, y: 0, raw: 1 },
-    { id: "n2", text: "要点一", x: 200, y: 0 },
-    { id: "n3", text: "要点二", x: 200, y: 100 },
-  ];
-  chapter.map.links = [
-    { from: "n1", to: "n2" },
-    { from: "n1", to: "n3" },
-  ];
-
-  return { subject, chapter, n1: "n1", n2: "n2", n3: "n3" };
-}
+import { emptySubject } from "../model/db.ts";
 
 describe("createNote / createCard", () => {
-  it("新建笔记默认无卡", () => {
-    const note = createNote("第三章 社会主义改造理论");
-    expect(note.title).toBe("第三章 社会主义改造理论");
+  it("新建随身记默认无卡", () => {
+    const note = createNote("随身记");
+    expect(note.title).toBe("随身记");
     expect(note.cards).toHaveLength(0);
   });
 
   it("空标题用默认名", () => {
-    expect(createNote("").title).toBe("未命名笔记");
-    expect(createNote("   ").title).toBe("未命名笔记");
+    expect(createNote("").title).toBe("随身记");
+    expect(createNote("   ").title).toBe("随身记");
   });
 
   it("新建卡有正反两面", () => {
@@ -136,113 +114,87 @@ describe("卡片操作", () => {
     expect(moveCard(note, a.id, -1)).toBe(false);
     expect(moveCard(note, a.id, 1)).toBe(false);
   });
-});
 
-describe("关联笔记到节点", () => {
-  it("成功关联", () => {
-    const { subject, chapter, n2 } = makeSubject();
-    const note = createNote("笔记");
-    subject.notes[note.id] = note;
-
-    expect(linkNoteToNode(subject, chapter, n2, note.id)).toBe(true);
-    expect(chapter.map.nodes.find((n) => n.id === n2)!.note).toBe(note.id);
-  });
-
-  it("笔记不存在时关联失败", () => {
-    const { subject, chapter, n2 } = makeSubject();
-    expect(linkNoteToNode(subject, chapter, n2, "ghost")).toBe(false);
-  });
-
-  it("一份笔记可被多个节点关联", () => {
-    const { subject, chapter, n2, n3 } = makeSubject();
-    const note = createNote("共用");
-    subject.notes[note.id] = note;
-    linkNoteToNode(subject, chapter, n2, note.id);
-    linkNoteToNode(subject, chapter, n3, note.id);
-    expect(chapter.map.nodes.find((n) => n.id === n3)!.note).toBe(note.id);
-  });
-
-  it("解除关联不删笔记", () => {
-    const { subject, chapter, n2 } = makeSubject();
+  it("moveCardTo 挪到绝对位置", () => {
     const note = createNote("t");
-    subject.notes[note.id] = note;
-    linkNoteToNode(subject, chapter, n2, note.id);
-    expect(unlinkNoteFromNode(chapter, n2)).toBe(true);
-    expect(subject.notes[note.id]).toBeDefined();
-  });
-});
+    const a = addCard(note, "A", "");
+    addCard(note, "B", "");
+    addCard(note, "C", "");
+    addCard(note, "D", "");
 
-describe("deleteNote 级联清引用", () => {
-  it("删笔记会清掉所有指向它的节点引用", () => {
-    const { subject, chapter, n2, n3 } = makeSubject();
-    const note = createNote("会被删的");
-    subject.notes[note.id] = note;
-    linkNoteToNode(subject, chapter, n2, note.id);
-    linkNoteToNode(subject, chapter, n3, note.id);
+    // 第 1 张拖到末尾：目标下标按「抽出来之后」的位置算
+    moveCardTo(note, a.id, 3);
+    expect(note.cards.map((c) => c.question)).toEqual(["B", "C", "D", "A"]);
 
-    expect(deleteNote(subject, note.id)).toBe(true);
-    expect(subject.notes[note.id]).toBeUndefined();
-    expect(chapter.map.nodes.find((n) => n.id === n2)!.note).toBeUndefined();
-    expect(chapter.map.nodes.find((n) => n.id === n3)!.note).toBeUndefined();
+    // 再拖回最前
+    moveCardTo(note, a.id, 0);
+    expect(note.cards.map((c) => c.question)).toEqual(["A", "B", "C", "D"]);
+
+    // 中段插入
+    moveCardTo(note, a.id, 2);
+    expect(note.cards.map((c) => c.question)).toEqual(["B", "C", "A", "D"]);
   });
 
-  it("删笔记会清子图里的引用", () => {
-    const { subject, chapter } = makeSubject();
+  it("moveCardTo 越界夹回有效区间，位置没变返回 false", () => {
     const note = createNote("t");
-    subject.notes[note.id] = note;
+    const a = addCard(note, "A", "");
+    addCard(note, "B", "");
+    addCard(note, "C", "");
 
-    chapter.subMaps["f1"] = {
-      id: "f1",
-      name: "子图",
-      owner: null,
-      nodes: [{ id: "sn1", text: "子图节点", x: 0, y: 0, note: note.id }],
-      links: [],
-    };
-
-    deleteNote(subject, note.id);
-    expect(chapter.subMaps["f1"]!.nodes[0]!.note).toBeUndefined();
+    expect(moveCardTo(note, a.id, -5)).toBe(false); // 夹到 0，本来就在 0
+    expect(moveCardTo(note, a.id, 99)).toBe(true); // 夹到末尾
+    expect(note.cards.map((c) => c.question)).toEqual(["B", "C", "A"]);
+    expect(moveCardTo(note, "ghost", 0)).toBe(false);
   });
 });
 
-describe("findNodesLinkedTo", () => {
-  it("找出所有引用该笔记的节点", () => {
-    const { subject, chapter, n2, n3 } = makeSubject();
-    const note = createNote("t");
-    subject.notes[note.id] = note;
-    linkNoteToNode(subject, chapter, n2, note.id);
-    linkNoteToNode(subject, chapter, n3, note.id);
+describe("随身记定位", () => {
+  it("没记过的科目没有随身记", () => {
+    expect(notebookOf(emptySubject("s1", "政治"))).toBe(null);
+  });
 
-    const refs = findNodesLinkedTo(subject, note.id);
-    expect(refs).toHaveLength(2);
-    expect(refs[0]!.chapterName).toBe("第一章");
+  it("ensureNotebook 惰性建本，重复调用拿到同一本", () => {
+    const subject = emptySubject("s1", "政治");
+    const a = ensureNotebook(subject);
+    const b = ensureNotebook(subject);
+    expect(a).toBe(b);
+    expect(Object.keys(subject.notes)).toEqual([a.id]);
+    expect(notebookOf(subject)).toBe(a);
   });
 });
 
-describe("统计", () => {
-  it("listNotes 按更新时间倒序", () => {
-    const { subject } = makeSubject();
-    const a = createNote("A");
-    const b = createNote("B");
-    a.updatedAt = 1000;
-    b.updatedAt = 2000;
-    subject.notes[a.id] = a;
-    subject.notes[b.id] = b;
-
-    expect(listNotes(subject)[0]!.title).toBe("B");
+describe("cardFromText 快捷成卡", () => {
+  it("含（）挖空 → 挖空卡，整段是原文", () => {
+    const card = cardFromText("  社会主义的本质是（共同富裕）。 ");
+    expect(cardType(card)).toBe("cloze");
+    expect(card.question).toBe("");
+    expect(card.answer).toBe("社会主义的本质是（共同富裕）。");
   });
 
-  it("cardCount", () => {
-    const note = createNote("t");
-    addCard(note, "q1", "a1");
-    addCard(note, "q2", "a2");
-    expect(cardCount(note)).toBe(2);
+  it("问句 → 问答卡，首行当问题", () => {
+    const card = cardFromText("为什么要改革开放？\n解放和发展生产力");
+    expect(cardType(card)).toBe("basic");
+    expect(card.question).toBe("为什么要改革开放？");
+    expect(card.answer).toBe("解放和发展生产力");
   });
 
-  it("isNoteEmpty 判断空笔记", () => {
-    const note = createNote("t");
-    expect(isNoteEmpty(note)).toBe(true);
-    addCard(note, "问题", "");
-    expect(isNoteEmpty(note)).toBe(false);
+  it("单行问句 → 问答卡，背面留空待补", () => {
+    const card = cardFromText("简述新发展理念");
+    expect(card.question).toBe("简述新发展理念");
+    expect(card.answer).toBe("");
+  });
+
+  it("普通陈述 → 问答卡，整段当答案", () => {
+    const card = cardFromText("新发展理念：创新、协调、绿色、开放、共享");
+    expect(cardType(card)).toBe("basic");
+    expect(card.question).toBe("");
+    expect(card.answer).toBe("新发展理念：创新、协调、绿色、开放、共享");
+  });
+
+  it("标题块首行当问题", () => {
+    const card = cardFromText("第一节 概述\n正文一句", true);
+    expect(card.question).toBe("第一节 概述");
+    expect(card.answer).toBe("正文一句");
   });
 });
 

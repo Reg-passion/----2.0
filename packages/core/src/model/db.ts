@@ -96,6 +96,14 @@ export interface Link {
    *   - "relation" = 跨分支的语义关系线（只用来串联，不参与层级 / 折叠 / 排版）
    */
   kind?: "relation";
+
+  /**
+   * 虚实线，只影响画法，不影响结构。
+   *
+   * 缺省按 kind 走：关系线虚线、父子线实线。
+   * 右键菜单切换后显式写 true / false，这样就两种线都能自由换。
+   */
+  dashed?: boolean;
 }
 
 /** 一张图（章主图 或 子图） */
@@ -154,20 +162,22 @@ export interface Card {
 }
 
 /**
- * 笔记（总笔记）—— 一个章节下的知识点卡片集合
+ * 随身记 —— 一个科目下的卡片流（2026-10-26 起每科恰好一本）
  *
- * 两级结构：
- *   总笔记（如「第三章 社会主义改造理论」）
- *     └─ 多张单问题卡（每张一道简答题 / 一个知识点）
+ * 卡片连续排列，不分份：
+ *   科目（如「政治」）
+ *     └─ 一本随身记 = 多张单问题卡（问答卡 / 挖空卡混排）
  *
- * 笔记是**独立功能**，不依附节点：
+ * 旧数据的多份笔记由 normalizeDB 按 createdAt 升序并成一本，卡一张不丢。
+ *
+ * 随身记是**独立功能**，不依附节点：
  *  - 可以完全不用思维导图，独立使用
- *  - 节点通过 note 字段「关联」到笔记（可选，只是快捷入口）
- *  - 删节点不连带删笔记
+ *  - 节点通过 note 字段「关联」到随身记（可选，只是快捷入口）
+ *  - 删节点不连带删随身记
  */
 export interface Note {
   id: NoteId;
-  /** 总笔记标题（通常 = 章名） */
+  /** 旧版曾是笔记标题；现在是随身记，界面上不显示（留字段兼容旧数据） */
   title: string;
   /** 单问题卡列表 */
   cards: Card[];
@@ -195,7 +205,7 @@ export interface Subject {
   /** 章顺序 */
   order: ChapterId[];
   chapters: Record<string, Chapter>;
-  /** ★ 笔记库在学科级 —— 整科共用，不受章节限制 */
+  /** ★ 随身记在学科级 —— 每科恰好一本（多份旧笔记由 normalizeDB 并成一本） */
   notes: Record<string, Note>;
   /** 阅读器页面（一页文本 = 若干文本块），整科共用 */
   readerPages: Record<string, ReaderPage>;
@@ -227,8 +237,11 @@ export interface ViewState {
   collapsed: Record<string, boolean>;
   /** 选中节点 */
   selectedNodeId: NodeId | null;
-  /** 笔记模块当前打开的笔记 */
-  noteId: NoteId | null;
+  /**
+   * 笔记页面的层级：造卡台 / 某科的卡库
+   * 手机上两级页面来回切；桌面侧栏常开，恒为 book
+   */
+  notesView: "home" | "book";
   /** 编辑 / 复习 */
   mode: "edit" | "review";
   /**
@@ -269,7 +282,7 @@ export function defaultViewState(): ViewState {
     current: { subjectId: null, chapterId: null, subMapId: null },
     collapsed: {},
     selectedNodeId: null,
-    noteId: null,
+    notesView: "home",
     mode: "edit",
     pane: "map",
     railOpen: true,

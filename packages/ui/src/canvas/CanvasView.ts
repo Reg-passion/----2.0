@@ -401,7 +401,16 @@ export class CanvasView {
       const a = prev.links[i];
       const b = next.links[i];
       if (!a || !b) return false;
-      if (a.from !== b.from || a.to !== b.to || a.label !== b.label || a.kind !== b.kind) return false;
+      if (
+        a.from !== b.from ||
+        a.to !== b.to ||
+        a.label !== b.label ||
+        a.kind !== b.kind ||
+        // 虚实线只改类名，不比较就会走「只挪坐标」快路径，画面不跟着变
+        a.dashed !== b.dashed
+      ) {
+        return false;
+      }
     }
 
     // 注意：#nodeEls 只装「可见」卡片，折叠时比 map 节点数少，不能拿长度对比。
@@ -960,10 +969,14 @@ export class CanvasView {
 
       const d = linkPathD(a, b);
       const relation = link.kind === "relation";
+      const dashed = link.dashed ?? relation;
 
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("d", d);
-      path.setAttribute("class", relation ? "mm-link mm-link-relation" : "mm-link");
+      path.setAttribute(
+        "class",
+        `mm-link${relation ? " mm-link-relation" : ""} ${dashed ? "mm-link-dashed" : "mm-link-solid"}`,
+      );
       if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
       else if (this.#nodeEls.get(link.from)?.classList.contains("lv0")) {
         const branch = this.#nodeEls.get(link.to)?.dataset.branch;
@@ -978,7 +991,9 @@ export class CanvasView {
       hit.dataset.from = link.from;
       hit.dataset.to = link.to;
       const title = document.createElementNS(SVG_NS, "title");
-      title.textContent = link.label ? `连线：${link.label}（右键编辑）` : "右键编辑标签 / 删除连线";
+      title.textContent = link.label
+        ? `连线：${link.label}（右键编辑）`
+        : "右键编辑标签 / 虚实线 / 删除连线";
       hit.append(title);
       this.linkLayer.append(hit);
 

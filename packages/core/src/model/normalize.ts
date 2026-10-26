@@ -102,6 +102,8 @@ function normalizeMap(input: unknown): MapDoc {
     };
     if (typeof L.label === "string") link.label = L.label;
     if (L.kind === "relation") link.kind = "relation";
+    // 只认布尔：缺省才是「按 kind 走默认」，别的值一律当没写
+    if (typeof L.dashed === "boolean") link.dashed = L.dashed;
     links.push(link);
   }
 
@@ -286,6 +288,66 @@ function normalizeReaderPage(id: string, input: unknown): ReaderPage | null {
   };
 }
 
+// ─────────────────────────── 随身记合并（旧多笔记 → 一本） ───────────────────────────
+
+/** 遍历一章所有图上的节点（主图 + 子图） */
+function walkChapterNodes(chapter: Chapter, fn: (node: Node) => void): void {
+  const walk = (map: MapDoc): void => {
+    for (const n of map.nodes) fn(n);
+  };
+  walk(chapter.map);
+  for (const sub of Object.values(chapter.subMaps)) walk(sub);
+}
+
+/**
+ * 把多份旧笔记并成一本随身记（2026-10-26 起每科恰好一本）
+ *
+ * 按 createdAt 升序拼卡（最旧的排最前，笔记内部顺序不变），卡一张不丢，
+ * 只去掉「笔记标题」这层分组。留最旧那份的 id 当随身记 id——它被节点
+ * 引用得最早，留下的悬空引用最少；其余 id 的引用就地重指。
+ * 只有一本（或没有）时原样通过，重复加载不会越并越乱。
+ */
+function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<string, Note>): void {
+  const list = Object.values(notes);
+  if (list.length <= 1) return;
+
+  list.sort((a, b) => a.createdAt - b.createdAt);
+  const keep = list[0]!;
+  const seen = new Set<string>();
+  const cards: Card[] = [];
+  let createdAt = keep.createdAt;
+  let updatedAt = keep.updatedAt;
+
+  for (const note of list) {
+    createdAt = Math.min(createdAt, note.createdAt);
+    updatedAt = Math.max(updatedAt, note.updatedAt);
+    for (const card of note.cards) {
+      if (seen.has(card.id)) continue;
+      seen.add(card.id);
+      cards.push(card);
+    }
+  }
+
+  keep.cards = cards;
+  keep.createdAt = createdAt;
+  keep.updatedAt = updatedAt;
+  keep.title = "随身记";
+
+  // 指向被并笔记的节点引用就地重指，别留给 sweepChapter 当悬空引用清掉；
+  // 本来就悬空的引用（指向不存在的 id）不动，仍交给 sweepChapter 清洗
+  const mergedAway = new Set(list.slice(1).map((note) => note.id));
+
+  for (const nid of Object.keys(notes)) {
+    if (nid !== keep.id) delete notes[nid];
+  }
+
+  for (const chapter of Object.values(chapters)) {
+    walkChapterNodes(chapter, (n) => {
+      if (n.note != null && mergedAway.has(n.note)) n.note = keep.id;
+    });
+  }
+}
+
 // ─────────────────────────── 章 / 学科 ───────────────────────────
 
 function normalizeSubMap(id: string, input: unknown): SubMap | null {
@@ -440,6 +502,7 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
       if (note) notes[nid] = note;
     }
   }
+  coalesceNotebooks(chapters, notes);
 
   const readerPages: Record<string, ReaderPage> = {};
   if (s.readerPages != null && typeof s.readerPages === "object") {

@@ -35,12 +35,15 @@ interface MountSpec {
   hint?: string;
   okText: string;
   cancelText: string | null;
+  /** 中间那颗中性按钮（三选对话框用）；给了 text 才渲染 */
+  alt?: { text: string; danger?: boolean };
   danger: boolean;
   /** 打开后焦点落在哪个按钮上 */
   focus: "ok" | "cancel";
   /** 回车是否直接确认 */
   enterSubmits: boolean;
   onOk: () => void;
+  onAlt?: () => void;
   onCancel: () => void;
 }
 
@@ -95,12 +98,21 @@ function mount(spec: MountSpec): void {
     cancel.textContent = spec.cancelText;
   }
 
+  let alt: HTMLButtonElement | null = null;
+  if (spec.alt) {
+    alt = document.createElement("button");
+    alt.type = "button";
+    alt.className = "mm-btn" + (spec.alt.danger ? " danger" : "");
+    alt.textContent = spec.alt.text;
+  }
+
   const ok = document.createElement("button");
   ok.type = "button";
   ok.className = "mm-btn " + (spec.danger ? "danger" : "primary");
   ok.textContent = spec.okText;
 
   if (cancel) foot.append(cancel);
+  if (alt) foot.append(alt);
   foot.append(ok);
 
   panel.append(head, spec.body, foot);
@@ -137,6 +149,7 @@ function mount(spec: MountSpec): void {
 
   document.addEventListener("keydown", onKey);
   cancel?.addEventListener("click", () => finish(spec.onCancel));
+  if (alt && spec.onAlt) alt.addEventListener("click", () => finish(spec.onAlt!));
   ok.addEventListener("click", () => finish(spec.onOk));
   mask.addEventListener("mousedown", (e) => {
     if (e.target === mask) finish(spec.onCancel);
@@ -202,6 +215,37 @@ export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
       enterSubmits: false,
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
+    });
+  });
+}
+
+export interface ChoiceOptions {
+  title: string;
+  /** 支持 \n 换行（用 pre-line 渲染） */
+  message: string;
+  /** 右边主按钮（推荐的那个，走主色） */
+  okText?: string;
+  /** 中间次选按钮（如「整库覆盖」，走危险色） */
+  altText: string;
+  cancelText?: string;
+}
+
+/** 三选：ok = 右边主按钮，alt = 中间次选，null = 取消 / Esc / 点空白 */
+export function choiceDialog(opts: ChoiceOptions): Promise<"ok" | "alt" | null> {
+  return new Promise((resolve) => {
+    mount({
+      title: opts.title,
+      body: messageEl(opts.message),
+      okText: opts.okText ?? "确定",
+      cancelText: opts.cancelText ?? "取消",
+      alt: { text: opts.altText, danger: true },
+      danger: false,
+      // 推荐项拿焦点，但它不危险：回车在这颗框里本来也不直接提交
+      focus: "ok",
+      enterSubmits: false,
+      onOk: () => resolve("ok"),
+      onAlt: () => resolve("alt"),
+      onCancel: () => resolve(null),
     });
   });
 }

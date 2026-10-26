@@ -260,6 +260,70 @@ describe("normalizeMap 引用清洗", () => {
     expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.note).toBe("nt1");
   });
 
+  it("多份旧笔记按创建先后并成一本随身记，节点引用重指", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [
+                  { id: "n1", text: "a", x: 0, y: 0, note: "nt_new" },
+                  { id: "n2", text: "b", x: 0, y: 0, note: "nt_ghost" },
+                ],
+                links: [],
+              },
+            },
+          },
+          notes: {
+            nt_new: {
+              title: "后建的",
+              cards: [{ id: "b3", question: "三", answer: "x" }],
+              createdAt: 300,
+              updatedAt: 900,
+            },
+            nt_old: {
+              title: "先建的",
+              cards: [
+                { id: "b1", question: "一", answer: "x" },
+                { id: "b2", question: "二", answer: "x" },
+              ],
+              createdAt: 100,
+              updatedAt: 200,
+            },
+          },
+        },
+      },
+    });
+    const s = db.subjects["s1"]!;
+    expect(Object.keys(s.notes)).toEqual(["nt_old"]);
+    const book = s.notes["nt_old"]!;
+    expect(book.cards.map((c) => c.question)).toEqual(["一", "二", "三"]);
+    expect(book.createdAt).toBe(100);
+    expect(book.updatedAt).toBe(900);
+    const nodes = s.chapters["c1"]!.map.nodes;
+    expect(nodes[0]!.note).toBe("nt_old");
+    expect(nodes[1]!.note).toBeUndefined();
+  });
+
+  it("只有一本时原样通过，重复规范化结果不变", () => {
+    const once = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          notes: {
+            a: { title: "A", cards: [{ id: "b1", question: "q", answer: "x" }], createdAt: 1, updatedAt: 1 },
+            b: { title: "B", cards: [{ id: "b2", question: "q", answer: "x" }], createdAt: 2, updatedAt: 2 },
+          },
+        },
+      },
+    });
+    const twice = normalizeDB(JSON.parse(JSON.stringify(once)));
+    expect(twice).toEqual(once);
+  });
+
   it("悬空的 child（子图引用）被清洗", () => {
     const db = normalizeDB({
       subjects: {
@@ -278,6 +342,40 @@ describe("normalizeMap 引用清洗", () => {
       },
     });
     expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.child).toBeUndefined();
+  });
+});
+
+describe("连线虚实标记", () => {
+  function linksOf(link: Record<string, unknown>) {
+    return normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [
+                  { id: "n1", text: "题干", x: 0, y: 0 },
+                  { id: "n2", text: "要点", x: 100, y: 0 },
+                ],
+                links: [link],
+              },
+            },
+          },
+        },
+      },
+    }).subjects["s1"]!.chapters["c1"]!.map.links;
+  }
+
+  it("dashed 布尔值原样保留（false 也算显式设置）", () => {
+    expect(linksOf({ from: "n1", to: "n2", dashed: true })[0]!.dashed).toBe(true);
+    expect(linksOf({ from: "n1", to: "n2", dashed: false })[0]!.dashed).toBe(false);
+  });
+
+  it("缺省或非法值不写字段，交给 kind 决定默认画法", () => {
+    expect("dashed" in linksOf({ from: "n1", to: "n2" })[0]!).toBe(false);
+    expect("dashed" in linksOf({ from: "n1", to: "n2", dashed: "yes" })[0]!).toBe(false);
   });
 });
 

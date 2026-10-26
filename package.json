@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json && node scripts/build-assets.mjs",
     "sync:android": "node scripts/sync-android.mjs",
+    "icons": "node scripts/make-icons.mjs",
     "serve": "node scripts/serve.mjs"
   },
   "devDependencies": {

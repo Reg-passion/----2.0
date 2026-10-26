@@ -1,52 +1,51 @@
 /**
- * 笔记操作 —— 纯函数，不碰 DOM
+ * 随身记操作 —— 纯函数，不碰 DOM
  *
- * 结构（2026-10-21 用户确定）：
+ * 结构（2026-10-26 用户确定）：
  *
- *   总笔记（一个章节，如「第三章 社会主义改造理论」）
- *     └─ 多张单问题卡（每张一道简答题 / 一个知识点）
+ *   科目（如「政治」）
+ *     └─ 一本随身记 = 多张单问题卡连续排列，不分份
  *
  *   单问题卡
  *     ├─ 正面：question（问题）
  *     └─ 背面：answer（要点，白板）
  *
+ * 旧数据的多份笔记由 normalizeDB 按 createdAt 升序并成本科随身记，卡一张不丢。
+ *
  * 设计原则：
- *   1. 笔记是独立功能，不依附节点
- *   2. 节点关联笔记只是「快捷入口」，删节点不删笔记
- *   3. 删笔记要清掉所有指向它的节点引用
+ *   1. 随身记是独立功能，不依附节点
+ *   2. 节点上的 note 字段只是遗留的快捷引用，不参与本模块逻辑
  */
 
-import type { Card, CardType, Chapter, MapDoc, Node, Note, Subject } from "../model/db.ts";
+import type { Card, CardType, Note, Subject } from "../model/db.ts";
 import { makeBlockId, makeNoteId } from "../model/ids.ts";
 import { countHoles } from "../cloze/parse.ts";
 
-// ─────────────────────────── 定位 ───────────────────────────
+// ─────────────────────────── 随身记定位 ───────────────────────────
 
-/** 遍历某一章的所有图（主图 + 所有子图） */
-export function forEachMap(chapter: Chapter, fn: (map: MapDoc) => void): void {
-  fn(chapter.map);
-  for (const sub of Object.values(chapter.subMaps)) fn(sub);
+/** 科目的随身记（每科恰好一本，normalizeDB 保证；没有 = 还没记过） */
+export function notebookOf(subject: Subject): Note | null {
+  for (const note of Object.values(subject.notes)) return note;
+  return null;
 }
 
-/** 在一章里按 id 找节点（含子图） */
-export function findNode(chapter: Chapter, nodeId: string): Node | null {
-  let found: Node | null = null;
-  forEachMap(chapter, (map) => {
-    if (found) return;
-    const n = map.nodes.find((x) => x.id === nodeId);
-    if (n) found = n;
-  });
-  return found;
+/** 没有就建一本（惰性：首卡落库才出现，导出里不至于人手一本空随身记） */
+export function ensureNotebook(subject: Subject): Note {
+  const existing = notebookOf(subject);
+  if (existing) return existing;
+  const note = createNote("随身记");
+  subject.notes[note.id] = note;
+  return note;
 }
 
-// ─────────────────────────── 笔记 CRUD ───────────────────────────
+// ─────────────────────────── 卡片 CRUD ───────────────────────────
 
-/** 新建一份空笔记（总笔记） */
+/** 新建一本随身记 */
 export function createNote(title: string): Note {
   const now = Date.now();
   return {
     id: makeNoteId(),
-    title: title.trim() || "未命名笔记",
+    title: title.trim() || "随身记",
     cards: [],
     createdAt: now,
     updatedAt: now,
@@ -73,7 +72,7 @@ export function isCardType(v: unknown): v is CardType {
   return v === "basic" || v === "cloze";
 }
 
-/** 往笔记里加一张卡 */
+/** 往随身记里加一张卡 */
 export function addCard(
   note: Note,
   question = "",
@@ -145,89 +144,57 @@ export function moveCard(note: Note, cardId: string, direction: -1 | 1): boolean
   return true;
 }
 
-// ─────────────────────────── 关联 ───────────────────────────
+/**
+ * 把卡挪到绝对位置（拖拽排序用）
+ *
+ * toIndex 是「抽出来之后」的目标下标，和 DOM 里 insertBefore 的直觉一致：
+ * 3 张卡把第 1 张拖到末尾，toIndex = 2。越界一律夹回有效区间，
+ * 拖拽落点算出来带小数、或列表刚被并发改过时，调用方不用自己再夹。
+ */
+export function moveCardTo(note: Note, cardId: string, toIndex: number): boolean {
+  const idx = note.cards.findIndex((c) => c.id === cardId);
+  if (idx < 0) return false;
 
-export function linkNoteToNode(
-  subject: Subject,
-  chapter: Chapter,
-  nodeId: string,
-  noteId: string,
-): boolean {
-  if (!subject.notes[noteId]) return false;
-  const node = findNode(chapter, nodeId);
-  if (!node) return false;
-  node.note = noteId;
+  const last = note.cards.length - 1;
+  const target = Math.max(0, Math.min(last, Math.trunc(toIndex)));
+  if (target === idx) return false;
+
+  const [card] = note.cards.splice(idx, 1);
+  note.cards.splice(target, 0, card!);
+  note.updatedAt = Date.now();
   return true;
 }
 
-export function unlinkNoteFromNode(chapter: Chapter, nodeId: string): boolean {
-  const node = findNode(chapter, nodeId);
-  if (!node || !node.note) return false;
-  delete node.note;
-  return true;
-}
+// ─────────────────────────── 快捷成卡 ───────────────────────────
 
 /**
- * 删掉一份笔记，并清掉所有指向它的节点引用
+ * 一段随手写下的文字 → 一张卡（快捷输入条和粘贴导入共用同一套判断）
  *
- * ★ 关键：先清引用再删笔记，否则界面上会留下点进去就找不到的悬空引用。
+ *   含（…）挖空           → 挖空卡，整段是原文
+ *   首行像问句 / 是标题   → 问答卡，首行当问题、其余当答案
+ *   其余                  → 问答卡，整段当答案（问题之后补）
  */
-export function deleteNote(subject: Subject, noteId: string): boolean {
-  if (!subject.notes[noteId]) return false;
+export function cardFromText(text: string, isHeading = false): Card {
+  const t = text.trim();
+  if (countHoles(t) > 0) return createCard("", t, "cloze");
 
-  for (const chapter of Object.values(subject.chapters)) {
-    forEachMap(chapter, (map) => {
-      for (const n of map.nodes) {
-        if (n.note === noteId) delete n.note;
-      }
-    });
+  const lines = t
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const first = lines[0] ?? "";
+  const looksLikeQuestion =
+    /[？?]$/.test(first) ||
+    isHeading ||
+    /^(简述|为什么|如何|怎样|谈谈|试述|说明|分析|论述)/.test(first);
+
+  if (looksLikeQuestion) {
+    return createCard(first, lines.slice(1).join("\n"), "basic");
   }
-
-  delete subject.notes[noteId];
-  return true;
-}
-
-/** 查出「哪些节点关联了这份笔记」 */
-export function findNodesLinkedTo(
-  subject: Subject,
-  noteId: string,
-): Array<{ chapterId: string; chapterName: string; nodeId: string; nodeText: string }> {
-  const out: Array<{ chapterId: string; chapterName: string; nodeId: string; nodeText: string }> = [];
-
-  for (const chapter of Object.values(subject.chapters)) {
-    forEachMap(chapter, (map) => {
-      for (const n of map.nodes) {
-        if (n.note === noteId) {
-          out.push({
-            chapterId: chapter.id,
-            chapterName: chapter.name,
-            nodeId: n.id,
-            nodeText: n.text,
-          });
-        }
-      }
-    });
-  }
-
-  return out;
+  return createCard("", t, "basic");
 }
 
 // ─────────────────────────── 统计 ───────────────────────────
-
-/** 学科的笔记列表（按更新时间倒序） */
-export function listNotes(subject: Subject): Note[] {
-  return Object.values(subject.notes).sort((a, b) => b.updatedAt - a.updatedAt);
-}
-
-/** 笔记是否为空（没有卡，或所有卡的两面都空） */
-export function isNoteEmpty(note: Note): boolean {
-  return note.cards.every((c) => !c.question.trim() && !c.answer.trim());
-}
-
-/** 笔记里有多少张卡 */
-export function cardCount(note: Note): number {
-  return note.cards.length;
-}
 
 export interface NoteStats {
   cards: number;
@@ -237,7 +204,7 @@ export interface NoteStats {
   starred: number;
 }
 
-/** 笔记统计：卡片数 / 挖空卡数 / 挖空总数 / 星标数 */
+/** 随身记统计：卡片数 / 挖空卡数 / 挖空总数 / 星标数 */
 export function noteStats(note: Note): NoteStats {
   const stats: NoteStats = { cards: 0, basic: 0, cloze: 0, holes: 0, starred: 0 };
   for (const card of note.cards) {
