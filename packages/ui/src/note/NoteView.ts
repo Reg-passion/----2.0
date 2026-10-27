@@ -573,17 +573,18 @@ export class NoteView {
     fields.className = "mm-deck-fields";
 
     if (this.#deckMode === "basic") {
+      const q = this.#deckArea("q", 1, "问什么？");
+      q.classList.add("mm-deck-question");
       fields.append(
-        this.#fieldLabel("正面 · 问题"),
-        this.#deckArea("q", 2, "问什么？\n例：新民主主义革命的三大法宝是什么？"),
-        this.#fieldLabel("背面 · 答案"),
-        this.#deckArea("a", 5, "写要点。答案里可用【关键词】标出背时想盯住的词。"),
+        q,
+        this.#deckDivider("背面 · 答案"),
+        this.#deckArea("a", 3, "写要点。答案里可用【关键词】标出背时想盯住的词。"),
       );
     } else {
       const ta = this.#deckArea(
         "t",
-        6,
-        "贴要背的原文，用（）圈住要背出的答案。\n例：中国的首都是（北京）。",
+        3,
+        "贴要背的原文，用（）圈住要背出的答案。",
       );
       const preview = document.createElement("div");
       preview.className = "mm-deck-preview";
@@ -592,7 +593,7 @@ export class NoteView {
         this.#refreshDeckReady();
       };
       ta.addEventListener("input", refresh);
-      fields.append(this.#fieldLabel("挖空原文"), ta, preview);
+      fields.append(this.#deckDivider("挖空原文"), ta, preview);
       refresh();
     }
 
@@ -613,8 +614,24 @@ export class NoteView {
       }
     }
 
+    // 首帧把自适应高度跑一遍：占位符两行的问题框不留半截（隐藏态 scrollHeight 为 0，跳过留给 rows）
+    for (const ta of card.querySelectorAll<HTMLTextAreaElement>("textarea[data-slot]")) {
+      ta.style.height = "auto";
+      if (ta.scrollHeight > 0) ta.style.height = `${ta.scrollHeight}px`;
+    }
+
     this.#bindDeckSwipe(card);
     this.#refreshDeckReady();
+  }
+
+  /** 分区头：小标签 + 拉通右缘的发丝线，把标题区和内容区分开 */
+  #deckDivider(text: string): HTMLElement {
+    const div = document.createElement("div");
+    div.className = "mm-deck-divider";
+    const label = document.createElement("span");
+    label.textContent = text;
+    div.append(label);
+    return div;
   }
 
   #deckArea(slot: "q" | "a" | "t", rows: number, placeholder: string): HTMLTextAreaElement {

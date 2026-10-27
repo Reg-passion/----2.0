@@ -49,7 +49,7 @@
 .mm-subject-item.active {
   background: var(--panel);
   border-color: var(--line);
-  box-shadow: inset 3px 0 0 var(--accent), var(--el-1);
+  box-shadow: inset 3px 0 0 var(--ink), var(--el-1);
 }
 
 .mm-subject-pick {
@@ -217,6 +217,8 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
+  /* 卡高随内容走：短卡不再被拉成一屏，底部不留空洞 */
+  align-items: flex-start;
   padding: var(--s-4);
 }
 
@@ -275,7 +277,6 @@
 .mm-deck-fields {
   display: flex;
   flex-direction: column;
-  flex: 1;
   min-height: 0;
 }
 
@@ -298,6 +299,41 @@
 .mm-deck-field:focus {
   border-color: var(--accent);
   box-shadow: var(--ring);
+}
+
+/* 问题＝标题态：去盒子靠字级字重立住，焦点只换底线颜色 */
+.mm-deck-question {
+  padding: var(--s-1) 2px var(--s-2);
+  border: none;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--fs-lead);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.mm-deck-question:focus {
+  border-bottom-color: var(--accent);
+  box-shadow: none;
+}
+
+/* 分区头：小标签 + 拉通右缘的发丝线，标题区和内容区从此不打架 */
+.mm-deck-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin: var(--s-3) 0 var(--s-2);
+  font-size: var(--fs-micro);
+  letter-spacing: 0.1em;
+  color: var(--dim);
+}
+
+.mm-deck-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line-soft);
 }
 
 .mm-deck-preview {
@@ -573,7 +609,7 @@
   font-size: var(--fs-micro);
   font-weight: 600;
   letter-spacing: 0.16em;
-  color: var(--accent);
+  color: var(--dim);
   text-transform: uppercase;
   margin-bottom: var(--s-1);
 }
@@ -732,7 +768,7 @@
 }
 
 .mm-card-icon-btn.star {
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .mm-card-icon-btn.danger:hover:not(:disabled) {
@@ -1505,6 +1541,11 @@
 
   .mm-deck-field {
     font-size: var(--fs-body);
+  }
+
+  /* 手机块的后规则会盖掉基座的 fs-lead，标题字号要再钉回来 */
+  .mm-deck-question {
+    font-size: var(--fs-lead);
   }
 
   /* ── 科目弹层：行高照 44，底部让过手势条 ── */

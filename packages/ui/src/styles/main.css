@@ -1,46 +1,46 @@
 /* ═══════════════════════════════════════════════════════════════
    思维导图 2.0 · 设计系统
    ─────────────────────────────────────────────────────────────
-   概念：软枕头，硬知识。
-     - 品牌核心是启动图标那颗紫粉渐变的软枕头：外壳要软、亲肤、好按，
-       内容要硬、清楚、可背诵
-     - 白卡浮在淡紫洗底上；枕头渐变只出现在五个「品牌时刻」：
-       印章、模块标签、手机 ＋、开始背诵、画布中心卡——别处禁用渐变
-     - 内容语义色不跟品牌走：挖空绿、关键词琥珀永远独立可读
-   刻度：中性走同一色相（300° 紫灰）的明度阶梯，彩度压得很低；
+   概念：纸与墨。
+     - 界面本身不抢内容：中性灰阶的纸面 + 近黑的字，层级全靠字号、字重与发丝线
+     - 彩色只出现在两处：焦点环/光标/选区（accent，最小面积），
+       以及内容语义标记（挖空绿、关键词琥珀）——它们为背诵服务，不跟品牌走
+     - 导图连线与分支索引一律灰阶，父子层级靠线宽，不靠色相
+     - 实心主操作是墨底白字，不用渐变、不用发光投影
+   刻度：中性走同一色相（260° 冷灰）的明度阶梯，彩度压到 0.006 以下；
         间距 4px 基准、字阶 9 档、圆角 4 档、阴影 3 级单层、动效 3 速。
    ═══════════════════════════════════════════════════════════════ */
 
 :root {
   color-scheme: light;
 
-  /* ── 中性：同一色相（紫灰 300°）上的明度阶梯 ──
+  /* ── 中性：纸墨灰阶，不带紫调 ──
      桌面(canvas) 比纸(paper) 深一档：白纸压不住白桌，卡片就只剩一条发丝线 */
-  --bg: #efeef6;
-  --surface: #f6f5fb;
-  --canvas: #edeaf5;
+  --bg: #f2f2f3;
+  --surface: #f8f8f9;
+  --canvas: #eeeef0;
   --paper: #ffffff;
-  --panel: #fbfaff;
-  --ink: #141317;
-  --ink-2: #2e2b35;
-  --dim: #585360;
+  --panel: #fbfbfc;
+  --ink: #17181a;
+  --ink-2: #33353a;
+  --dim: #5c5f66;
   /* --faint 实测 3.6:1（压 --panel），限装饰与非必读；提示文字一律用 --dim */
-  --faint: #8b8794;
-  --line: #dcd8e6;
-  --line-strong: #b2adc2;
-  --line-soft: #ebe8f2;
+  --faint: #8b8f96;
+  --line: #e1e3e6;
+  --line-strong: #b3b7bd;
+  --line-soft: #edeeef;
 
-  /* ── 品牌渐变：只给五个品牌时刻用 ── */
-  --brand-a: #7c4dff;
-  --brand-b: #ff5fa9;
-  --brand-grad: linear-gradient(135deg, #7c4dff 0%, #ff5fa9 100%);
+  /* ── 品牌：一颗墨底，印章与手机主键共用 ── */
+  --brand-fill: #17181a;
   --brand-ink: #ffffff;
 
-  /* ── 语义色：一个动作色（品牌紫的文字级）+ 一个危险色 ── */
+  /* ── 语义色：accent 退居焦点环/光标/选区这类最小面积，填充一律走中性 ──
+     --accent-strong / -soft / -line 原是三档紫，现在改墨与灰：
+     凡是「淡紫底 + 紫字」的胶囊、序号、标签，全部自动落成纸面灰底黑字 */
   --accent: #5b32d9;
-  --accent-strong: #4a26b8;
-  --accent-soft: #efeafd;
-  --accent-line: #c9bcf5;
+  --accent-strong: #23252a;
+  --accent-soft: #f1f2f4;
+  --accent-line: #d8dade;
   --danger: #ac312c;
   --danger-soft: #faedeb;
   --on-dark: #f7f8fa;
@@ -49,30 +49,29 @@
   --scrim: rgba(20, 19, 23, 0.94);
 
   /* 实心按钮：底色和字色成对定义，深色下这对要整体翻向 */
-  --primary-fill: var(--accent);
-  --primary-fill-hi: var(--accent-strong);
+  --primary-fill: var(--ink);
+  --primary-fill-hi: var(--ink-2);
   --primary-ink: var(--on-solid);
 
   /* ── 表面高光与细内衬：深色下必须翻向，不然白高光会变成墨底上的灰白斑 ── */
   --hl-top: rgba(255, 255, 255, 0.7);
   --hl-ctl: rgba(255, 255, 255, 0.14);
-  --card-inset: rgba(20, 19, 23, 0.12);
   --tab-hover: rgba(20, 19, 23, 0.05);
 
-  /* ── 连线：父子线中性紫灰；中心第一段带分支索引色；关系线是品牌粉 ── */
-  --edge: #7d7889;
-  --edge-0: #6f42d4;
-  --edge-1: #4f6ab8;
-  --edge-2: #9a7a3c;
-  --edge-3: #b05a68;
-  --edge-rel: #d05c9e;
-  --edge-label: #5a4d75;
+  /* ── 连线：全部灰阶。父子层级靠线宽与字级分，不靠色相；关系线用深一档的灰 ── */
+  --edge: #9b9ea3;
+  --edge-0: #6a6e75;
+  --edge-1: #7b8087;
+  --edge-2: #8b9097;
+  --edge-3: #9ba0a7;
+  --edge-rel: #4a4d53;
+  --edge-label: #5c5f66;
 
-  /* ── 一级分支索引色：明度对齐，只在细轨与第一段连线上出现 ── */
-  --branch-0: #6f42d4;
-  --branch-1: #4f6ab8;
-  --branch-2: #9a7a3c;
-  --branch-3: #b05a68;
+  /* ── 一级分支索引：四档明度递进的灰，不再是四种色 ── */
+  --branch-0: #6a6e75;
+  --branch-1: #7b8087;
+  --branch-2: #8b9097;
+  --branch-3: #9ba0a7;
 
   /* ── 卡片层级：一律纸面，层级差只走字号字重，底色不动 ── */
   --lv0-bg: var(--paper);
@@ -81,7 +80,7 @@
   --lv2-bg: var(--paper);
   --lv2-border: var(--line);
   --lv3-bg: var(--paper);
-  --lv3-border: #e5e1ee;
+  --lv3-border: #e6e7e9;
 
   /* ── 复习动作条：永远是墨底，白 alpha 只是浮在它上面的边 ── */
   --inkbar-line: rgba(255, 255, 255, 0.2);
@@ -92,7 +91,7 @@
 
   /* ── 浮在画布上的半透明纸面 / 弹窗遮罩 ── */
   --paper-float: rgba(255, 255, 255, 0.94);
-  --veil: rgba(30, 22, 48, 0.28);
+  --veil: rgba(20, 22, 26, 0.28);
 
   /* ── 挖空徽标：与 accent 异族（绿），避免和品牌紫混淆 ── */
   --cloze-bg: #e1efe6;
@@ -103,10 +102,10 @@
   --kw-ink: #6d4c10;
 
   /* ── 画布网格与滚动条：点阵比洗底深一档才看得见 ── */
-  --grid: #e0dcef;
-  --grid-major: #d2cde4;
-  --thumb: rgba(178, 173, 194, 0.7);
-  --thumb-hover: rgba(133, 127, 150, 0.85);
+  --grid: #e4e5e8;
+  --grid-major: #d3d5d9;
+  --thumb: rgba(176, 179, 185, 0.7);
+  --thumb-hover: rgba(120, 124, 131, 0.85);
 
   /* ── 间距（4px 基准） ── */
   --s-1: 4px;
@@ -152,11 +151,11 @@
   --rail-w: 248px;
   --topbar-h: calc(44px * var(--fs-k));
 
-  /* ── 阴影：单层、紫调，分离主要靠发丝线 ── */
-  --el-1: 0 1px 2px rgba(60, 40, 110, 0.08);
-  --el-2: 0 10px 26px -12px rgba(60, 40, 110, 0.25);
-  --el-3: 0 28px 64px -26px rgba(60, 40, 110, 0.4);
-  --ring: 0 0 0 3px rgba(91, 50, 217, 0.22);
+  /* ── 阴影：单层、中性墨调，分离主要靠发丝线 ── */
+  --el-1: 0 1px 2px rgba(24, 26, 32, 0.07);
+  --el-2: 0 10px 26px -12px rgba(24, 26, 32, 0.22);
+  --el-3: 0 28px 64px -26px rgba(24, 26, 32, 0.36);
+  --ring: 0 0 0 3px rgba(91, 50, 217, 0.2);
 
   /* ── 动效 ── */
   --d-1: 110ms;
@@ -173,63 +172,62 @@
 /* Android WebView ≤110 不认 oklch：上面先落一档 sRGB，现代浏览器再用这层覆盖回原色 */
 @supports (color: oklch(0 0 0)) {
   :root {
-    --bg: oklch(0.955 0.012 300);
-    --surface: oklch(0.975 0.008 300);
-    --canvas: oklch(0.952 0.014 300);
+    --bg: oklch(0.955 0.004 260);
+    --surface: oklch(0.978 0.003 260);
+    --canvas: oklch(0.94 0.004 260);
     --paper: oklch(1 0 0);
-    --panel: oklch(0.992 0.004 300);
-    --ink: oklch(0.2 0.012 300);
-    --ink-2: oklch(0.31 0.014 300);
-    --dim: oklch(0.47 0.016 300);
-    --faint: oklch(0.63 0.014 300);
-    --line: oklch(0.9 0.012 300);
-    --line-strong: oklch(0.78 0.016 300);
-    --line-soft: oklch(0.945 0.01 300);
-    --accent: oklch(0.5 0.2 292);
-    --accent-strong: oklch(0.42 0.2 292);
-    --accent-soft: oklch(0.955 0.03 300);
-    --accent-line: oklch(0.85 0.06 300);
+    --panel: oklch(0.988 0.002 260);
+    --ink: oklch(0.24 0.006 260);
+    --ink-2: oklch(0.42 0.008 260);
+    --dim: oklch(0.55 0.008 260);
+    --faint: oklch(0.68 0.006 260);
+    --line: oklch(0.915 0.005 260);
+    --line-strong: oklch(0.79 0.006 260);
+    --line-soft: oklch(0.945 0.004 260);
+    --accent: oklch(0.5 0.19 285);
+    --accent-strong: oklch(0.3 0.008 260);
+    --accent-soft: oklch(0.95 0.004 260);
+    --accent-line: oklch(0.875 0.005 260);
     --danger: oklch(0.5 0.16 27);
     --danger-soft: oklch(0.955 0.015 27);
-    --on-dark: oklch(0.98 0.002 300);
+    --on-dark: oklch(0.98 0.002 260);
     --on-solid: oklch(1 0 0);
-    --on-dark-dim: oklch(0.78 0.01 300);
-    --scrim: oklch(0.2 0.012 300 / 0.94);
+    --on-dark-dim: oklch(0.78 0.006 260);
+    --scrim: oklch(0.24 0.006 260 / 0.94);
     --hl-top: oklch(1 0 0 / 0.7);
     --hl-ctl: oklch(1 0 0 / 0.14);
-    --card-inset: oklch(0.2 0.012 300 / 0.12);
-    --tab-hover: oklch(0.2 0.012 300 / 0.05);
-    --edge: oklch(0.58 0.022 300);
-    --edge-0: oklch(0.52 0.16 292);
-    --edge-1: oklch(0.55 0.09 265);
-    --edge-2: oklch(0.6 0.09 80);
-    --edge-3: oklch(0.6 0.1 10);
-    --edge-rel: oklch(0.65 0.19 350);
-    --edge-label: oklch(0.45 0.05 300);
-    --branch-0: oklch(0.52 0.16 292);
-    --branch-1: oklch(0.55 0.09 265);
-    --branch-2: oklch(0.6 0.09 80);
-    --branch-3: oklch(0.6 0.1 10);
-    --lv3-border: oklch(0.93 0.01 300);
+    --tab-hover: oklch(0.24 0.006 260 / 0.05);
+    --edge: oklch(0.68 0.006 260);
+    --edge-0: oklch(0.55 0.007 260);
+    --edge-1: oklch(0.62 0.007 260);
+    --edge-2: oklch(0.68 0.006 260);
+    --edge-3: oklch(0.74 0.005 260);
+    --edge-rel: oklch(0.45 0.008 260);
+    --edge-label: oklch(0.55 0.008 260);
+    --branch-0: oklch(0.55 0.007 260);
+    --branch-1: oklch(0.62 0.007 260);
+    --branch-2: oklch(0.68 0.006 260);
+    --branch-3: oklch(0.74 0.005 260);
+    --lv3-border: oklch(0.93 0.004 260);
     --inkbar-line: oklch(1 0 0 / 0.2);
     --inkbar-line-hi: oklch(1 0 0 / 0.34);
     --inkbar-bg: oklch(1 0 0 / 0.08);
     --inkbar-bg-hi: oklch(1 0 0 / 0.16);
     --inkbar-sep: oklch(1 0 0 / 0.18);
     --paper-float: oklch(1 0 0 / 0.94);
-    --veil: oklch(0.2 0.03 300 / 0.28);
-    --cloze-bg: oklch(0.94 0.02 158);
-    --cloze-ink: oklch(0.4 0.08 158);
-    --kw-bg: oklch(0.94 0.04 85);
-    --kw-ink: oklch(0.47 0.09 80);
-    --grid: oklch(0.912 0.014 300);
-    --grid-major: oklch(0.87 0.016 300);
-    --thumb: oklch(0.78 0.016 300 / 0.7);
-    --thumb-hover: oklch(0.62 0.018 300 / 0.85);
-    --el-1: 0 1px 2px oklch(0.32 0.08 295 / 0.08);
-    --el-2: 0 10px 26px -12px oklch(0.32 0.08 295 / 0.25);
-    --el-3: 0 28px 64px -26px oklch(0.32 0.08 295 / 0.4);
-    --ring: 0 0 0 3px oklch(0.5 0.2 292 / 0.22);
+    --veil: oklch(0.24 0.006 260 / 0.28);
+    --cloze-bg: oklch(0.95 0.015 158);
+    --cloze-ink: oklch(0.42 0.07 158);
+    --kw-bg: oklch(0.95 0.03 85);
+    --kw-ink: oklch(0.48 0.08 80);
+    --grid: oklch(0.915 0.005 260);
+    --grid-major: oklch(0.87 0.006 260);
+    --thumb: oklch(0.79 0.005 260 / 0.7);
+    --thumb-hover: oklch(0.62 0.007 260 / 0.85);
+    --el-1: 0 1px 2px oklch(0.3 0.01 260 / 0.07);
+    --el-2: 0 10px 26px -12px oklch(0.3 0.01 260 / 0.22);
+    --el-3: 0 28px 64px -26px oklch(0.3 0.01 260 / 0.36);
+    --ring: 0 0 0 3px oklch(0.5 0.19 285 / 0.2);
   }
 }
 
@@ -247,135 +245,133 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* 中性：还是一族，只是从「白纸黑字」换成「紫墨纸米字」 */
-  --bg: #121016;
-  --surface: #1a1720;
-  --canvas: #0c0a10;
-  --paper: #211e28;
-  --panel: #282430;
-  --ink: #f0edf6;
-  --ink-2: #d4cfdd;
-  --dim: #a39caa;
+  /* 中性：跟着浅色一起退紫，墨底上是纯灰阶 */
+  --bg: #111113;
+  --surface: #17181a;
+  --canvas: #0c0c0d;
+  --paper: #1c1d20;
+  --panel: #222327;
+  --ink: #f1f1f3;
+  --ink-2: #d3d4d8;
+  --dim: #a2a4aa;
   /* 深色下 faint 压 surface 要迈过非文本 3:1 */
-  --faint: #736c80;
-  --line: #363140;
-  --line-strong: #565064;
-  --line-soft: #262230;
+  --faint: #71737a;
+  --line: #333439;
+  --line-strong: #55575e;
+  --line-soft: #242529;
 
-  /* 语义色：accent 提亮当文字色，实心按钮反过来用浅底深字 */
+  /* 语义色：accent 只管焦点与光标，实心按钮翻成浅底深字的墨块 */
   --accent: #b79bff;
-  --accent-strong: #cbb6ff;
-  --accent-soft: #2b2340;
-  --accent-line: #574a80;
+  --accent-strong: #e8e9ec;
+  --accent-soft: #26272c;
+  --accent-line: #3d3f45;
   --danger: #fb8276;
   --danger-soft: #442320;
-  --primary-fill: #b79bff;
-  --primary-fill-hi: #c9b6ff;
-  --primary-ink: #17131f;
+  --primary-fill: #f1f1f3;
+  --primary-fill-hi: #d3d4d8;
+  --primary-ink: #17181a;
 
   --hl-top: rgba(255, 255, 255, 0.05);
   --hl-ctl: rgba(255, 255, 255, 0.24);
-  --card-inset: rgba(240, 237, 246, 0.16);
-  --tab-hover: rgba(183, 155, 255, 0.1);
+  --tab-hover: rgba(241, 241, 243, 0.08);
 
-  /* 连线 */
-  --edge: #5e5966;
-  --edge-0: #a98df0;
-  --edge-1: #8fa3d9;
-  --edge-2: #c9a877;
-  --edge-3: #cf93a0;
-  --edge-rel: #e87bb4;
-  --edge-label: #a495c2;
+  /* 连线：灰阶四档，父子靠线宽分层 */
+  --edge: #5f6167;
+  --edge-0: #9a9ca2;
+  --edge-1: #8b8d93;
+  --edge-2: #7c7e84;
+  --edge-3: #6f7177;
+  --edge-rel: #b9bcc2;
+  --edge-label: #a2a4aa;
 
-  /* 一级分支：索引色提亮，细轨在墨底上才认得出 */
-  --branch-0: #a98df0;
-  --branch-1: #8fa3d9;
-  --branch-2: #c9a877;
-  --branch-3: #cf93a0;
+  /* 一级分支：和连线同一套灰 */
+  --branch-0: #9a9ca2;
+  --branch-1: #8b8d93;
+  --branch-2: #7c7e84;
+  --branch-3: #6f7177;
 
   /* 卡片层级：分离靠明度差，不靠阴影 */
-  --lv2-bg: #282430;
-  --lv3-bg: #1d1a24;
-  --lv2-border: #3b3547;
-  --lv3-border: #302b3a;
+  --lv2-bg: #222327;
+  --lv3-bg: #1a1b1e;
+  --lv2-border: #3a3b41;
+  --lv3-border: #2f3035;
 
-  --grid: #16131c;
-  --grid-major: #262230;
-  --thumb: rgba(110, 103, 125, 0.55);
-  --thumb-hover: rgba(158, 151, 172, 0.75);
+  --grid: #17181a;
+  --grid-major: #24252a;
+  --thumb: rgba(150, 152, 158, 0.55);
+  --thumb-hover: rgba(190, 192, 198, 0.75);
 
-  --paper-float: rgba(16, 14, 20, 0.94);
+  --paper-float: rgba(15, 15, 17, 0.94);
   --veil: rgba(0, 0, 0, 0.6);
-  --scrim: rgba(5, 4, 8, 0.95);
-  --cloze-bg: #213328;
+  --scrim: rgba(6, 6, 8, 0.95);
+  --cloze-bg: #1e2f24;
   --cloze-ink: #9ed2b3;
-  --kw-bg: #3a2f16;
+  --kw-bg: #33290f;
   --kw-ink: #e8c87e;
 
   /* 阴影换成近黑，浓度翻倍才压得出动静 */
   --el-1: 0 1px 1px rgba(0, 0, 0, 0.4);
   --el-2: 0 8px 22px -10px rgba(0, 0, 0, 0.7);
   --el-3: 0 26px 60px -24px rgba(0, 0, 0, 0.85);
-  --ring: 0 0 0 3px rgba(183, 155, 255, 0.32);
+  --ring: 0 0 0 3px rgba(183, 155, 255, 0.3);
 }
 
 @supports (color: oklch(0 0 0)) {
   :root[data-theme="dark"] {
-    --bg: oklch(0.17 0.014 300);
-    --surface: oklch(0.215 0.014 300);
-    --canvas: oklch(0.135 0.012 300);
-    --paper: oklch(0.245 0.014 300);
-    --panel: oklch(0.275 0.014 300);
-    --ink: oklch(0.95 0.008 300);
-    --ink-2: oklch(0.87 0.01 300);
-    --dim: oklch(0.72 0.014 300);
-    --faint: oklch(0.58 0.014 300);
-    --line: oklch(0.33 0.014 300);
-    --line-strong: oklch(0.45 0.016 300);
-    --line-soft: oklch(0.26 0.012 300);
+    --bg: oklch(0.17 0.004 260);
+    --surface: oklch(0.215 0.004 260);
+    --canvas: oklch(0.135 0.003 260);
+    --paper: oklch(0.245 0.004 260);
+    --panel: oklch(0.275 0.004 260);
+    --ink: oklch(0.95 0.003 260);
+    --ink-2: oklch(0.87 0.004 260);
+    --dim: oklch(0.72 0.004 260);
+    --faint: oklch(0.55 0.004 260);
+    --line: oklch(0.33 0.004 260);
+    --line-strong: oklch(0.47 0.004 260);
+    --line-soft: oklch(0.26 0.003 260);
     --accent: oklch(0.8 0.09 295);
-    --accent-strong: oklch(0.86 0.07 295);
-    --accent-soft: oklch(0.31 0.05 295);
-    --accent-line: oklch(0.5 0.08 295);
+    --accent-strong: oklch(0.92 0.006 260);
+    --accent-soft: oklch(0.3 0.004 260);
+    --accent-line: oklch(0.4 0.004 260);
     --danger: oklch(0.74 0.15 27);
     --danger-soft: oklch(0.3 0.05 27);
-    --primary-fill: oklch(0.8 0.09 295);
-    --primary-fill-hi: oklch(0.86 0.07 295);
-    --primary-ink: oklch(0.18 0.03 295);
+    --primary-fill: oklch(0.95 0.003 260);
+    --primary-fill-hi: oklch(0.87 0.004 260);
+    --primary-ink: oklch(0.2 0.004 260);
     --hl-top: oklch(1 0 0 / 0.05);
     --hl-ctl: oklch(1 0 0 / 0.24);
-    --card-inset: oklch(0.95 0.008 300 / 0.16);
-    --tab-hover: oklch(0.8 0.09 295 / 0.1);
-    --edge: oklch(0.5 0.016 300);
-    --edge-0: oklch(0.75 0.1 292);
-    --edge-1: oklch(0.72 0.07 265);
-    --edge-2: oklch(0.76 0.07 80);
-    --edge-3: oklch(0.72 0.07 10);
-    --edge-rel: oklch(0.75 0.14 350);
-    --edge-label: oklch(0.72 0.04 300);
-    --branch-0: oklch(0.75 0.1 292);
-    --branch-1: oklch(0.72 0.07 265);
-    --branch-2: oklch(0.76 0.07 80);
-    --branch-3: oklch(0.72 0.07 10);
-    --lv2-bg: oklch(0.275 0.014 300);
-    --lv3-bg: oklch(0.225 0.012 300);
-    --lv2-border: oklch(0.36 0.014 300);
-    --lv3-border: oklch(0.3 0.012 300);
-    --grid: oklch(0.2 0.012 300);
-    --grid-major: oklch(0.26 0.014 300);
-    --thumb: oklch(0.5 0.016 300 / 0.55);
-    --thumb-hover: oklch(0.66 0.016 300 / 0.75);
-    --paper-float: oklch(0.17 0.014 300 / 0.94);
-    --veil: oklch(0.06 0.01 300 / 0.6);
-    --scrim: oklch(0.1 0.01 300 / 0.95);
-    --cloze-bg: oklch(0.3 0.03 158);
+    --tab-hover: oklch(0.95 0.003 260 / 0.08);
+    --edge: oklch(0.5 0.004 260);
+    --edge-0: oklch(0.72 0.004 260);
+    --edge-1: oklch(0.67 0.004 260);
+    --edge-2: oklch(0.62 0.004 260);
+    --edge-3: oklch(0.57 0.004 260);
+    --edge-rel: oklch(0.8 0.004 260);
+    --edge-label: oklch(0.72 0.004 260);
+    --branch-0: oklch(0.72 0.004 260);
+    --branch-1: oklch(0.67 0.004 260);
+    --branch-2: oklch(0.62 0.004 260);
+    --branch-3: oklch(0.57 0.004 260);
+    --lv2-bg: oklch(0.275 0.004 260);
+    --lv3-bg: oklch(0.225 0.003 260);
+    --lv2-border: oklch(0.36 0.004 260);
+    --lv3-border: oklch(0.3 0.003 260);
+    --grid: oklch(0.2 0.003 260);
+    --grid-major: oklch(0.26 0.004 260);
+    --thumb: oklch(0.55 0.004 260 / 0.55);
+    --thumb-hover: oklch(0.72 0.004 260 / 0.75);
+    --paper-float: oklch(0.17 0.003 260 / 0.94);
+    --veil: oklch(0.06 0.002 260 / 0.6);
+    --scrim: oklch(0.1 0.002 260 / 0.95);
+    --cloze-bg: oklch(0.29 0.025 158);
     --cloze-ink: oklch(0.82 0.07 158);
-    --kw-bg: oklch(0.32 0.05 85);
+    --kw-bg: oklch(0.3 0.045 85);
     --kw-ink: oklch(0.84 0.07 85);
-    --el-1: 0 1px 1px oklch(0.04 0.01 300 / 0.4);
-    --el-2: 0 8px 22px -10px oklch(0.04 0.01 300 / 0.7);
-    --el-3: 0 26px 60px -24px oklch(0.04 0.01 300 / 0.85);
-    --ring: 0 0 0 3px oklch(0.8 0.09 295 / 0.32);
+    --el-1: 0 1px 1px oklch(0.04 0.002 260 / 0.4);
+    --el-2: 0 8px 22px -10px oklch(0.04 0.002 260 / 0.7);
+    --el-3: 0 26px 60px -24px oklch(0.04 0.002 260 / 0.85);
+    --ring: 0 0 0 3px oklch(0.8 0.09 295 / 0.3);
   }
 }
 
@@ -461,19 +457,18 @@ textarea:focus-visible,
   min-width: 0;
 }
 
-/* 印章：墨底白字方块，整页唯一的重音装饰 */
+/* 印章：一颗墨底白字方块，装饰到此为止 */
 .mm-seal {
   width: 22px;
   height: 22px;
   display: grid;
   place-items: center;
-  /* 品牌时刻之一：印章就是启动图标那颗枕头 */
-  background: var(--brand-grad);
+  background: var(--brand-fill);
   color: var(--brand-ink);
   border-radius: var(--r-2);
   font: 700 var(--fs-badge)/1 var(--font);
   letter-spacing: 0;
-  box-shadow: 0 2px 6px -2px rgba(124, 77, 255, 0.5);
+  box-shadow: 0 2px 6px -2px rgba(23, 24, 26, 0.45);
 }
 
 .mm-title {
@@ -561,7 +556,7 @@ body[data-pane="note"] .mm-crumb {
 }
 
 .mm-tab.active {
-  color: var(--accent);
+  color: var(--ink);
   font-weight: 700;
 }
 
@@ -571,9 +566,8 @@ body[data-pane="note"] .mm-crumb {
   left: var(--s-2);
   right: var(--s-2);
   bottom: 0;
-  height: 3px;
-  border-radius: 2px 2px 0 0;
-  background: var(--brand-grad);
+  height: 2px;
+  background: var(--ink);
   transform-origin: center;
   animation: mm-tab-in var(--d-3) var(--ease-pop);
 }
@@ -787,23 +781,6 @@ body[data-pane="note"] .mm-crumb {
   background: var(--primary-fill-hi);
   border-color: var(--primary-fill-hi);
   color: var(--primary-ink);
-}
-
-/* 品牌时刻之三：开始背诵是整个 App 情绪最重的一颗键，给它那颗枕头 */
-.mm-note-head-actions .mm-btn.primary {
-  background: var(--brand-grad);
-  border-color: transparent;
-  color: var(--brand-ink);
-  box-shadow: 0 4px 14px -6px rgba(124, 77, 255, 0.55);
-  transition: filter var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
-}
-
-.mm-note-head-actions .mm-btn.primary:hover:not(:disabled) {
-  background: var(--brand-grad);
-  border-color: transparent;
-  color: var(--brand-ink);
-  filter: brightness(1.07);
-  box-shadow: 0 6px 18px -6px rgba(124, 77, 255, 0.6);
 }
 
 .mm-review-btn {
@@ -1346,29 +1323,17 @@ body[data-pane="note"] .mm-rail-map-only {
   cursor: grabbing;
 }
 
-/* 中心卡：整张图唯一的重音——枕头渐变描边圈住题干，像给它盖了个章 */
+/* 中心卡：整张图唯一的重音——一圈墨线框住题干，不再盖章 */
 .mm-node.lv0 {
   max-width: 320px;
   padding: var(--s-2) var(--s-3);
-  border: 2px solid transparent;
+  border: 1.5px solid var(--ink);
   border-radius: var(--r-3);
-  background:
-    linear-gradient(var(--lv0-bg), var(--lv0-bg)) padding-box,
-    var(--brand-grad) border-box;
+  background: var(--lv0-bg);
   color: var(--ink);
   font: 700 var(--fs-lead)/var(--lh-ui) var(--font);
   letter-spacing: var(--tr-tight);
   box-shadow: var(--el-2);
-}
-
-/* 中心卡内衬细线：像印好的索引卡 */
-.mm-node.lv0::after {
-  content: "";
-  position: absolute;
-  inset: 4px;
-  border: 1px solid var(--card-inset);
-  border-radius: calc(var(--r-3) - 4px);
-  pointer-events: none;
 }
 
 /* 一级分支：文字与下层同色，只有左轨带索引色 */
@@ -2096,15 +2061,14 @@ body[data-pane="note"] .mm-rail-map-only {
     height: 22px;
     padding: 11px;
     border-radius: var(--r-full);
-    /* 品牌时刻之二：手机上最常按的那颗键就是那颗枕头 */
-    background: var(--brand-grad);
+    background: var(--brand-fill);
     color: var(--brand-ink);
-    box-shadow: 0 5px 14px -5px rgba(124, 77, 255, 0.6);
+    box-shadow: 0 5px 14px -5px rgba(23, 24, 26, 0.5);
     transition: background var(--d-1) var(--ease), transform var(--d-1) var(--ease);
   }
 
   .mm-mobile-btn.mm-mobile-fab:active svg {
-    background: var(--accent-strong);
+    background: var(--ink-2);
     transform: scale(0.94);
   }
 
@@ -2230,27 +2194,12 @@ body[data-pane="note"] .mm-rail-map-only {
     height: 44px;
     display: grid;
     place-items: center;
+    border: 1px solid var(--line);
     border-radius: 50%;
+    background: var(--surface);
     font-size: 21px;
     line-height: 1;
-    color: #fff;
-  }
-
-  /* 四个色调对应四类动作，和列表行的小圆点共用同一套语言 */
-  .tone-blue .mm-tile-dot {
-    background: #3d82f4;
-  }
-
-  .tone-purple .mm-tile-dot {
-    background: #8a5cf6;
-  }
-
-  .tone-teal .mm-tile-dot {
-    background: #16a99b;
-  }
-
-  .tone-pink .mm-tile-dot {
-    background: #ec5f9f;
+    color: var(--ink-2);
   }
 
   .mm-tile-label {
