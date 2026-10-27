@@ -1,9 +1,11 @@
 import {
+  collidesOnReveal,
   estimateNodeHeight,
   suggestChildPosition,
   suggestSiblingPosition,
   tidyLayout,
 } from "./layout.ts";
+import { hiddenByCollapse, withCollapsedView } from "./collapse.ts";
 import type { MapDoc } from "../model/db.ts";
 
 function tree(): MapDoc {
@@ -135,6 +137,133 @@ describe("estimateNodeHeight", () => {
     const plain = estimateNodeHeight({ text: "卡片" });
     const withSide = estimateNodeHeight({ text: "卡片", side: "补充说明" });
     expect(withSide > plain).toBe(true);
+  });
+});
+
+describe("tidyLayout 折叠感知", () => {
+  /** root → a / b / c；b 收着两支，c  optionally 带一支展开的孙卡 */
+  function foldedTree(withGrandKid = false): MapDoc {
+    const nodes: MapDoc["nodes"] = [
+      { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+      { id: "a", text: "要点一", x: 300, y: 0 },
+      { id: "b", text: "要点二", x: 300, y: 400, foldable: 1 },
+      { id: "c", text: "要点三", x: 300, y: 800 },
+      { id: "b1", text: "展开句一", x: 600, y: 400 },
+      { id: "b2", text: "展开句二", x: 600, y: 500 },
+    ];
+    const links: MapDoc["links"] = [
+      { from: "root", to: "a" },
+      { from: "root", to: "b" },
+      { from: "root", to: "c" },
+      { from: "b", to: "b1" },
+      { from: "b", to: "b2" },
+    ];
+    if (withGrandKid) {
+      nodes.push({ id: "c1", text: "要点三的展开句", x: 600, y: 800 });
+      links.push({ from: "c", to: "c1" });
+    }
+    return { nodes, links };
+  }
+
+  const own = (id: string, map: MapDoc) =>
+    Math.round(estimateNodeHeight(map.nodes.find((n) => n.id === id)!));
+
+  it("收起的分支不再把下面的兄弟顶开", () => {
+    const map = foldedTree();
+    const spread = tidyLayout(map);
+    const tight = tidyLayout(map, { collapsed: { b: true } });
+    // 展开态：b 那一整支（两张孙卡）的高度都算进 b 的位置里
+    expect(spread.get("c")!.y - (spread.get("b")!.y + own("b", map))).toBeGreaterThan(26);
+    // 收起态：b 只按自己那一行占位，留白回到 rowGap
+    expect(tight.get("c")!.y - (tight.get("b")!.y + own("b", map))).toBe(26);
+    expect(tight.get("b")!.y - (tight.get("a")!.y + own("a", map))).toBe(26);
+  });
+
+  it("收起的那一支停靠在父卡右边一列，不飞远", () => {
+    const map = foldedTree();
+    const pos = tidyLayout(map, { collapsed: { b: true } });
+    const b = pos.get("b")!;
+    const b1 = pos.get("b1")!;
+    const b2 = pos.get("b2")!;
+
+    expect(b1.x).toBe(700); // 父卡列 + 320
+    expect(b1.y).toBeGreaterThanOrEqual(pos.get("a")!.y);
+    expect(b2.y + own("b2", map)).toBeLessThanOrEqual(pos.get("c")!.y + own("c", map));
+    // 停靠块整支以父卡为中心
+    expect(Math.abs((b1.y + b2.y + own("b2", map)) / 2 - (b.y + own("b", map) / 2))).toBeLessThan(1);
+  });
+
+  it("视图态展开覆盖旧数据上的收起标记", () => {
+    const map = foldedTree();
+    map.nodes.find((n) => n.id === "b")!.isCollapsed = true;
+    const folded = tidyLayout(map);
+    const forced = tidyLayout(map, { collapsed: { b: false } });
+    expect(forced.get("c")!.y > folded.get("c")!.y).toBe(true);
+  });
+
+  it("收起标记走节点上的旧数据", () => {
+    const map = foldedTree();
+    map.nodes.find((n) => n.id === "b")!.isCollapsed = true;
+    const pos = tidyLayout(map);
+    expect(pos.get("c")!.y - (pos.get("b")!.y + own("b", map))).toBe(26);
+  });
+
+  it("有实测尺寸就按实测排，留白不吃估算误差", () => {
+    const map = foldedTree();
+    const pos = tidyLayout(map, {
+      collapsed: { b: true },
+      sizes: { a: { w: 200, h: 80 }, b: { w: 200, h: 80 } },
+    });
+    expect(pos.get("b")!.y - (pos.get("a")!.y + 80)).toBe(26);
+    expect(pos.get("c")!.y - (pos.get("b")!.y + 80)).toBe(26);
+    // 没量到的卡（折叠藏起来的）退回估算，不影响可见那一列的节奏
+    expect(pos.get("b1")!.y).toBeGreaterThan(pos.get("a")!.y);
+  });
+});
+
+describe("collidesOnReveal 展开补位判定", () => {
+  function parked(withGrandKid: boolean) {
+    const nodes: MapDoc["nodes"] = [
+      { id: "root", text: "中心", x: 60, y: 147, raw: 1 },
+      { id: "a", text: "要点一", x: 380, y: 60 },
+      { id: "b", text: "要点二", x: 380, y: 122, foldable: 1 },
+      { id: "c", text: "要点三", x: 380, y: 215 },
+      // b 收起时停靠在这一列的两张卡
+      { id: "b1", text: "展开句一", x: 700, y: 91 },
+      { id: "b2", text: "展开句二", x: 700, y: 153 },
+    ];
+    const links: MapDoc["links"] = [
+      { from: "root", to: "a" },
+      { from: "root", to: "b" },
+      { from: "root", to: "c" },
+      { from: "b", to: "b1" },
+      { from: "b", to: "b2" },
+    ];
+    if (withGrandKid) {
+      nodes.push({ id: "c1", text: "要点三的展开句", x: 700, y: 184 });
+      links.push({ from: "c", to: "c1" });
+    }
+    return { nodes, links };
+  }
+
+  const collapsed = { b: true };
+
+  it("这一支展开后下面还有地方就不碰撞", () => {
+    const map = parked(false);
+    const merged = withCollapsedView(map, collapsed);
+    const hidden = hiddenByCollapse(merged);
+    expect([...hidden].sort()).toEqual(["b1", "b2"]);
+    expect(collidesOnReveal(merged, hidden, new Set(["b1", "b2"]))).toBe(false);
+  });
+
+  it("展开会压到仍可见的卡时报碰撞", () => {
+    const map = parked(true);
+    const merged = withCollapsedView(map, collapsed);
+    const hidden = hiddenByCollapse(merged);
+    // b2（153~189）与仍可见的 c1（184~220）同一列且首尾交叠
+    expect(collidesOnReveal(merged, hidden, new Set(["b1", "b2"]))).toBe(true);
+    // 同一次判定里，被别的折叠点藏起来的卡不算挡路
+    expect(collidesOnReveal(merged, hidden, new Set(["b1"]))).toBe(false);
   });
 });
 

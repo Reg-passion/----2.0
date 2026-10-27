@@ -62,10 +62,15 @@ import {
 import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
 import { descendantSet } from "../../../packages/core/src/graph/descendants.ts";
 import {
+  hiddenByCollapse,
+  withCollapsedView,
+} from "../../../packages/core/src/graph/collapse.ts";
+import {
   addRelationLink,
   canAddRelationLink,
 } from "../../../packages/core/src/graph/relation.ts";
 import {
+  collidesOnReveal,
   suggestChildPosition,
   suggestSiblingPosition,
   tidyLayout,
@@ -759,13 +764,7 @@ function boot(): void {
         });
       },
       onToggleFold: (id) => {
-        viewStore.update((v) => {
-          // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
-      if (v.collapsed[id]) delete v.collapsed[id];
-      else v.collapsed[id] = true;
-        });
-        saver.schedule();
-        syncFromView();
+        toggleFold(id);
       },
       onZoomChange: (z) => {
         zoomLabel.textContent = `${Math.round(z * 100)}%`;
@@ -1112,13 +1111,31 @@ function boot(): void {
   }
 
   function toggleFold(id: string): void {
+    const map = mapNow();
+    const expanding = Boolean(map && viewStore.get().collapsed[id]);
     viewStore.update((v) => {
       // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
       if (v.collapsed[id]) delete v.collapsed[id];
       else v.collapsed[id] = true;
     });
     saver.schedule();
+    if (expanding && map && revealNeedsRoom(map, id)) tidyMap();
     syncFromView();
+  }
+
+  /**
+   * 展开这一支之后，新露出来的卡有没有压到仍然看得见的卡
+   *
+   * 排版只按「看得见」的那些卡留地方，收起的一支停在父卡旁边；
+   * 一展开占的地方比留的多，就得重排一次，否则整支糊在下面的卡上。
+   */
+  function revealNeedsRoom(map: MapDoc, id: string): boolean {
+    const merged = withCollapsedView(map, viewStore.get().collapsed);
+    const hidden = hiddenByCollapse(merged);
+    const revealed = new Set(
+      [...descendantSet(merged, id)].filter((kid) => !hidden.has(kid)),
+    );
+    return collidesOnReveal(merged, hidden, revealed, canvas.cardSizes());
   }
 
   /**
@@ -1297,7 +1314,10 @@ function boot(): void {
       return;
     }
 
-    const positions = tidyLayout(map);
+    const positions = tidyLayout(map, {
+      collapsed: viewStore.get().collapsed,
+      sizes: canvas.cardSizes(),
+    });
     mutateDB((db) => {
       const m = mapNow(db);
       if (!m) return;
@@ -2325,10 +2345,10 @@ function boot(): void {
 
     const tiles = document.createElement("div");
     tiles.className = "mm-sheet-tiles";
-    const tile = (glyph: string, label: string, tone: string, onClick: () => void): void => {
+    const tile = (glyph: string, label: string, onClick: () => void): void => {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = `mm-sheet-tile tone-${tone}`;
+      b.className = "mm-sheet-tile";
       const dot = document.createElement("span");
       dot.className = "mm-tile-dot";
       dot.textContent = glyph;
@@ -2371,8 +2391,8 @@ function boot(): void {
 
     if (st.pane === "note") {
       // 卡库还没有建（一科一卡都没记过）时，瓷砖先惰性建本再落卡
-      const addCardTile = (type: CardType, label: string, tone: string): void =>
-        tile("＋", label, tone, () => {
+      const addCardTile = (type: CardType, label: string): void =>
+        tile("＋", label, () => {
           mutateDB((db) => {
             const subject = subjectNow(db);
             if (!subject) return;
@@ -2380,16 +2400,16 @@ function boot(): void {
           }, false);
           focusLastCard();
         });
-      addCardTile("basic", "问答卡", "blue");
-      addCardTile("cloze", "挖空卡", "purple");
-      tile("⇪", "粘贴导入", "pink", () => importIntoNote());
+      addCardTile("basic", "问答卡");
+      addCardTile("cloze", "挖空卡");
+      tile("⇪", "粘贴导入", () => importIntoNote());
     } else {
       if (st.selectedNodeId) {
-        tile("＋", "新建子节点", "blue", () => beginChildEditor(st.selectedNodeId!));
-        tile("＋", "新建同级节点", "purple", () => beginSiblingEditor(st.selectedNodeId!));
+        tile("＋", "新建子节点", () => beginChildEditor(st.selectedNodeId!));
+        tile("＋", "新建同级节点", () => beginSiblingEditor(st.selectedNodeId!));
       }
-      tile("⊕", "在画布中央新建", "teal", () => canvas.startNewNodeAtCenter());
-      tile("▶", "复习模式", "pink", () => toggleReview());
+      tile("⊕", "在画布中央新建", () => canvas.startNewNodeAtCenter());
+      tile("▶", "复习模式", () => toggleReview());
     }
 
     // 工具行：备份三件套两个面板共用，导图再补一个排版

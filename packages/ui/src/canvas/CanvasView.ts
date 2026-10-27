@@ -20,7 +20,7 @@
 
 import type { MapDoc, Node } from "../../../core/src/model/db.ts";
 import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
-import { countRevealable, hiddenByCollapse } from "../../../core/src/graph/collapse.ts";
+import { countRevealable, hiddenByCollapse, withCollapsedView } from "../../../core/src/graph/collapse.ts";
 import { levelsOf } from "../../../core/src/graph/levels.ts";
 import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
 import {
@@ -496,6 +496,11 @@ export class CanvasView {
     this.#fitTo(false);
   }
 
+  /** 画布实测到的卡片尺寸（折叠藏起来的卡不在 DOM 里，这里没有它们） */
+  cardSizes(): Map<string, { w: number; h: number }> {
+    return new Map([...this.#nodeBoxes].map(([id, b]) => [id, { w: b.w, h: b.h }]));
+  }
+
   #fitTo(readable: boolean): void {
     this.#finishEdit("done");
     this.#cancelWheelZoom();
@@ -766,14 +771,7 @@ export class CanvasView {
 
   /** 折叠计算需要「节点 + 折叠态」，这里把视图态折叠合并进节点 */
   #collapseInput(): MapDoc {
-    return {
-      nodes: this.#map.nodes.map((n) => {
-        const forced = this.#collapsed[n.id];
-        if (forced === undefined) return n;
-        return { ...n, foldable: 1, isCollapsed: forced };
-      }),
-      links: this.#map.links,
-    };
+    return withCollapsedView(this.#map, this.#collapsed);
   }
 
   /** 可见图（应用折叠过滤） */

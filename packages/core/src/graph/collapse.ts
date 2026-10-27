@@ -67,6 +67,25 @@ function isCollapsed(n: { isCollapsed?: boolean }): boolean {
 }
 
 /**
+ * 把视图态的折叠合并进节点，喂给 hiddenByCollapse / countRevealable / 排版
+ *
+ * 视图态里没记的节点，仍按旧数据上的 isCollapsed 走（和画布渲染时的判定一致）。
+ */
+export function withCollapsedView(
+  map: MapDoc,
+  collapsed: Record<string, boolean>,
+): MapDoc {
+  return {
+    nodes: map.nodes.map((n) => {
+      const forced = collapsed[n.id];
+      if (forced === undefined) return n;
+      return { ...n, foldable: 1, isCollapsed: forced };
+    }),
+    links: map.links,
+  };
+}
+
+/**
  * 计算「展开某个折叠点能露出多少张卡」
  *
  * 用于 [–] 折叠后显示 [+N] 的数字。

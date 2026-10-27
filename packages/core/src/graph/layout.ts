@@ -17,6 +17,22 @@ export interface NodePosition {
   y: number;
 }
 
+/** 卡片的实际尺寸（画布量到的），没有就退回按文字估 */
+export interface NodeSize {
+  w: number;
+  h: number;
+}
+
+export type NodeSizes = Map<string, NodeSize> | Record<string, NodeSize>;
+
+function sizeOf(node: Node, sizes?: NodeSizes): NodeSize {
+  const real = sizes instanceof Map ? sizes.get(node.id) : sizes?.[node.id];
+  return {
+    w: real?.w || estimateNodeWidth(node),
+    h: real?.h || estimateNodeHeight(node),
+  };
+}
+
 export interface TidyOptions {
   originX?: number;
   originY?: number;
@@ -26,6 +42,19 @@ export interface TidyOptions {
   rowGap?: number;
   /** 多个根节点之间的间距 */
   rootGap?: number;
+  /**
+   * 当前收起的折叠点（视图态：Record 只有真折着才有键；Set 直接给一批 id）
+   *
+   * 收起的卡只按自己那一行的高度占位，它藏起来的那一支不再把兄弟顶开。
+   */
+  collapsed?: Record<string, boolean> | Set<string>;
+  /**
+   * 画布实测的卡片尺寸
+   *
+   * 按文字估高误差有十几像素，留白会忽大忽小；能实测就按实测排。
+   * 折叠藏起来的卡不在 DOM 里，没有实测值，仍按估算。
+   */
+  sizes?: NodeSizes;
 }
 
 const DEFAULTS = {
@@ -92,11 +121,13 @@ function sortedByY(map: MapDoc, ids: string[]): string[] {
  *  - 没有父节点的当根；根按当前 y 从上到下排
  *  - 子树高度 = max(自己高度, 所有子树高度之和 + 间距)
  *  - 子节点按当前 y 排序，保持用户原来的上下顺序
+ *  - 收起的卡只算自己的高度（兄弟之间不再被藏起来的那一支顶开），
+ *    它那一支停靠到父卡右侧同一列、垂直居中对齐父卡
  *  - 多父 / 成环：每个节点只归第一个访问到它的父节点，保证一定终止
  *  - 回环里没有根时，取当前最靠上的一张当根
  */
 export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, NodePosition> {
-  const { originX, originY, columnGap, rowGap, rootGap } = { ...DEFAULTS, ...opts };
+  const { originX, originY, columnGap, rowGap, rootGap, sizes } = { ...DEFAULTS, ...opts };
   const positions = new Map<string, NodePosition>();
   if (map.nodes.length === 0) return positions;
 
@@ -135,6 +166,20 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
   const heights = new Map<string, number>();
   const measuring = new Set<string>();
 
+  // 折叠态：视图态优先，没记的旧数据再读节点上的 isCollapsed
+  const foldedKeys = new Map<string, boolean>();
+  if (opts.collapsed) {
+    if (opts.collapsed instanceof Set) {
+      for (const id of opts.collapsed) foldedKeys.set(id, true);
+    } else {
+      for (const [id, on] of Object.entries(opts.collapsed)) foldedKeys.set(id, on === true);
+    }
+  }
+  const isFolded = (id: string): boolean =>
+    foldedKeys.get(id) ?? byId.get(id)?.isCollapsed === true;
+
+  const kidsOf = (id: string): string[] => (isFolded(id) ? [] : children.get(id) ?? []);
+
   const measure = (id: string): number => {
     const cached = heights.get(id);
     if (cached !== undefined) return cached;
@@ -142,8 +187,8 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
     measuring.add(id);
 
     const node = byId.get(id);
-    const own = node ? estimateNodeHeight(node) : 32;
-    const kids = children.get(id) ?? [];
+    const own = node ? sizeOf(node, sizes).h : 32;
+    const kids = kidsOf(id);
     let sum = 0;
     for (let i = 0; i < kids.length; i++) {
       if (i > 0) sum += rowGap;
@@ -155,17 +200,41 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
     return h;
   };
 
+  /** 某一列子树的整块高度（含间距），停靠和下落都用它 */
+  const blockOf = (ids: string[]): number => {
+    let sum = 0;
+    for (let i = 0; i < ids.length; i++) {
+      if (i > 0) sum += rowGap;
+      sum += measure(ids[i]!);
+    }
+    return sum;
+  };
+
   const place = (id: string, depth: number, top: number): void => {
     const node = byId.get(id);
-    const own = node ? estimateNodeHeight(node) : 32;
+    const own = node ? sizeOf(node, sizes).h : 32;
     // 必须先量再放：place 依赖整棵子树的高度，不能只看自己
     const blockH = measure(id);
     const x = originX + depth * columnGap;
     const y = top + (blockH - own) / 2;
     positions.set(id, { x: Math.round(x), y: Math.round(y) });
 
+    const kids = children.get(id) ?? [];
+    if (kids.length === 0) return;
+
+    if (isFolded(id)) {
+      // 藏起来的这一支不占版面，但坐标要跟到父卡旁边：
+      // 留在旧坐标上，画布全览会被撑到天边，展开时卡片还会从远处飞回来。
+      let cy = y + own / 2 - blockOf(kids) / 2;
+      for (const kid of kids) {
+        place(kid, depth + 1, cy);
+        cy += measure(kid) + rowGap;
+      }
+      return;
+    }
+
     let cy = top;
-    for (const kid of children.get(id) ?? []) {
+    for (const kid of kids) {
       place(kid, depth + 1, cy);
       cy += measure(kid) + rowGap;
     }
@@ -189,13 +258,9 @@ interface Box {
   h: number;
 }
 
-function nodeBox(node: Node): Box {
-  return {
-    x: node.x,
-    y: node.y,
-    w: estimateNodeWidth(node),
-    h: estimateNodeHeight(node),
-  };
+function nodeBox(node: Node, sizes?: NodeSizes): Box {
+  const s = sizeOf(node, sizes);
+  return { x: node.x, y: node.y, w: s.w, h: s.h };
 }
 
 function overlaps(a: Box, b: Box): boolean {
@@ -208,7 +273,7 @@ function overlaps(a: Box, b: Box): boolean {
  * 新卡宽高按默认值估（文字通常很短）；放完用户还可以拖。
  */
 function findFreeY(map: MapDoc, box: Box, startY: number, gap = 24): number {
-  const others = map.nodes.map(nodeBox);
+  const others = map.nodes.map((n) => nodeBox(n));
   let y = startY;
   // 最多挪 200 次，避免异常数据导致死循环
   for (let guard = 0; guard < 200; guard++) {
@@ -279,4 +344,30 @@ export function suggestSiblingPosition(
   const startY = node.y + estimateNodeHeight(node) + 24;
   const y = findFreeY(map, { x: node.x, y: startY, w: width, h: height }, startY);
   return { x: node.x, y };
+}
+
+// ─────────────────────────── 展开补位 ───────────────────────────
+
+/**
+ * 展开某张收起的卡之后，新露出来的那些卡有没有压到仍然可见的卡
+ *
+ * 排版按「看得见」算间距，藏起来的那一支只是停在父卡旁边；
+ * 一旦展开占的地方比留的多，就得重新排一次，否则叠成一坨。
+ */
+export function collidesOnReveal(
+  map: MapDoc,
+  hiddenIds: Set<string>,
+  revealedIds: Set<string>,
+  sizes?: NodeSizes,
+): boolean {
+  const revealed: Box[] = [];
+  const standing: Box[] = [];
+  for (const n of map.nodes) {
+    if (revealedIds.has(n.id)) revealed.push(nodeBox(n, sizes));
+    else if (!hiddenIds.has(n.id)) standing.push(nodeBox(n, sizes));
+  }
+  for (const a of revealed) {
+    for (const b of standing) if (overlaps(a, b)) return true;
+  }
+  return false;
 }
