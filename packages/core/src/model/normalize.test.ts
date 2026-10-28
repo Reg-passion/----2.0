@@ -379,6 +379,69 @@ describe("连线虚实标记", () => {
   });
 });
 
+describe("normalizeMap 多父清洗", () => {
+  function mapOf(links: Record<string, unknown>[]): MapDoc {
+    return normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [
+                  { id: "a", text: "甲", x: 0, y: 0 },
+                  { id: "b", text: "乙", x: 100, y: 0 },
+                  { id: "c", text: "丙", x: 200, y: 0 },
+                  { id: "leaf", text: "被几张卡同时连的", x: 300, y: 0 },
+                ],
+                links,
+              },
+            },
+          },
+        },
+      },
+    }).subjects["s1"]!.chapters["c1"]!.map;
+  }
+
+  const kindOf = (map: MapDoc, from: string, to: string): unknown =>
+    map.links.find((l) => l.from === from && l.to === to)?.kind;
+
+  it("一张卡只认第一个父节点，后来的实线降级成关系线", () => {
+    const map = mapOf([
+      { from: "a", to: "leaf" },
+      { from: "b", to: "leaf" },
+      { from: "c", to: "leaf" },
+    ]);
+    expect(kindOf(map, "a", "leaf")).toBe(undefined);
+    expect(kindOf(map, "b", "leaf")).toBe("relation");
+    expect(kindOf(map, "c", "leaf")).toBe("relation");
+    expect(map.links).toHaveLength(3);
+  });
+
+  it("本来就是关系线的不占父节点名额", () => {
+    const map = mapOf([
+      { from: "a", to: "leaf", kind: "relation" },
+      { from: "b", to: "leaf" },
+      { from: "c", to: "leaf" },
+    ]);
+    expect(kindOf(map, "a", "leaf")).toBe("relation");
+    expect(kindOf(map, "b", "leaf")).toBe(undefined);
+    expect(kindOf(map, "c", "leaf")).toBe("relation");
+  });
+
+  it("各连各的孩子不受影响，重复规范化结果稳定", () => {
+    const links = [
+      { from: "a", to: "b" },
+      { from: "b", to: "c" },
+      { from: "a", to: "c", kind: "relation" },
+    ];
+    const once = mapOf(links).links;
+    const twice = mapOf(once as unknown as Record<string, unknown>[]).links;
+    expect(JSON.stringify(twice)).toBe(JSON.stringify(once));
+  });
+});
+
 describe("normalizeCards 单问题卡", () => {
   it("新结构原样保留", () => {
     const cards = normalizeCards([

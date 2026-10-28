@@ -11,6 +11,8 @@
  *     一抛就整图连线不画、缩放/遮字也不生效（不是丢一张卡，是整张图残废）。
  *   ★ x 缺字段会得到 "undefinedpx"（无效 CSS），那些卡全叠在原点。
  *   ★ 悬空引用（child / note 指向已删文件）要清洗，否则点进去就崩。
+ *   ★ 父子连线一张卡只留一个爹，多出来的降级成关系线 —— 否则层级/折叠/排版
+ *     各认各的第一个父节点，界面上却画着一片实线，看着都能折其实只有一个是真的。
  */
 
 import { isCardType } from "../notes/notes.ts";
@@ -88,6 +90,11 @@ function normalizeMap(input: unknown): MapDoc {
   }
 
   const links: MapDoc["links"] = [];
+  // ★ 一张卡只认一个爹：旧数据（旧版拖圆点能重复挂）里几张父卡同时连向一张卡，
+  //   线全画成实线，但排版 / 折叠 / 层级只认第一个访问到它的父节点，
+  //   剩下的那些实线看着能折、点了却没反应，整理排版也排不出样子。
+  //   后来的降级成关系线（改成虚线，线还在，只是不再撑起层级）。
+  const treeParent = new Set<string>();
   for (const item of linksRaw) {
     if (item == null || typeof item !== "object") continue;
     const L = item as Partial<MapDoc["links"][number]>;
@@ -102,6 +109,8 @@ function normalizeMap(input: unknown): MapDoc {
     };
     if (typeof L.label === "string") link.label = L.label;
     if (L.kind === "relation") link.kind = "relation";
+    else if (treeParent.has(link.to)) link.kind = "relation";
+    else treeParent.add(link.to);
     // 只认布尔：缺省才是「按 kind 走默认」，别的值一律当没写
     if (typeof L.dashed === "boolean") link.dashed = L.dashed;
     links.push(link);

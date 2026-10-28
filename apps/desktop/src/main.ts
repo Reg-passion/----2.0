@@ -70,7 +70,12 @@ import {
   canAddRelationLink,
 } from "../../../packages/core/src/graph/relation.ts";
 import {
-  collidesOnReveal,
+  attachAsChild,
+  canAttachAsChild,
+  detachToRelation,
+} from "../../../packages/core/src/graph/parentage.ts";
+import {
+  roomForReveal,
   suggestChildPosition,
   suggestSiblingPosition,
   tidyLayout,
@@ -771,6 +776,11 @@ function boot(): void {
       },
       onNodeContextMenu: (id, clientX, clientY) => openNodeMenu(id, clientX, clientY),
       onCreateLinks: (from, targets) => createRelationLinks(from, targets),
+      onCreateChildAt: (parentId, x, y) => {
+        if (!mapNow()) return;
+        canvas.startNewNode(x, y, parentId);
+      },
+      onAttachChild: (parentId, childId) => attachChild(parentId, childId),
       onLinkContextMenu: (from, to, clientX, clientY) =>
         openLinkMenu(from, to, clientX, clientY),
       onRevealNode: (id) => {
@@ -1119,23 +1129,36 @@ function boot(): void {
       else v.collapsed[id] = true;
     });
     saver.schedule();
-    if (expanding && map && revealNeedsRoom(map, id)) tidyMap();
+    if (expanding && map) makeRoomOnReveal(map, id);
     syncFromView();
   }
 
   /**
-   * 展开这一支之后，新露出来的卡有没有压到仍然看得见的卡
+   * 展开这一支之后，只把刚露出来的那批卡挪到不压人的位置
    *
-   * 排版只按「看得见」的那些卡留地方，收起的一支停在父卡旁边；
-   * 一展开占的地方比留的多，就得重排一次，否则整支糊在下面的卡上。
+   * 仍然可见的卡一张都不动：它们的位置是用户手工摆的，为一次展开重排整张图
+   * 等于把人家的心血推平，还会顺手把缩放拽走。挪位是展开的副作用，不进撤销栈。
    */
-  function revealNeedsRoom(map: MapDoc, id: string): boolean {
+  function makeRoomOnReveal(map: MapDoc, id: string): void {
     const merged = withCollapsedView(map, viewStore.get().collapsed);
     const hidden = hiddenByCollapse(merged);
     const revealed = new Set(
       [...descendantSet(merged, id)].filter((kid) => !hidden.has(kid)),
     );
-    return collidesOnReveal(merged, hidden, revealed, canvas.cardSizes());
+    const moved = roomForReveal(merged, hidden, revealed, canvas.cardSizes());
+    if (moved.size === 0) return;
+
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      for (const n of m.nodes) {
+        const p = moved.get(n.id);
+        if (p) {
+          n.x = p.x;
+          n.y = p.y;
+        }
+      }
+    }, false);
   }
 
   /**
@@ -1230,6 +1253,35 @@ function boot(): void {
     });
   }
 
+  /**
+   * 把一张卡收编成另一张卡的子卡（拖圆点落在它身上 / 关系线转正）
+   *
+   * 先问一句再落库：不合法的那一次不该在撤销栈里留下空改动。
+   */
+  function attachChild(parentId: string, childId: string): void {
+    const map = mapNow();
+    if (!map) return;
+
+    const reason = canAttachAsChild(map, parentId, childId);
+    if (reason) {
+      void alertDialog(reason, "挂不过去");
+      return;
+    }
+
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (m) attachAsChild(m, parentId, childId);
+    });
+  }
+
+  /** 父子线降级成关系线：这一支就此脱离主树，位置归用户自己摆 */
+  function detachLinkToRelation(from: string, to: string): void {
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (m) detachToRelation(m, from, to);
+    });
+  }
+
   function openLinkMenu(from: string, to: string, clientX: number, clientY: number): void {
     const link = mapNow()?.links.find((l) => l.from === from && l.to === to);
     if (!link) return;
@@ -1245,6 +1297,11 @@ function boot(): void {
         label: dashed ? "改为实线" : "改为虚线",
         divider: true,
         onClick: () => toggleLinkDashed(from, to),
+      },
+      {
+        label: relation ? "转为父子连线" : "转为关系线",
+        onClick: () =>
+          relation ? attachChild(from, to) : detachLinkToRelation(from, to),
       },
       {
         label: relation ? "删除关系线" : "删除父子连线",

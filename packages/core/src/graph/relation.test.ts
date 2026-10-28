@@ -90,10 +90,19 @@ describe("关系连线不进树结构", () => {
     expect(descendantSet(crossTree(), "a").size).toBe(0);
   });
 
-  it("整理排版按父子树排，关系线不改变 c 的列", () => {
+  it("整理排版按父子树排，关系线不把 c 拽到 a 那一列", () => {
     const pos = tidyLayout(crossTree());
-    expect(pos.get("a")!.x).toBe(pos.get("b")!.x);
-    expect(pos.get("c")!.x).toBeGreaterThan(pos.get("b")!.x);
+    const root = pos.get("root")!;
+    const a = pos.get("a")!;
+    const b = pos.get("b")!;
+    const c = pos.get("c")!;
+
+    // 两支一级分支分列两侧
+    expect(a.x).toBeGreaterThan(root.x);
+    expect(b.x).toBeLessThan(root.x);
+    // c 跟着它真正的父卡 b 往外走，关系线 a→b 不参与
+    expect(c.x).toBeLessThan(b.x);
+    expect(c.x).not.toBe(a.x);
   });
 });
 

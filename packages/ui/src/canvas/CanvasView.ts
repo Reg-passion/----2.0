@@ -75,8 +75,12 @@ export interface CanvasCallbacks {
   onZoomChange?: (zoom: number) => void;
   /** 右键节点（屏幕坐标，用于弹菜单） */
   onNodeContextMenu?: (id: string, clientX: number, clientY: number) => void;
-  /** 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
+  /** Ctrl 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
   onCreateLinks?: (from: string, targets: string[]) => void;
+  /** 拖圆点落在空白：在落点长一张子卡（父子连线，可折叠） */
+  onCreateChildAt?: (parentId: string, x: number, y: number) => void;
+  /** 拖圆点落在另一张卡上：把它收编成子卡 */
+  onAttachChild?: (parentId: string, childId: string) => void;
   /** 右键连线（屏幕坐标） */
   onLinkContextMenu?: (from: string, to: string, clientX: number, clientY: number) => void;
   /** 复习模式：单击被遮的卡片（揭示这一张） */
@@ -219,7 +223,13 @@ export class CanvasView {
   /** 节点 → 与它相连的线。拖一张卡只需要重写这几条 */
   #linksByNode = new Map<string, LinkEls[]>();
   /** 从卡片圆点拖出的临时连线 */
-  #linkDrag: { from: string; path: SVGPathElement; hoverId: string | null } | null = null;
+  #linkDrag: {
+    from: string;
+    path: SVGPathElement;
+    hoverId: string | null;
+    /** true = 关系线（按住 Ctrl 拖）；false = 长子卡 / 收编 */
+    relation: boolean;
+  } | null = null;
   /** Ctrl 批量连线的起点与目标 */
   #chainSource: string | null = null;
   #chainTargets = new Set<string>();
@@ -927,10 +937,10 @@ export class CanvasView {
       el.append(btn);
     }
 
-    // 连线圆点：拖到另一张卡片 = 建一条关系线（不改变父子层级）
+    // 连线圆点：拖到空白长一张子卡，拖到别的卡上把它收编为子卡（按住 Ctrl 拖 = 关系线）
     const linkHandle = document.createElement("span");
     linkHandle.className = "mm-link-handle";
-    linkHandle.title = "拖到另一张卡片，建立关系线";
+    linkHandle.title = "拖到空白长一张子卡；拖到别的卡上收编为子卡；按住 Ctrl 拖 = 关系线";
     el.append(linkHandle);
 
     return el;
@@ -1415,7 +1425,18 @@ export class CanvasView {
     return null;
   }
 
-  #startLinkDrag(from: string, clientX: number, clientY: number): void {
+  /**
+   * 从卡片右侧圆点拖出连线
+   *
+   * 默认拖的是「父子线」：松手在空白长一张子卡，松手在别的卡上把它收编。
+   * 按住 Ctrl 拖才是关系线（只串联、不进层级），临时线也跟着换成虚线箭头。
+   */
+  #startLinkDrag(
+    from: string,
+    clientX: number,
+    clientY: number,
+    relation: boolean,
+  ): void {
     if (this.#reviewMode) return;
     this.#finishEdit("done");
 
@@ -1425,11 +1446,14 @@ export class CanvasView {
     this.#cancelLinkDrag();
 
     const path = document.createElementNS(SVG_NS, "path");
-    path.setAttribute("class", "mm-link mm-link-relation mm-link-temp");
-    path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+    path.setAttribute(
+      "class",
+      `mm-link mm-link-temp ${relation ? "mm-link-relation mm-link-dashed" : "mm-link-solid"}`,
+    );
+    if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
     this.linkLayer.append(path);
 
-    this.#linkDrag = { from, path, hoverId: null };
+    this.#linkDrag = { from, path, hoverId: null, relation };
     this.canvas.classList.add("linking");
     this.#nodeEls.get(from)?.classList.add("link-source");
     this.#updateLinkDrag(clientX, clientY);
@@ -1456,10 +1480,19 @@ export class CanvasView {
   #finishLinkDrag(clientX: number, clientY: number): void {
     const drag = this.#linkDrag;
     if (!drag) return;
-    const from = drag.from;
+    const { from, relation } = drag;
     const to = this.#nodeAtPoint(clientX, clientY);
+    const p = this.#screenToContent(clientX, clientY);
     this.#cancelLinkDrag();
-    if (to && to !== from) this.#callbacks.onCreateLinks?.(from, [to]);
+
+    if (to && to !== from) {
+      if (relation) this.#callbacks.onCreateLinks?.(from, [to]);
+      else this.#callbacks.onAttachChild?.(from, to);
+      return;
+    }
+
+    // 松手在空白：父子线模式下就地长一张子卡（关系线没有落点可言）
+    if (!relation) this.#callbacks.onCreateChildAt?.(from, p.x - 40, p.y - 15);
   }
 
   #clearLinkHover(): void {
@@ -1615,9 +1648,9 @@ export class CanvasView {
       // 点到别的卡片：先提交当前编辑
       if (this.#edit) this.#finishEdit("done");
 
-      // 圆点：拖出关系线
+      // 圆点：拖出父子线（手机上没有 Ctrl，关系线走「长按连线 → 转为关系线」）
       if (target.closest(".mm-link-handle")) {
-        this.#startLinkDrag(id, t.clientX, t.clientY);
+        this.#startLinkDrag(id, t.clientX, t.clientY, false);
         this.#touch = {
           startX: t.clientX,
           startY: t.clientY,
@@ -2000,11 +2033,11 @@ export class CanvasView {
         nodeEl = fresh;
       }
 
-      // 圆点：拖出关系线
+      // 圆点：拖出父子线；按住 Ctrl / ⌘ 拖 = 关系线
       if (target.closest(".mm-link-handle")) {
         e.preventDefault();
         e.stopPropagation();
-        this.#startLinkDrag(id, e.clientX, e.clientY);
+        this.#startLinkDrag(id, e.clientX, e.clientY, e.ctrlKey || e.metaKey);
         return;
       }
 

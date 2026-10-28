@@ -21,8 +21,17 @@ describe("关键词标记 findMarks", () => {
   });
 
   it("包了整句不算关键词，避免把一长段当词", () => {
-    const long = "【" + "字".repeat(17) + "】";
-    expect(countMarks(long)).toBe(0);
+    expect(countMarks("【第一，这是带着标点的一整句话，不算关键词】")).toBe(0);
+    expect(countMarks("【" + "字".repeat(17) + "，还带标点】")).toBe(0);
+  });
+
+  it("不带标点的长术语放宽到 30 字", () => {
+    expect(countMarks("【改革开放和社会主义现代化建设新时期】")).toBe(1);
+    expect(countMarks("【" + "字".repeat(30) + "】")).toBe(1);
+    expect(countMarks("【" + "字".repeat(31) + "】")).toBe(0);
+  });
+
+  it("普通关键词仍守 16 字上限", () => {
     expect(countMarks("【" + "字".repeat(16) + "】")).toBe(1);
   });
 
