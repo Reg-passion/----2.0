@@ -3,7 +3,7 @@
  *
  * 原来的「整理排版」只在手机端有，电脑端要手动一张张拖。
  * 这里提供两件事：
- *   tidyLayout          整图放射排版（根卡不动，一级分支左右分侧，按子树高度分列）
+ *   tidyLayout          整图排版（从左到右 / 放射 / 纵向三档，默认从左到右）
  *   suggestChildPosition 新建子节点时自动找空位
  *
  * 拖拽仍然是自由的：排版只改坐标，不改连线与父子关系。
@@ -13,6 +13,7 @@ import type { MapDoc, Node } from "../model/db.ts";
 import type { Adjacency } from "./adjacency.ts";
 import { buildAdjacency } from "./adjacency.ts";
 import { findRootId } from "./levels.ts";
+import { hiddenByCollapse, withCollapsedView } from "./collapse.ts";
 
 export interface NodePosition {
   x: number;
@@ -35,6 +36,15 @@ function sizeOf(node: Node, sizes?: NodeSizes): NodeSize {
   };
 }
 
+/**
+ * 整图形状
+ *
+ * right  从左到右：所有分支都挂在中心卡右边，图往右下长（默认）
+ * radial 放射：一级分支摊到左右两侧，每深一层往右加一列（旧版手感）
+ * down   从上到下：父卡在上、子卡缩进排在它下面，整张图当大纲排
+ */
+export type TidyMode = "radial" | "right" | "down";
+
 export interface TidyOptions {
   /** 独立小树的起排 x（主图的根卡钉在它现在的位置，不受这里影响） */
   originX?: number;
@@ -52,6 +62,12 @@ export interface TidyOptions {
    * 收起的卡只按自己那一行的高度占位，它藏起来的那一支不再把兄弟顶开。
    */
   collapsed?: Record<string, boolean> | Set<string>;
+  /** 整图形状，默认放射 */
+  mode?: TidyMode;
+  /** 纵向那一档：父卡下沿到子卡上沿的缝 */
+  downGap?: number;
+  /** 纵向那一档：每深一层往右缩进多少 */
+  indent?: number;
   /**
    * 画布实测的卡片尺寸
    *
@@ -59,6 +75,13 @@ export interface TidyOptions {
    * 折叠藏起来的卡不在 DOM 里，没有实测值，仍按估算。
    */
   sizes?: NodeSizes;
+  /**
+   * 严格按卡现在在哪一侧排，永远不把分支摊到另一边
+   *
+   * 只取纵向坐标时用：x 不动，要是这里按「一边空着」的规则把分支分到
+   * 另一侧，拿回来的 y 会跟卡实际所在的列对不上，卡就叠在一起了。
+   */
+  keepSides?: boolean;
 }
 
 const DEFAULTS = {
@@ -67,6 +90,8 @@ const DEFAULTS = {
   columnGap: 320,
   rowGap: 26,
   rootGap: 56,
+  downGap: 52,
+  indent: 56,
 };
 
 /** 卡片估算最大宽度（与 CSS .mm-node max-width 一致） */
@@ -143,7 +168,10 @@ interface Columns {
 }
 
 /**
- * 整图整理排版（旧版「放射」口径）
+ * 整图整理排版（mode 可换档，默认从左到右）
+ *
+ * 三档形状见 TidyMode；下面这套规则说的是放射档，从左到右只是它的一个变体
+ * （一级分支不摊左边），纵向档在函数里另走一条大纲排法。
  *
  * 规则：
  *  - 中心卡当主图的根（优先 raw 标记，与 levelsOf 同一套判定），它钉在自己现在的位置
@@ -157,7 +185,10 @@ interface Columns {
  *  - 多父 / 成环：每个节点只归第一个访问到它的父节点，保证一定终止
  */
 export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, NodePosition> {
-  const { originX, originY, columnGap, rowGap, rootGap, sizes } = { ...DEFAULTS, ...opts };
+  const { originX, originY, columnGap, rowGap, rootGap, downGap, indent, sizes, mode } = {
+    ...DEFAULTS,
+    ...opts,
+  };
   const positions = new Map<string, NodePosition>();
   if (map.nodes.length === 0) return positions;
 
@@ -211,6 +242,70 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
     foldedKeys.get(id) ?? byId.get(id)?.isCollapsed === true;
 
   const kidsOf = (id: string): string[] => (isFolded(id) ? [] : children.get(id) ?? []);
+
+  /**
+   * 纵向那一档：整张图当大纲排
+   *
+   * 四五个长句卡串成一条链，往右加列就画成 6:1 的横带，手机上缩到两成没法读。
+   * 这一档改成「父卡在上、子卡缩进排在它下面」：宽度只随层数长，高度随卡数长。
+   * 每张卡的位置全由结构推出来，没有手工摆的横向坐标要护着，
+   * 所以收起 / 展开都直接重排一遍，不做局部补位。
+   */
+  if (mode === "down") {
+    const heightsD = new Map<string, number>();
+    const measuringD = new Set<string>();
+    /** 这一支往下占多高（收起的卡只算自己那一行） */
+    const blockH = (id: string): number => {
+      const hit = heightsD.get(id);
+      if (hit !== undefined) return hit;
+      if (measuringD.has(id)) return 0;
+      measuringD.add(id);
+      const kids = kidsOf(id);
+      let sum = 0;
+      for (let i = 0; i < kids.length; i++) {
+        if (i > 0) sum += rowGap;
+        sum += blockH(kids[i]!);
+      }
+      const h = kids.length === 0 ? ownOf(id).h : ownOf(id).h + downGap + sum;
+      measuringD.delete(id);
+      heightsD.set(id, h);
+      return h;
+    };
+    const placeDown = (id: string, x: number, top: number): void => {
+      positions.set(id, { x: Math.round(x), y: Math.round(top) });
+      // 用 children 不用 kidsOf：收起的那一支照样跟到父卡下面停着，
+      // 只是不占版面（blockH 只算了父卡那一行），展开时不必从远处飞回来。
+      let cy = top + ownOf(id).h + downGap;
+      for (const kid of children.get(id) ?? []) {
+        placeDown(kid, x + indent, cy);
+        cy += blockH(kid) + rowGap;
+      }
+    };
+
+    let belowY = originY;
+    if (mainRoot != null) {
+      const anchor = byId.get(mainRoot);
+      // 跟放射一样：中心卡钉在用户放的位置
+      placeDown(mainRoot, anchor ? anchor.x : originX, anchor ? anchor.y : originY);
+      let bottom = -Infinity;
+      for (const [id, p] of positions) bottom = Math.max(bottom, p.y + ownOf(id).h);
+      belowY = bottom + rootGap;
+    }
+    const placeStray = (id: string): void => {
+      claim(id);
+      placeDown(id, originX, belowY);
+      belowY += blockH(id) + rootGap;
+    };
+    for (const id of sortedByY(map, map.nodes.map((n) => n.id))) {
+      if (claimed.has(id)) continue;
+      if ((adj.parents.get(id) ?? []).some((p) => !claimed.has(p))) continue;
+      placeStray(id);
+    }
+    for (const id of sortedByY(map, map.nodes.map((n) => n.id))) {
+      if (!claimed.has(id)) placeStray(id);
+    }
+    return positions;
+  }
 
   const measure = (id: string): number => {
     const cached = heights.get(id);
@@ -338,7 +433,10 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
     // 只有一边空着——六张卡叠成一根七百像素柱子那个场景——才摊到两边。
     const bothSides =
       kids.some((k) => sideOf(k) === -1) && kids.some((k) => sideOf(k) === 1);
-    const keepSides = bothSides && !isFolded(mainRoot);
+    // 「从左到右」这一档的形状就是「分支全在右边」，所以护边只留给放射：
+    // 否则两边都摊开的图切档前后一模一样，菜单按下去看不出任何反应。
+    const keepSides =
+      opts.keepSides === true || (mode !== "right" && bothSides && !isFolded(mainRoot));
     for (const kid of kids) {
       const block = measure(kid) + rowGap;
       const side = keepSides ? sideOf(kid) : 0;
@@ -346,6 +444,9 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
         left.push(kid);
         hl += block;
       } else if (side === 1) {
+        right.push(kid);
+        hr += block;
+      } else if (mode === "right") {
         right.push(kid);
         hr += block;
       } else if (hr <= hl) {
@@ -396,6 +497,153 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
   }
 
   return positions;
+}
+
+// ─────────────────────────── 折叠后的局部收拢 ───────────────────────────
+
+export interface FoldCompactOptions {
+  /** 折叠后的视图态折叠表（调用方已经写入了这张卡） */
+  after: Record<string, boolean>;
+  /** 画布实测尺寸；折叠前量到的值正好覆盖刚藏起来的那一支 */
+  sizes?: NodeSizes;
+  /** 合拢后两张卡之间至少留的缝 */
+  gap?: number;
+}
+
+/**
+ * 收起一张卡后，把同一侧、排在它下面的兄弟往上收，贴到折叠卡下沿
+ *
+ * 父卡、另一侧、以及和折叠卡本身咬在一起的兄弟一律不碰；x 坐标一个都不改，
+ * 保持用户手工摆的横向位置。上移量还会被上方的卡挡住，宁可少收也不压卡。
+ *
+ * 收的是「折叠卡下沿到下一张同侧兄弟」的整段空档，不只折叠那一支刚让出来的
+ * 高度——图里本来就有的大缝也一起收掉，收完才是排过版的样子。
+ *
+ * @returns 需要改坐标的卡；不需要收拢时返回空 Map
+ */
+export function compactSiblingsAfterFold(
+  map: MapDoc,
+  foldedId: string,
+  opts: FoldCompactOptions,
+): Map<string, NodePosition> {
+  const moved = new Map<string, NodePosition>();
+  const adj = buildAdjacency(map);
+  const folded = adj.byId.get(foldedId);
+  if (!folded) return moved;
+  const parentId = (adj.parents.get(foldedId) ?? [])[0];
+  if (!parentId) return moved;
+  const parent = adj.byId.get(parentId);
+  if (!parent) return moved;
+
+  const afterHidden = hiddenByCollapse(withCollapsedView(map, opts.after));
+  // 这一支被更上面的折叠点一起藏掉了，屏幕上根本没有它，谈不上收
+  if (afterHidden.has(foldedId)) return moved;
+
+  const gap = opts.gap ?? DEFAULTS.rowGap;
+  const sizeOfNode = (n: Node): NodeSize => sizeOf(n, opts.sizes);
+  const boxOf = (n: Node): Box => ({
+    x: n.x,
+    y: n.y,
+    w: sizeOfNode(n).w,
+    h: sizeOfNode(n).h,
+  });
+  const midOf = (n: Node): number => n.x + sizeOfNode(n).w / 2;
+  const parentMid = midOf(parent);
+  const sideOf = (n: Node): 1 | -1 | 0 => {
+    const mid = midOf(n);
+    return mid < parentMid - 1 ? -1 : mid > parentMid + 1 ? 1 : 0;
+  };
+
+  const foldedSize = sizeOfNode(folded);
+  const foldedBottom = folded.y + foldedSize.h;
+  const foldedSide = sideOf(folded);
+  const moveIds: string[] = [];
+  const moveSet = new Set<string>();
+  let topMost = Infinity;
+
+  for (const sid of adj.children.get(parentId) ?? []) {
+    if (sid === foldedId) continue;
+    const sibling = adj.byId.get(sid);
+    if (!sibling || afterHidden.has(sid)) continue;
+    if (sideOf(sibling) !== foldedSide) continue;
+
+    const visible = visibleSubtree(adj, sid, afterHidden);
+    let top = Infinity;
+    for (const id of visible) {
+      const n = adj.byId.get(id);
+      if (n) top = Math.min(top, n.y);
+    }
+    // 和折叠卡本身咬在一起：硬挪会把它从卡上拖过去，跳过
+    if (top < foldedBottom - 1) continue;
+    topMost = Math.min(topMost, top);
+
+    // 连暂时藏着的后代一起挪，之后展开时支内相对位置还是原样
+    for (const id of fullSubtree(adj, sid)) {
+      if (moveSet.has(id)) continue;
+      moveSet.add(id);
+      moveIds.push(id);
+    }
+  }
+  if (moveIds.length === 0 || topMost === Infinity) return moved;
+
+  let dy = foldedBottom + gap - topMost;
+  for (const id of moveIds) {
+    if (afterHidden.has(id)) continue;
+    const n = adj.byId.get(id);
+    if (!n) continue;
+    const b = boxOf(n);
+    for (const other of map.nodes) {
+      if (moveSet.has(other.id) || afterHidden.has(other.id)) continue;
+      const s = boxOf(other);
+      if (b.x >= s.x + s.w || b.x + b.w <= s.x) continue;
+      // 整张在下面：上移碰不到它
+      if (s.y >= b.y + b.h - 1) continue;
+      dy = Math.max(dy, s.y + s.h + gap - b.y);
+    }
+  }
+  dy = Math.min(0, Math.round(dy));
+  if (dy === 0) return moved;
+
+  for (const id of moveIds) {
+    const n = adj.byId.get(id);
+    if (!n) continue;
+    moved.set(id, { x: Math.round(n.x), y: Math.round(n.y + dy) });
+  }
+  return moved;
+}
+
+/** 这一支当前看得见的节点（含自己） */
+function visibleSubtree(adj: Adjacency, rootId: string, hidden: Set<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>([rootId]);
+  const stack = [rootId];
+  for (let i = 0; i < stack.length; i++) {
+    const id = stack[i]!;
+    out.push(id);
+    for (const kid of adj.children.get(id) ?? []) {
+      if (seen.has(kid) || hidden.has(kid)) continue;
+      seen.add(kid);
+      stack.push(kid);
+    }
+  }
+  return out;
+}
+
+/** 这一支的全部后代（含藏着的），用来整支搬动 */
+function fullSubtree(adj: Adjacency, rootId: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>([rootId]);
+  const stack = [rootId];
+  for (let i = 0; i < stack.length; i++) {
+    const id = stack[i]!;
+    out.push(id);
+    for (const kid of adj.children.get(id) ?? []) {
+      if (seen.has(kid)) continue;
+      seen.add(kid);
+      stack.push(kid);
+    }
+  }
+  return out;
 }
 
 // ─────────────────────────── 新卡落位 ───────────────────────────
@@ -495,61 +743,150 @@ export function suggestSiblingPosition(
   return { x: node.x, y };
 }
 
-// ─────────────────────────── 展开补位 ───────────────────────────
+/* 展开找空位的步距参数，全部沿用旧版 expandAutoLayout 的实测手感 */
+const PARK_ROW = 26; // 块内行缝：与 2.0 的 rowGap 一个节奏
+const PARK_COL = 48; // 块与父卡的列缝：旧版 HGAP，贴着父卡
+const PARK_BREATH = 6; // 比矩形时多留的呼吸缝
+const PARK_STEP = 34; // 上下试探步长
+const PARK_MAX_UP = 60; // 最多往上试探几步
+const PARK_MAX_DOWN = 160; // 最多往下试探几步
+const PARK_COL_STEP = 170; // 这一列放不下时，往右换列的列宽
 
 /**
- * 展开某张收起的卡之后，给刚露出来的那一支腾地方
+ * 展开时给刚露出来的这一支找空位（旧版 expandAutoLayout 的口径）
  *
- * 排版只按「看得见」的卡留间距，收起的一支停在父卡旁边；一展开占的地方比留的多就会压上。
- * 这时只把这批刚露出来的卡整体往下挪到空位，仍然可见的卡一张都不动 ——
- * 它们的位置是用户手工摆的，为一次展开把整张图重排等于把人家的心血推平。
+ * root（点开的那张卡）不动；这一支排成一棵紧树：子级按存档 y 的上下顺序排，
+ * 每深一层往右一列，父卡在自己的子树块里垂直居中。整块先贴 root 正右侧居中，
+ * 和看得见的卡重叠就上下双向就近挪（先到先用），这一列实在放不下才往右换一列。
+ * 只动这一支，别的卡一个不碰；仍然藏着的卡不算障碍——它们的折叠点将来展开时
+ * 会自己重找空位，不会一直留在旧坐标上（旧版 2026-10-12 修的「明明有空位却
+ * 滑到最下面」就是障碍算成了全量数据）。
  *
- * @returns 需要改坐标的卡（新坐标）；不压任何人时返回空 Map
+ * @returns 刚露出来的卡的新坐标；root 不在结果里
  */
-export function roomForReveal(
+export function placeRevealedBranch(
   map: MapDoc,
-  hiddenIds: Set<string>,
+  rootId: string,
   revealedIds: Set<string>,
+  hiddenIds: Set<string>,
   sizes?: NodeSizes,
-  gap = DEFAULTS.rowGap,
 ): Map<string, NodePosition> {
-  const revealed: Array<{ id: string; box: Box }> = [];
+  const adj = buildAdjacency(map);
+  const root = adj.byId.get(rootId);
+  if (!root) return new Map();
+
+  // 这一支现在真正看得见的形状：顺连线走，仍然藏着的（嵌套折叠点还收着的）当叶子停下
+  const treeKids = new Map<string, string[]>();
+  const seen = new Set<string>([rootId]);
+  const walk = (pid: string): void => {
+    const kids = (adj.children.get(pid) ?? []).filter(
+      (kid) => revealedIds.has(kid) && !hiddenIds.has(kid) && !seen.has(kid),
+    );
+    if (kids.length === 0) return;
+    // 子级顺序＝画布上的上下顺序（按存档 y 排）
+    kids.sort((a, b) => adj.byId.get(a)!.y - adj.byId.get(b)!.y);
+    treeKids.set(pid, kids);
+    for (const kid of kids) {
+      seen.add(kid);
+      walk(kid);
+    }
+  };
+  walk(rootId);
+
+  const boxOf = new Map<string, Box>();
+  boxOf.set(rootId, nodeBox(root, sizes));
+  for (const kids of treeKids.values()) {
+    for (const kid of kids) boxOf.set(kid, nodeBox(adj.byId.get(kid)!, sizes));
+  }
+  if (boxOf.size <= 1) return new Map();
+
+  // 块高：叶子是自己；父卡取「自己」与「子级摞起来」里大的那个
+  const blockH = new Map<string, number>();
+  const calc = (id: string): number => {
+    const own = boxOf.get(id)!.h;
+    const kids = treeKids.get(id);
+    let h = own;
+    if (kids && kids.length > 0) {
+      let sum = 0;
+      for (const kid of kids) sum += calc(kid) + PARK_ROW;
+      h = Math.max(own, sum - PARK_ROW);
+    }
+    // 叶子也要记自己的块高：父卡居中要用到每一张卡的块高
+    blockH.set(id, h);
+    return h;
+  };
+  calc(rootId);
+
+  // 给定块顶 y、块左 x 生成一套位置；父卡在自己的块里垂直居中
+  const genPos = (top: number, x0: number): Map<string, NodePosition> => {
+    const pos = new Map<string, NodePosition>();
+    const place = (id: string, t: number, x: number): void => {
+      if (id !== rootId) {
+        pos.set(id, {
+          x: Math.round(x),
+          y: Math.round(t + (blockH.get(id)! - boxOf.get(id)!.h) / 2),
+        });
+      }
+      const childX = id === rootId ? x0 : x + boxOf.get(id)!.w + PARK_COL;
+      let y = t;
+      for (const kid of treeKids.get(id) ?? []) {
+        place(kid, y, childX);
+        y += blockH.get(kid)! + PARK_ROW;
+      }
+    };
+    place(rootId, top, x0);
+    return pos;
+  };
+
+  // 障碍＝看得见的别人：root 自己和这一支除外，藏着的卡也不算
   const standing: Box[] = [];
   for (const n of map.nodes) {
-    if (revealedIds.has(n.id)) revealed.push({ id: n.id, box: nodeBox(n, sizes) });
-    else if (!hiddenIds.has(n.id)) standing.push(nodeBox(n, sizes));
+    if (n.id === rootId || revealedIds.has(n.id) || hiddenIds.has(n.id)) continue;
+    standing.push(nodeBox(n, sizes));
   }
-  if (revealed.length === 0 || standing.length === 0) return new Map();
-
-  // 整支当一个刚性块下移：支内相对位置是上一次排版的结果，拆开来挪会把线拧成麻花
-  let block: Box = { x: Infinity, y: Infinity, w: 0, h: 0 };
-  let maxX = -Infinity;
-  let bottom = -Infinity;
-  for (const { box } of revealed) {
-    block.x = Math.min(block.x, box.x);
-    block.y = Math.min(block.y, box.y);
-    maxX = Math.max(maxX, box.x + box.w);
-    bottom = Math.max(bottom, box.y + box.h);
-  }
-  block.w = maxX - block.x;
-  block.h = bottom - block.y;
-
-  let dy = 0;
-  // 每轮挪到「压住它的那些卡」的最下沿之外，dy 只会变大；200 次兜底防异常数据死循环
-  for (let guard = 0; guard < 200; guard++) {
-    const candidate: Box = { ...block, y: block.y + dy };
-    let hitBottom = -Infinity;
-    for (const b of standing) {
-      if (overlaps(candidate, b)) hitBottom = Math.max(hitBottom, b.y + b.h);
+  const clash = (pos: Map<string, NodePosition>): boolean => {
+    for (const [id, p] of pos) {
+      const b = boxOf.get(id)!;
+      const r: Box = {
+        x: p.x - PARK_BREATH,
+        y: p.y - PARK_BREATH,
+        w: b.w + PARK_BREATH * 2,
+        h: b.h + PARK_BREATH * 2,
+      };
+      for (const o of standing) {
+        if (overlaps(r, o)) return true;
+      }
     }
-    if (hitBottom === -Infinity) break;
-    // 绝对量：让块顶落到挡路卡下沿 + 间距之外，一次跳干净（逐像素爬会撞不完）
-    dy = Math.max(dy + 1, hitBottom + gap - block.y);
+    return false;
+  };
+
+  const rootBox = boxOf.get(rootId)!;
+  const totalH = blockH.get(rootId)!;
+  const ox = root.x + rootBox.w + PARK_COL;
+  const idealY = root.y + rootBox.h / 2 - totalH / 2;
+
+  // 画布是无限的，不做上下界钳制；就近优先，绝不为省事多滑几百像素
+  let oy = idealY;
+  let x0 = ox;
+  let found = false;
+  for (let col = 0; col <= 8 && !found; col++) {
+    x0 = ox + col * PARK_COL_STEP;
+    for (let i = 0; i <= Math.max(PARK_MAX_UP, PARK_MAX_DOWN) && !found; i++) {
+      const cands: number[] = [];
+      if (i === 0) cands.push(idealY);
+      else {
+        if (i <= PARK_MAX_UP) cands.push(idealY - i * PARK_STEP);
+        if (i <= PARK_MAX_DOWN) cands.push(idealY + i * PARK_STEP);
+      }
+      for (const cand of cands) {
+        if (!clash(genPos(cand, x0))) {
+          oy = cand;
+          found = true;
+          break;
+        }
+      }
+    }
   }
 
-  const moved = new Map<string, NodePosition>();
-  if (dy > 0) {
-    for (const { id, box } of revealed) moved.set(id, { x: box.x, y: Math.round(box.y + dy) });
-  }
-  return moved;
+  return genPos(oy, x0);
 }

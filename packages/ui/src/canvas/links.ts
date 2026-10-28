@@ -73,15 +73,28 @@ export function linkEnds(a: NodeBox, b: NodeBox): { p1: Point; p2: Point } {
  * 生成 SVG path 的 d 属性
  *
  * ★ 与原版一样的控制点算法：mx = (p1.x + p2.x) / 2，形成水平出入的曲线。
+ * 父子改成上下排列（纵向那一档）后按这个画法，线会先横着甩出去再绕回来，
+ * 所以纵向占主导时把控制点换成上下出入。
  */
 export function linkPathD(a: NodeBox, b: NodeBox): string {
   const { p1, p2 } = linkEnds(a, b);
+  const head = `M${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  const tail = `${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+  if (Math.abs(p2.y - p1.y) > Math.abs(p2.x - p1.x)) {
+    const my = (p1.y + p2.y) / 2;
+    return (
+      head +
+      ` C${p1.x.toFixed(1)} ${my.toFixed(1)}` +
+      ` ${p2.x.toFixed(1)} ${my.toFixed(1)}` +
+      ` ${tail}`
+    );
+  }
   const mx = (p1.x + p2.x) / 2;
   return (
-    `M${p1.x.toFixed(1)} ${p1.y.toFixed(1)}` +
+    head +
     ` C${mx.toFixed(1)} ${p1.y.toFixed(1)}` +
     ` ${mx.toFixed(1)} ${p2.y.toFixed(1)}` +
-    ` ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+    ` ${tail}`
   );
 }
 

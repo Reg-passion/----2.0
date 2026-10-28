@@ -60,6 +60,14 @@ describe("linkPathD", () => {
     const b = box(200, 0, 100, 40);
     expect(linkPathD(a, b)).toContain("C150.0");
   });
+
+  it("子卡挂在正下方时控制点改成上下出入", () => {
+    const a = box(0, 0, 100, 40);
+    const b = box(20, 120, 100, 40);
+    const d = linkPathD(a, b);
+    // 纵向占主导：线从 a 底边出、b 顶边进，控制点落在纵向中点
+    expect(d).toBe("M53.3 40.0 C53.3 80.0 66.7 80.0 66.7 120.0");
+  });
 });
 
 describe("linkMid / linkAngle", () => {

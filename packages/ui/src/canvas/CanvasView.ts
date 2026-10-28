@@ -110,6 +110,9 @@ export interface CanvasOptions {
 const NODE_MIN_W = 46;
 const NODE_MIN_H = 26;
 
+/** 量卡尺寸时的临时层宽：远大于任何卡片坐标，量完由 #applySpace 收回真实包络 */
+const MEASURE_W = 100000;
+
 /** 触摸手势阈值：位移小于 8px 算点击；长按 520ms；双击间隔 320ms */
 const TOUCH_SLOP = 8;
 const TOUCH_LONG_PRESS = 520;
@@ -232,6 +235,8 @@ export class CanvasView {
   #collapsed: Record<string, boolean> = {};
   #nodeEls = new Map<string, HTMLElement>();
   #nodeBoxes = new Map<string, NodeBox>();
+  /** 最后一次量到的卡尺寸；卡被折叠藏出 DOM 后仍留着，收起/展开的让位才量得准 */
+  #knownSizes = new Map<string, { w: number; h: number }>();
   /** 字号档只改 --fs-k、不走 render：靠它把被 CSS 改尺寸的卡就地收回缓存（见 #onCardResize） */
   #sizeWatch: ResizeObserver | null =
     typeof ResizeObserver === "function"
@@ -530,7 +535,9 @@ export class CanvasView {
 
   /** 画布实测到的卡片尺寸（折叠藏起来的卡不在 DOM 里，这里没有它们） */
   cardSizes(): Map<string, { w: number; h: number }> {
-    return new Map([...this.#nodeBoxes].map(([id, b]) => [id, { w: b.w, h: b.h }]));
+    const out = new Map(this.#knownSizes);
+    for (const [id, b] of this.#nodeBoxes) out.set(id, { w: b.w, h: b.h });
+    return out;
   }
 
   #fitTo(readable: boolean): void {
@@ -855,16 +862,18 @@ export class CanvasView {
       this.#nodeEls.set(n.id, el);
     }
 
-    // 先插入 DOM 才能量尺寸
+    // 先插入 DOM 才能量尺寸。
+    // ★ 量之前把层撑得足够宽：折叠/展开后层还带着上一张图的包络，超出右沿的卡
+    //   可用宽度不够，会被挤成竖条，量出的尺寸是假的（缓存跟着写脏，整理就算歪）。
+    //   紧接着 render() 里的 #applySpace 会按真实内容收回来，不会画出来。
+    this.nodeLayer.style.width = `${MEASURE_W}px`;
     for (const [id, el] of this.#nodeEls) {
       const n = this.#map.nodes.find((x) => x.id === id);
       if (!n) continue;
-      this.#nodeBoxes.set(id, {
-        x: n.x,
-        y: n.y,
-        w: el.offsetWidth || NODE_MIN_W,
-        h: el.offsetHeight || NODE_MIN_H,
-      });
+      const w = el.offsetWidth || NODE_MIN_W;
+      const h = el.offsetHeight || NODE_MIN_H;
+      this.#nodeBoxes.set(id, { x: n.x, y: n.y, w, h });
+      this.#knownSizes.set(id, { w, h });
     }
 
     // 字号档只改 CSS 变量、不走 render，卡片尺寸却变了：重挂一轮观察。
@@ -2295,6 +2304,7 @@ export class CanvasView {
       if (Math.abs(w - box.w) <= 1 && Math.abs(h - box.h) <= 1) continue;
       box.w = w;
       box.h = h;
+      this.#knownSizes.set(id, { w, h });
       this.#redrawLinksOf(id);
     }
   }

@@ -259,6 +259,12 @@ export interface ViewState {
   pane: "map" | "note";
   /** 左侧学科导轨是展开还是收起 */
   railOpen: boolean;
+  /**
+   * 整理排版按哪种形状排：从左到右（默认）/ 放射 / 从上到下
+   *
+   * 长句卡多的图放射会画成一条横带，手机上没法读，所以形状让用户挑。
+   */
+  layoutMode: "radial" | "right" | "down";
 }
 
 export interface Settings {
@@ -293,6 +299,7 @@ export function defaultViewState(): ViewState {
     mode: "edit",
     pane: "map",
     railOpen: true,
+    layoutMode: "right",
   };
 }
 

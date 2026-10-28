@@ -63,10 +63,6 @@ import {
 import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
 import { descendantSet } from "../../../packages/core/src/graph/descendants.ts";
 import {
-  hiddenByCollapse,
-  withCollapsedView,
-} from "../../../packages/core/src/graph/collapse.ts";
-import {
   addRelationLink,
   canAddRelationLink,
 } from "../../../packages/core/src/graph/relation.ts";
@@ -76,11 +72,17 @@ import {
   detachToRelation,
 } from "../../../packages/core/src/graph/parentage.ts";
 import {
-  roomForReveal,
+  compactSiblingsAfterFold,
+  placeRevealedBranch,
   suggestChildPosition,
   suggestSiblingPosition,
   tidyLayout,
+  type NodePosition,
 } from "../../../packages/core/src/graph/layout.ts";
+import {
+  hiddenByCollapse,
+  withCollapsedView,
+} from "../../../packages/core/src/graph/collapse.ts";
 import {
   activateMask,
   computeMaskMap,
@@ -146,6 +148,7 @@ type IconName =
   | "minus"
   | "fit"
   | "layout"
+  | "shape"
   | "eye"
   | "rail"
   | "center"
@@ -170,6 +173,8 @@ const ICONS: Record<IconName, string[]> = {
     "M14 12h7v9h-7z",
     "M3 16h7v5H3z",
   ],
+  // 一级缩进的三行：排版方式的入口
+  shape: ["M4 6h8", "M8 12h11", "M12 18h7"],
   eye: [
     "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z",
     "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z",
@@ -202,6 +207,17 @@ const FONT_SCALE: Record<Settings["fontSize"], string> = {
   md: "1",
   lg: "1.12",
 };
+
+/** 整理排版的三档形状，顺序就是菜单里的顺序 */
+const LAYOUT_MODES: Array<{
+  value: ViewState["layoutMode"];
+  name: string;
+  hint: string;
+}> = [
+  { value: "right", name: "从左到右", hint: "分支都挂在中心卡右边，图往右下长" },
+  { value: "radial", name: "放射", hint: "一级分支摊到左右两侧，每深一层往右加一列" },
+  { value: "down", name: "从上到下", hint: "子卡缩进排在父卡下面，长句卡多时图不会拉成横带" },
+];
 
 function icon(name: IconName): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -338,6 +354,9 @@ function boot(): void {
   // 旧存档可能带着已经移除的阅读器页；统一拉回两个模块
   initialView.pane = initialView.pane === "note" ? "note" : "map";
   initialView.railOpen = initialView.railOpen !== false;
+  if (!LAYOUT_MODES.some((m) => m.value === initialView.layoutMode)) {
+    initialView.layoutMode = "right";
+  }
 
   const mask = createMaskState();
 
@@ -538,6 +557,13 @@ function boot(): void {
   tidyLabel.textContent = "整理排版";
   tidyBtn.append(icon("layout"), tidyLabel);
 
+  const shapeBtn = document.createElement("button");
+  shapeBtn.type = "button";
+  shapeBtn.className = "mm-btn";
+  const shapeLabel = document.createElement("span");
+  shapeLabel.className = "mm-btn-label";
+  shapeBtn.append(icon("shape"), shapeLabel);
+
   const sep2 = document.createElement("div");
   sep2.className = "mm-header-sep";
 
@@ -576,7 +602,7 @@ function boot(): void {
   // 导图专属工具单独成组：笔记面板只留撤销 / 重做可见
   const mapTools = document.createElement("div");
   mapTools.className = "mm-map-tools";
-  mapTools.append(sep1, tidyBtn, sep2, zoomGroup, fitBtn);
+  mapTools.append(sep1, tidyBtn, shapeBtn, sep2, zoomGroup, fitBtn);
 
   // 外观对两个模块都生效，所以放在 mapTools 外面，切到笔记页也留着
   const appearance = document.createElement("div");
@@ -1138,32 +1164,39 @@ function boot(): void {
 
   function toggleFold(id: string): void {
     const map = mapNow();
-    const expanding = Boolean(map && viewStore.get().collapsed[id]);
+    const collapsedBefore = map ? { ...viewStore.get().collapsed } : {};
+    const expanding = Boolean(map && collapsedBefore[id]);
+    const hiddenBefore = map
+      ? hiddenByCollapse(withCollapsedView(map, collapsedBefore))
+      : new Set<string>();
     viewStore.update((v) => {
       // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
       if (v.collapsed[id]) delete v.collapsed[id];
       else v.collapsed[id] = true;
     });
     saver.schedule();
-    if (expanding && map) makeRoomOnReveal(map, id);
+    if (map) {
+      const hiddenAfter = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
+      const revealed = [...hiddenBefore].filter((hid) => !hiddenAfter.has(hid));
+      // 纵向那一档整张重排；横排两档：收起只合拢同侧兄弟，展开只安顿刚露出来的这支
+      if (viewStore.get().layoutMode === "down") reflowAfterFold(map);
+      else if (expanding) tidyAfterExpand(id, revealed);
+      else compactAfterFold(map, id);
+    }
     syncFromView();
   }
 
   /**
-   * 展开这一支之后，只把刚露出来的那批卡挪到不压人的位置
+   * 收起后把同一侧、下面的兄弟往上收，贴到折叠卡下沿
    *
-   * 仍然可见的卡一张都不动：它们的位置是用户手工摆的，为一次展开重排整张图
-   * 等于把人家的心血推平，还会顺手把缩放拽走。挪位是展开的副作用，不进撤销栈。
+   * 折叠是「看的样子」，不收进撤销栈；横向位置和缩放都不碰。
    */
-  function makeRoomOnReveal(map: MapDoc, id: string): void {
-    const merged = withCollapsedView(map, viewStore.get().collapsed);
-    const hidden = hiddenByCollapse(merged);
-    const revealed = new Set(
-      [...descendantSet(merged, id)].filter((kid) => !hidden.has(kid)),
-    );
-    const moved = roomForReveal(merged, hidden, revealed, canvas.cardSizes());
+  function compactAfterFold(map: MapDoc, id: string): void {
+    const moved = compactSiblingsAfterFold(map, id, {
+      after: viewStore.get().collapsed,
+      sizes: canvas.cardSizes(),
+    });
     if (moved.size === 0) return;
-
     mutateDB((db) => {
       const m = mapNow(db);
       if (!m) return;
@@ -1175,6 +1208,59 @@ function boot(): void {
         }
       }
     }, false);
+  }
+
+  /**
+   * 展开后只安顿刚露出来的这一支，其余一张不动（旧版 expandAutoLayout 的口径）
+   *
+   * 展开那张卡自己不跳：露出来的一支按「父卡右侧贴一列、父卡在块里垂直居中」
+   * 排好，压到看得见的卡就上下就近挪、整列满了换一列（placeRevealedBranch）。
+   * 这批卡的位置历来是机器算的（藏着的时候用户碰不到），x 的旧账在这里顺手清掉；
+   * 别的卡横竖都不写，一次展开不该推平手工摆的位置。
+   * 整理是展开的副作用，不进撤销栈。
+   */
+  function tidyAfterExpand(expandId: string, revealed: string[]): void {
+    const map = mapNow();
+    if (!map || revealed.length === 0) return;
+    const stillHidden = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
+    const positions = placeRevealedBranch(
+      map,
+      expandId,
+      new Set(revealed),
+      stillHidden,
+      canvas.cardSizes(),
+    );
+    if (positions.size === 0) return;
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      for (const n of m.nodes) {
+        const p = positions.get(n.id);
+        if (p) {
+          n.x = p.x;
+          n.y = p.y;
+        }
+      }
+    }, false);
+  }
+
+  /**
+   * 纵向那一档：收起 / 展开都整张图重排一遍
+   *
+   * 这一档每张卡的 x 就是「第几层 × 缩进」，没有手工摆的横向位置要护着；
+   * 局部补位那套（只往上收同侧兄弟 / 只把露出来的一支下移）是为横排设计的，
+   * 换成大纲反而收不干净。整张重排在这里不会推平任何东西，因为位置本来就是算出来的。
+   */
+  function reflowAfterFold(map: MapDoc): void {
+    writePositions(
+      tidyLayout(map, {
+        mode: "down",
+        collapsed: viewStore.get().collapsed,
+        sizes: canvas.cardSizes(),
+      }),
+      true,
+      false,
+    );
   }
 
   /**
@@ -1424,6 +1510,29 @@ function boot(): void {
     });
   }
 
+  /** 把排版结果写回节点；both=false 只改 y —— 横向位置是用户手工摆的 */
+  function writePositions(
+    positions: Map<string, NodePosition>,
+    both = true,
+    undo = true,
+  ): void {
+    if (positions.size === 0) return;
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      for (const n of m.nodes) {
+        const p = positions.get(n.id);
+        if (!p) continue;
+        if (both) {
+          n.x = p.x;
+          n.y = p.y;
+        } else {
+          n.y = p.y;
+        }
+      }
+    }, undo);
+  }
+
   function tidyMap(): void {
     const map = mapNow();
     if (!map || map.nodes.length === 0) {
@@ -1431,26 +1540,34 @@ function boot(): void {
       return;
     }
 
-    const positions = tidyLayout(map, {
-      collapsed: viewStore.get().collapsed,
-      sizes: canvas.cardSizes(),
-    });
-    mutateDB((db) => {
-      const m = mapNow(db);
-      if (!m) return;
-      for (const n of m.nodes) {
-        const p = positions.get(n.id);
-        if (p) {
-          n.x = p.x;
-          n.y = p.y;
-        }
-      }
-    });
+    writePositions(
+      tidyLayout(map, {
+        mode: viewStore.get().layoutMode,
+        collapsed: viewStore.get().collapsed,
+        sizes: canvas.cardSizes(),
+      }),
+    );
 
     requestAnimationFrame(() => {
       canvas.resize();
       canvas.fit();
     });
+  }
+
+  /**
+   * 换整图形状，换完顺手重排一次
+   *
+   * 挑形状的人就是想看这张图换成那个形状长什么样，所以不等下次点整理排版。
+   * 档位记在视图态里：手机和电脑各存各的，同一台设备上换章不用重挑。
+   */
+  function setLayoutMode(mode: ViewState["layoutMode"]): void {
+    if (viewStore.get().layoutMode === mode) return;
+    viewStore.update((v) => {
+      v.layoutMode = mode;
+    });
+    saver.schedule();
+    tidyMap();
+    syncFromView();
   }
 
   // ─────────────────────────── 学科 / 章 ───────────────────────────
@@ -2309,6 +2426,10 @@ function boot(): void {
         : "退出复习";
     reviewBtn.setAttribute("aria-pressed", String(st.mode === "review"));
     reviewBtn.classList.toggle("primary", editing);
+    // 手机上标签会收掉，档名还得能从 title 里读到
+    const shape = LAYOUT_MODES.find((m) => m.value === st.layoutMode) ?? LAYOUT_MODES[0]!;
+    shapeLabel.textContent = shape.name;
+    shapeBtn.title = `整理排版的方式：${shape.name} —— ${shape.hint}`;
     undoBtn.disabled = undoStack.length === 0;
     redoBtn.disabled = redoStack.length === 0;
     mobileUndoBtn.disabled = undoBtn.disabled;
@@ -2576,6 +2697,11 @@ function boot(): void {
         { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
         { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
         { label: "整理排版", divider: true, onClick: tidyMap },
+        // 形状在手机上更要紧：长句卡串成链时，放射会画成一条没法读的横带
+        ...LAYOUT_MODES.map((m) => ({
+          label: `${st.layoutMode === m.value ? "✓ " : ""}排版：${m.name}`,
+          onClick: () => setLayoutMode(m.value),
+        })),
         {
           label: st.mode === "review" ? "退出复习模式" : "进入复习模式",
           onClick: toggleReview,
@@ -2624,6 +2750,19 @@ function boot(): void {
   undoBtn.addEventListener("click", undo);
   redoBtn.addEventListener("click", redo);
   tidyBtn.addEventListener("click", tidyMap);
+
+  shapeBtn.addEventListener("click", () => {
+    const current = viewStore.get().layoutMode;
+    const rect = shapeBtn.getBoundingClientRect();
+    openMenu(
+      rect.left,
+      rect.bottom + 6,
+      LAYOUT_MODES.map((m) => ({
+        label: `${current === m.value ? "✓ " : ""}排版：${m.name}`,
+        onClick: () => setLayoutMode(m.value),
+      })),
+    );
+  });
 
   // ── 外观：主题与字号 ──
   function applySettings(s: Settings): void {

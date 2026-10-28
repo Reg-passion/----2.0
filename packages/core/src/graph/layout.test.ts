@@ -1,11 +1,12 @@
 import {
   estimateNodeHeight,
-  roomForReveal,
+  estimateNodeWidth,
+  placeRevealedBranch,
   suggestChildPosition,
   suggestSiblingPosition,
   tidyLayout,
+  type TidyMode,
 } from "./layout.ts";
-import { hiddenByCollapse, withCollapsedView } from "./collapse.ts";
 import type { MapDoc } from "../model/db.ts";
 
 function tree(): MapDoc {
@@ -276,6 +277,180 @@ describe("tidyLayout 整图排版（放射）", () => {
   });
 });
 
+/**
+ * 一条四层的长句链 + 一张同级短卡
+ *
+ * 长句卡串成链，正是放射档画成横带、手机上没法读的那个形状。
+ */
+function chain(): MapDoc {
+  const long = (tag: string, n: number) =>
+    `${tag}${"、社会主义革命和建设理论与革命军队建设理论".slice(0, n * 6)}`;
+  return {
+    nodes: [
+      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
+      { id: "a", text: long("要点一", 4), x: 300, y: 0 },
+      { id: "a1", text: long("展开句一", 4), x: 600, y: 0 },
+      { id: "a11", text: long("再展开一句", 4), x: 900, y: 0 },
+      { id: "b", text: "要点二", x: 300, y: 400 },
+    ],
+    links: [
+      { from: "root", to: "a" },
+      { from: "root", to: "b" },
+      { from: "a", to: "a1" },
+      { from: "a1", to: "a11" },
+    ],
+  };
+}
+
+/** 用户已经手工把一级分支摆到中心卡两边的图 */
+function spreadOut(): MapDoc {
+  return {
+    nodes: [
+      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
+      { id: "l", text: "左边的支", x: -320, y: -40 },
+      { id: "l1", text: "左边支的展开句", x: -640, y: -40 },
+      { id: "r", text: "右边的支", x: 320, y: 120 },
+      { id: "r1", text: "右边支的展开句", x: 640, y: 120 },
+    ],
+    links: [
+      { from: "root", to: "l" },
+      { from: "l", to: "l1" },
+      { from: "root", to: "r" },
+      { from: "r", to: "r1" },
+    ],
+  };
+}
+
+/** 整张图占多大一块（按估算尺寸，排版自己也是这么量的） */
+function extent(map: MapDoc, mode: TidyMode): { w: number; h: number } {
+  const pos = tidyLayout(map, { mode });
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of map.nodes) {
+    const p = pos.get(n.id)!;
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x + estimateNodeWidth(n));
+    maxY = Math.max(maxY, p.y + estimateNodeHeight(n));
+  }
+  return { w: maxX - minX, h: maxY - minY };
+}
+
+describe("tidyLayout 三档形状", () => {
+  it("纵向档：子卡在父卡下面，每深一层往右缩进一格", () => {
+    const pos = tidyLayout(chain(), { mode: "down" });
+    expect(pos.get("root")).toEqual({ x: 0, y: 0 });
+    expect(pos.get("a")!.x).toBe(pos.get("root")!.x + 56);
+    expect(pos.get("a1")!.x).toBe(pos.get("a")!.x + 56);
+    expect(pos.get("a11")!.x).toBe(pos.get("a1")!.x + 56);
+    expect(pos.get("a")!.y).toBeGreaterThan(pos.get("root")!.y);
+    expect(pos.get("a1")!.y).toBeGreaterThan(pos.get("a")!.y);
+  });
+
+  it("纵向档：兄弟整支排完才轮到下一张，不并排挤", () => {
+    const pos = tidyLayout(chain(), { mode: "down" });
+    // b 是 root 的第二个孩子，要等 a 那一整支（含三层子孙）排完
+    expect(pos.get("b")!.x).toBe(pos.get("a")!.x);
+    expect(pos.get("b")!.y).toBeGreaterThan(pos.get("a11")!.y);
+  });
+
+  it("纵向档把长句链压回竖幅，不再是一条横带", () => {
+    const map = chain();
+    const wide = extent(map, "radial");
+    const tall = extent(map, "down");
+    expect(tall.w * 2 < wide.w).toBe(true);
+    expect(tall.h > wide.h).toBe(true);
+  });
+
+  it("纵向档：收起的卡只占自己那一行，藏起来的一支停在它下面", () => {
+    const map = radialFold();
+    const pos = tidyLayout(map, { mode: "down", collapsed: { a: true } });
+    expect(pos.get("a1")!.x).toBe(pos.get("a")!.x + 56);
+    expect(pos.get("a1")!.y).toBeGreaterThan(pos.get("a")!.y);
+    // b 紧跟在 a 那一行下面，只留兄弟缝；a 展开时才被整支顶开
+    const foldedGap = pos.get("b")!.y - (pos.get("a")!.y + estimateNodeHeight(map.nodes[1]!));
+    expect(foldedGap).toBe(26);
+    const open = tidyLayout(map, { mode: "down" });
+    expect(open.get("b")!.y - (open.get("a")!.y + estimateNodeHeight(map.nodes[1]!))).toBeGreaterThan(
+      foldedGap,
+    );
+  });
+
+  it("纵向档：连点两次整理排版，位置一个都不再动", () => {
+    const map = chain();
+    const once = tidyLayout(map, { mode: "down" });
+    const moved: MapDoc = {
+      nodes: map.nodes.map((n) => ({ ...n, ...once.get(n.id) })),
+      links: map.links,
+    };
+    const twice = tidyLayout(moved, { mode: "down" });
+    for (const [id, p] of once) {
+      expect(`${id}:${p.x},${p.y}`).toEqual(`${id}:${twice.get(id)!.x},${twice.get(id)!.y}`);
+    }
+  });
+
+  it("纵向档：游离小支搬到主图下面，从 originX 起排", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "r1", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "k", text: "中心的孩子", x: 300, y: 0 },
+        { id: "free", text: "游离卡", x: 900, y: 700 },
+        { id: "free1", text: "游离卡的孩子", x: 950, y: 700 },
+      ],
+      links: [
+        { from: "r1", to: "k" },
+        { from: "r1", to: "free", kind: "relation" },
+        { from: "free", to: "free1" },
+      ],
+    };
+    const pos = tidyLayout(map, { mode: "down" });
+    expect(pos.get("free")!.x).toBe(60); // originX：游离支从这一列起排
+    expect(pos.get("free")!.y).toBeGreaterThan(pos.get("k")!.y); // 搬到主图下面
+    expect(pos.get("free1")!.x).toBe(pos.get("free")!.x + 56);
+    expect(pos.get("free1")!.y).toBeGreaterThan(pos.get("free")!.y);
+  });
+
+  it("从左到右档：一级分支全挂在中心卡右边", () => {
+    const pos = tidyLayout(radialFold(), { mode: "right" });
+    for (const id of ["a", "b", "c", "d"]) {
+      expect(pos.get(id)!.x).toBeGreaterThan(pos.get("root")!.x);
+    }
+    // 纵向节奏还在：四支按上下顺序排
+    expect(pos.get("a")!.y).toBeLessThan(pos.get("b")!.y);
+    expect(pos.get("b")!.y).toBeLessThan(pos.get("c")!.y);
+    expect(pos.get("c")!.y).toBeLessThan(pos.get("d")!.y);
+  });
+
+  it("从左到右档：分支已经摊在两边时，切档把左边那一支搬到右边", () => {
+    const pos = tidyLayout(spreadOut(), { mode: "right" });
+    expect(pos.get("l")!.x).toBeGreaterThan(pos.get("root")!.x);
+    expect(pos.get("r")!.x).toBeGreaterThan(pos.get("root")!.x);
+    // 搬过来的那一支，子卡也跟着往右长，不再镜像成左列
+    expect(pos.get("l1")!.x).toBeGreaterThan(pos.get("l")!.x);
+    // keepSides 仍是逃生口：只取 y 的调用不该被切档牵着改边
+    const forced = tidyLayout(spreadOut(), { mode: "right", keepSides: true });
+    expect(forced.get("l")!.x).toBeLessThan(forced.get("root")!.x);
+  });
+
+  it("放射档仍护着原有两侧，切档前后不是同一张图", () => {
+    const radial = tidyLayout(spreadOut());
+    expect(radial.get("l")!.x).toBeLessThan(radial.get("root")!.x);
+    expect(radial.get("r")!.x).toBeGreaterThan(radial.get("root")!.x);
+    // 两边都摊开的图，放射和从左到右必须排出不同形状，否则菜单按下去没反应
+    const right = tidyLayout(spreadOut(), { mode: "right" });
+    expect(right.get("l")!.x).toBeGreaterThan(radial.get("l")!.x);
+  });
+
+  it("不传 mode 仍是放射：一级分支会摊到左右两边", () => {
+    const pos = tidyLayout(radialFold());
+    const xs = ["a", "b", "c", "d"].map((id) => Math.sign(pos.get(id)!.x - pos.get("root")!.x));
+    expect(xs.filter((s) => s > 0).length).toBeGreaterThan(0);
+    expect(xs.filter((s) => s < 0).length).toBeGreaterThan(0);
+  });
+});
+
 describe("estimateNodeHeight", () => {
   it("长文本比短文本高", () => {
     const short = estimateNodeHeight({ text: "短" });
@@ -363,86 +538,71 @@ describe("tidyLayout 折叠感知", () => {
   });
 });
 
-describe("roomForReveal 展开补位", () => {
-  function parked(withGrandKid: boolean) {
+describe("placeRevealedBranch 展开找空位", () => {
+  /** 父卡手工摆在 (500,300)，两张藏着的子卡散在远处；可选一张压在理想位上的卡 */
+  function parked(withBlocker: "none" | "visible" | "hidden") {
+    const H = estimateNodeHeight({ text: "一" });
     const nodes: MapDoc["nodes"] = [
-      { id: "root", text: "中心", x: 60, y: 147, raw: 1 },
-      { id: "a", text: "要点一", x: 380, y: 60 },
-      { id: "b", text: "要点二", x: 380, y: 122, foldable: 1 },
-      { id: "c", text: "要点三", x: 380, y: 215 },
-      // b 收起时停靠在这一列的两张卡
-      { id: "b1", text: "展开句一", x: 700, y: 91 },
-      { id: "b2", text: "展开句二", x: 700, y: 153 },
+      { id: "root", text: "中", x: 500, y: 300, raw: 1 },
+      { id: "k1", text: "一", x: 900, y: 40 },
+      { id: "k2", text: "二", x: 900, y: 620 },
     ];
     const links: MapDoc["links"] = [
-      { from: "root", to: "a" },
-      { from: "root", to: "b" },
-      { from: "root", to: "c" },
-      { from: "b", to: "b1" },
-      { from: "b", to: "b2" },
+      { from: "root", to: "k1" },
+      { from: "root", to: "k2" },
     ];
-    if (withGrandKid) {
-      nodes.push({ id: "c1", text: "要点三的展开句", x: 700, y: 184 });
-      links.push({ from: "c", to: "c1" });
-    }
-    return { nodes, links };
-  }
-
-  const collapsed = { b: true };
-
-  function reveal(withGrandKid: boolean, ids: string[]) {
-    const map = parked(withGrandKid);
-    const merged = withCollapsedView(map, collapsed);
-    const hidden = hiddenByCollapse(merged);
+    const rw = estimateNodeWidth(nodes[0]!);
+    const block = H * 2 + 26; // 两张叶子卡摞起来的块高
+    const idealY = 300 + H / 2 - block / 2;
+    const idealX = 500 + rw + 48;
+    if (withBlocker !== "none") nodes.push({ id: "bk", text: "挡", x: idealX, y: idealY });
     return {
-      map: merged,
-      hidden,
-      moved: roomForReveal(merged, hidden, new Set(ids)),
+      nodes,
+      links,
+      revealed: new Set(["k1", "k2"]),
+      hidden: withBlocker === "hidden" ? new Set<string>(["bk"]) : new Set<string>(),
+      idealX,
+      idealY,
+      H,
     };
   }
+  const run = (f: ReturnType<typeof parked>) =>
+    placeRevealedBranch({ nodes: f.nodes, links: f.links }, "root", f.revealed, f.hidden);
 
-  it("下面还有地方就不挪", () => {
-    const { hidden, moved } = reveal(false, ["b1", "b2"]);
-    expect([...hidden].sort()).toEqual(["b1", "b2"]);
-    expect(moved.size).toBe(0);
+  it("父卡不动，子级贴它右侧排成一列，按原来 y 的上下顺序", () => {
+    const f = parked("none");
+    const pos = run(f);
+    expect(pos.has("root")).toBe(false);
+    expect(pos.get("k1")!.x).toBe(f.idealX);
+    expect(pos.get("k2")!.x).toBe(f.idealX);
+    expect(pos.get("k1")!.y).toBe(f.idealY);
+    expect(pos.get("k2")!.y).toBe(f.idealY + f.H + 26);
+    expect(pos.get("k1")!.y).toBeLessThan(300); // 一张在父卡行上方、一张在下方
+    expect(pos.get("k2")!.y).toBeGreaterThan(300);
   });
 
-  it("压到仍可见的卡时，整支下移到它下面", () => {
-    const { moved } = reveal(true, ["b1", "b2"]);
-    // b2（153~189）与仍可见的 c1（184~220）同一列且首尾交叠
-    expect(moved.get("b1")).toEqual({ x: 700, y: 246 }); // c1 下沿 220 + rowGap 26
-    expect(moved.get("b2")).toEqual({ x: 700, y: 308 });
+  it("理想位被看得见的卡压着：上下就近挪，让到刚好不压", () => {
+    const f = parked("visible");
+    const pos = run(f);
+    // 先试上两步都会让 k2 撞上障碍，往下两步放下了
+    expect(pos.get("k1")!.y).toBe(f.idealY + 68);
+    expect(pos.get("k1")!.y).toBeGreaterThan(f.idealY + 36); // 整支到了障碍卡下面
   });
 
-  it("只挪刚露出来的这批，仍可见的一张都不动", () => {
-    const { moved } = reveal(true, ["b1", "b2"]);
-    expect([...moved.keys()].sort()).toEqual(["b1", "b2"]);
+  it("压着的是藏着的卡就不算障碍，照旧落理想位", () => {
+    const f = parked("hidden");
+    expect(run(f).get("k1")!.y).toBe(f.idealY);
   });
 
-  it("被别的折叠点藏起来的卡不算挡路", () => {
-    const { moved } = reveal(true, ["b1"]);
-    expect(moved.size).toBe(0);
-  });
-
-  it("一路压着好几张时逐张让开，不会只躲第一张", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "root", text: "中心", x: 60, y: 0, raw: 1 },
-        { id: "b", text: "收起的卡", x: 380, y: 0, foldable: 1 },
-        { id: "b1", text: "露出来", x: 700, y: 0 },
-        { id: "s1", text: "挡路一", x: 700, y: 20 },
-        { id: "s2", text: "挡路二", x: 700, y: 60 },
-        { id: "s3", text: "挡路三", x: 700, y: 100 },
-      ],
-      links: [
-        { from: "root", to: "b" },
-        { from: "b", to: "b1" },
-      ],
-    };
-    const merged = withCollapsedView(map, { b: false });
-    const moved = roomForReveal(merged, new Set(), new Set(["b1"]));
-    // 三张挡路卡各 36 高，最后一张下沿 136 + rowGap 26
-    expect(moved.get("b1")).toEqual({ x: 700, y: 162 });
+  it("孙卡跟着往右一列，同一行不叠", () => {
+    const f = parked("none");
+    f.nodes.push({ id: "k11", text: "展开句", x: 1300, y: 100 });
+    f.links.push({ from: "k1", to: "k11" });
+    f.revealed.add("k11");
+    const pos = run(f);
+    const w1 = estimateNodeWidth(f.nodes[1]!);
+    expect(pos.get("k11")!.x).toBe(pos.get("k1")!.x + w1 + 48);
+    expect(pos.get("k11")!.y).toBe(pos.get("k1")!.y);
   });
 });
 
