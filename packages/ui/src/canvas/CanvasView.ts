@@ -60,6 +60,14 @@ export interface InlineEditNext {
   parentId: string | null;
 }
 
+/** 徽标在屏幕上的矩形（贴边弹层用，不把 DOM 元素传给回调） */
+export interface NodeCardsAnchor {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export interface CanvasCallbacks {
   /** 双击空白新建节点（内容坐标） */
   onCreateNode?: (x: number, y: number) => void;
@@ -75,6 +83,8 @@ export interface CanvasCallbacks {
   onZoomChange?: (zoom: number) => void;
   /** 右键节点（屏幕坐标，用于弹菜单） */
   onNodeContextMenu?: (id: string, clientX: number, clientY: number) => void;
+  /** 点击节点上的笔记卡徽标（anchor 是徽标的屏幕矩形，用于贴边弹层） */
+  onOpenNodeCards?: (id: string, anchor: NodeCardsAnchor) => void;
   /** Ctrl 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
   onCreateLinks?: (from: string, targets: string[]) => void;
   /** 拖圆点落在空白：在落点长一张子卡（父子连线，可折叠） */
@@ -171,6 +181,17 @@ function sameRecord(a: Record<string, boolean>, b: Record<string, boolean>): boo
   return true;
 }
 
+/** 挂卡列表按顺序比 —— 只增删一张也得整层重绘，徽标才会出来 */
+function sameCards(a: Node, b: Node): boolean {
+  const ac = a.cards ?? [];
+  const bc = b.cards ?? [];
+  if (ac.length !== bc.length) return false;
+  for (let i = 0; i < ac.length; i++) {
+    if (ac[i] !== bc[i]) return false;
+  }
+  return true;
+}
+
 /** 除坐标以外的一切都相同 —— 用来判定「这次只是拖了张卡」 */
 function sameShape(a: Node, b: Node): boolean {
   return (
@@ -180,6 +201,7 @@ function sameShape(a: Node, b: Node): boolean {
     a.foldable === b.foldable &&
     a.isCollapsed === b.isCollapsed &&
     a.note === b.note &&
+    sameCards(a, b) &&
     a.child === b.child &&
     a.kind === b.kind
   );
@@ -937,6 +959,34 @@ export class CanvasView {
       el.append(btn);
     }
 
+    // 关联的笔记卡：右侧小签显示张数，点开就地看卡
+    if (n.cards && n.cards.length > 0) {
+      el.classList.add("has-cards");
+      const badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = "mm-node-cards";
+      badge.textContent = String(n.cards.length);
+      badge.title = `关联 ${n.cards.length} 张笔记卡，点开查看`;
+      badge.setAttribute("aria-label", badge.title);
+      badge.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      badge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.#finishEdit("done");
+        // 用整张卡当锚点：浮层翻到左侧时才能完全躲开卡片，而不是盖住它
+        const r = el.getBoundingClientRect();
+        this.#callbacks.onOpenNodeCards?.(n.id, {
+          left: r.left,
+          top: r.top,
+          right: r.right,
+          bottom: r.bottom,
+        });
+      });
+      el.append(badge);
+    }
+
     // 连线圆点：拖到空白长一张子卡，拖到别的卡上把它收编为子卡（按住 Ctrl 拖 = 关系线）
     const linkHandle = document.createElement("span");
     linkHandle.className = "mm-link-handle";
@@ -1631,6 +1681,19 @@ export class CanvasView {
         this.#callbacks.onLinkContextMenu?.(link.from, link.to, st.clientX, st.clientY);
       }, TOUCH_LONG_PRESS);
       this.#touch = st;
+      return;
+    }
+
+    // 关联卡徽标：一点就开卡，别让它变成拖卡（手机上补发 click 前先拦下来）
+    const cardsBtn = target.closest(".mm-node-cards") as HTMLElement | null;
+    if (cardsBtn) {
+      const nodeEl = cardsBtn.closest(".mm-node") as HTMLElement | null;
+      const id = nodeEl?.dataset.id;
+      if (!nodeEl || !id) return;
+      e.preventDefault();
+      if (this.#edit) this.#finishEdit("done");
+      const r = nodeEl.getBoundingClientRect();
+      this.#callbacks.onOpenNodeCards?.(id, { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
       return;
     }
 

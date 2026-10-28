@@ -75,6 +75,13 @@ export interface Node {
   /** 关联笔记（可解除；多节点可指向同一份，见 Note 库） */
   note?: NoteId;
 
+  /**
+   * 关联的随身记卡片（多对多：一张卡可被多个节点共用）
+   *
+   * 只存卡 id，内容仍在随身记里；删卡时由 dropCardRefs 扫图摘掉引用。
+   */
+  cards?: BlockId[];
+
   /** 关联子图文件 id（原「专属导图」） */
   child?: FileId;
 

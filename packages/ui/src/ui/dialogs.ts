@@ -267,6 +267,38 @@ export function alertDialog(message: string, title = "提示"): Promise<void> {
   });
 }
 
+export interface PanelOptions {
+  title: string;
+  /** 自定义正文；调用方自己往里塞控件 */
+  body: HTMLElement;
+  okText?: string;
+  cancelText?: string;
+  /** 打开后焦点落在哪颗按钮；正文里有输入框时自己再 focus */
+  focus?: "ok" | "cancel";
+}
+
+/**
+ * 自定义正文的对话框（选卡这类带列表/筛选的交互用）
+ *
+ * 和 alert / confirm 共用同一套遮罩、Esc、点空白取消和返回键栈。
+ * 确定返回 true，取消 / Esc 返回 false。
+ */
+export function panelDialog(opts: PanelOptions): Promise<boolean> {
+  return new Promise((resolve) => {
+    mount({
+      title: opts.title,
+      body: opts.body,
+      okText: opts.okText ?? "确定",
+      cancelText: opts.cancelText ?? "取消",
+      danger: false,
+      focus: opts.focus ?? "ok",
+      enterSubmits: false,
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
 export interface ShowTextOptions {
   title: string;
   /** 上面那段说明，支持 \n */

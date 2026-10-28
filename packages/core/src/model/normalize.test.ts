@@ -260,6 +260,32 @@ describe("normalizeMap 引用清洗", () => {
     expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.note).toBe("nt1");
   });
 
+  it("节点挂卡：有效引用保留、重复去重、悬空清洗", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [
+                  { id: "n1", text: "a", x: 0, y: 0, cards: ["c1", "c1", "c_ghost"] },
+                  { id: "n2", text: "b", x: 0, y: 0, cards: ["c_ghost"] },
+                ],
+                links: [],
+              },
+            },
+          },
+          notes: { nt1: { title: "笔记", cards: [{ id: "c1", question: "问题", answer: "内容" }] } },
+        },
+      },
+    });
+    const nodes = db.subjects["s1"]!.chapters["c1"]!.map.nodes;
+    expect(nodes[0]!.cards).toEqual(["c1"]);
+    expect(nodes[1]!.cards).toBeUndefined();
+  });
+
   it("多份旧笔记按创建先后并成一本随身记，节点引用重指", () => {
     const db = normalizeDB({
       subjects: {

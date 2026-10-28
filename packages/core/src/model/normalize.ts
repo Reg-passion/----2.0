@@ -83,6 +83,11 @@ function normalizeMap(input: unknown): MapDoc {
     if (n.wide) out.wide = 1;
     if (n.side != null) out.side = toStringValue(n.side);
     if (n.note != null) out.note = n.note;
+    if (Array.isArray(n.cards)) {
+      const ids = n.cards.filter((id): id is string => typeof id === "string" && id !== "");
+      const uniq = [...new Set(ids)];
+      if (uniq.length > 0) out.cards = uniq as Node["cards"];
+    }
     if (n.child != null) out.child = n.child;
     if (n.kind === "mem" || n.kind === "rec") out.kind = n.kind;
 
@@ -547,11 +552,20 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
 /** 清洗一章里所有图（主图 + 子图）的悬空引用 */
 function sweepChapter(chapter: Chapter, notes: Record<string, Note>): void {
   const aliveFiles = new Set(Object.keys(chapter.subMaps));
+  const aliveCards = new Set<string>();
+  for (const note of Object.values(notes)) {
+    for (const card of note.cards) aliveCards.add(card.id);
+  }
 
   const sweep = (map: MapDoc): void => {
     for (const n of map.nodes) {
       if (n.note != null && !(n.note in notes)) delete n.note;
       if (n.child != null && !aliveFiles.has(n.child)) delete n.child;
+      if (n.cards) {
+        const kept = n.cards.filter((id) => aliveCards.has(id));
+        if (kept.length === 0) delete n.cards;
+        else n.cards = kept;
+      }
     }
   };
 

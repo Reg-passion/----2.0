@@ -1,11 +1,12 @@
 /**
  * 电脑端应用 —— 思维导图 2.0
  *
- * 两个模块，彼此独立：
+ * 两个模块，各自完整，又能接上：
  *   导图：学科 / 章 / 节点，自动排版、撤销重做、遮字复习
  *   文字笔记：笔记库 + 问答卡 / 挖空卡 + 翻面背诵
  *
- * 现在不做「导图 ↔ 笔记」的关联；先让两个模块各自完整。
+ * 节点可挂随身记卡片（多对多，只存 id）：图上点徽标就地看卡，
+ * 改卡仍回「文字笔记」，不出现第二个编辑器。
  */
 
 import type {
@@ -107,12 +108,21 @@ import {
   updateCardAnswer,
   updateCardQuestion,
 } from "../../../packages/core/src/notes/notes.ts";
+import {
+  cardIdsOf,
+  cardsOfNode,
+  dropCardRefs,
+  setNodeCards,
+} from "../../../packages/core/src/notes/links.ts";
 import type { ParsedBlock } from "../../../packages/core/src/import/paste.ts";
 import { CanvasView } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import type {
   InlineEditCommit,
   InlineEditNext,
+  NodeCardsAnchor,
 } from "../../../packages/ui/src/canvas/CanvasView.ts";
+import { CardPeek } from "../../../packages/ui/src/note/CardPeek.ts";
+import { openCardPicker } from "../../../packages/ui/src/note/CardPicker.ts";
 import { NoteView } from "../../../packages/ui/src/note/NoteView.ts";
 import { ContextMenu, type MenuItem } from "../../../packages/ui/src/ui/ContextMenu.ts";
 import { PasteImport } from "../../../packages/ui/src/ui/PasteImport.ts";
@@ -775,6 +785,7 @@ function boot(): void {
         zoomLabel.textContent = `${Math.round(z * 100)}%`;
       },
       onNodeContextMenu: (id, clientX, clientY) => openNodeMenu(id, clientX, clientY),
+      onOpenNodeCards: (id, anchor) => openNodeCards(id, anchor),
       onCreateLinks: (from, targets) => createRelationLinks(from, targets),
       onCreateChildAt: (parentId, x, y) => {
         if (!mapNow()) return;
@@ -869,9 +880,13 @@ function boot(): void {
         }, false);
       },
       onRemoveCard: (cardId) => {
+        cardPeek.close();
         mutateDB((db) => {
           const note = currentNote(db);
           if (note) removeCard(note, cardId);
+          // 卡没了，本科所有节点上的引用一起摘掉，不留悬空 id
+          const subject = subjectNow(db);
+          if (subject) dropCardRefs(subject, cardId);
         }, false);
       },
       onUpdateCard: (cardId, patch) => {
@@ -913,6 +928,7 @@ function boot(): void {
   // ── 浮层 ──
   const contextMenu = new ContextMenu();
   const pasteImport = new PasteImport();
+  const cardPeek = new CardPeek();
 
   // ─────────────────────────── 数据写入 ───────────────────────────
 
@@ -1198,6 +1214,11 @@ function boot(): void {
       });
     }
 
+    items.push({
+      label: node.cards?.length ? `笔记卡（${node.cards.length} 张）…` : "关联笔记卡…",
+      onClick: () => void editNodeCards(nodeId),
+    });
+
     if (collapsible) {
       items.push({
         label: collapsed ? "展开分支" : "折叠分支",
@@ -1237,6 +1258,45 @@ function boot(): void {
     });
 
     openMenu(clientX, clientY, items);
+  }
+
+  /** 点节点上的卡片徽标：把本科室挂在这颗节点上的卡就地列出来 */
+  function openNodeCards(nodeId: string, anchor: NodeCardsAnchor): void {
+    const subject = subjectNow();
+    const node = mapNow()?.nodes.find((item) => item.id === nodeId);
+    if (!subject || !node) return;
+    const cards = cardsOfNode(subject, node);
+    if (cards.length === 0) return;
+    cardPeek.open({
+      nodeText: node.text || "未命名节点",
+      cards,
+      anchor,
+      // 复习模式先遮关键词，答案仍要点开才看
+      review: viewStore.get().mode === "review",
+    });
+  }
+
+  /** 右键「关联笔记卡」：手工多选，不做任何文字匹配 */
+  async function editNodeCards(nodeId: string): Promise<void> {
+    const subject = subjectNow();
+    const node = mapNow()?.nodes.find((item) => item.id === nodeId);
+    if (!subject || !node) return;
+
+    const book = notebookOf(subject);
+    const picked = await openCardPicker({
+      title: `关联笔记卡 · ${node.text || "未命名节点"}`,
+      cards: book?.cards ?? [],
+      selected: cardIdsOf(node),
+    });
+    if (picked === null) return;
+
+    const current = cardIdsOf(node);
+    if (picked.length === current.length && picked.every((id, i) => id === current[i])) return;
+
+    mutateDB((db) => {
+      const n = mapNow(db)?.nodes.find((item) => item.id === nodeId);
+      if (n) setNodeCards(n, picked);
+    });
   }
 
   /** 拖圆点 / Ctrl 批量连线：一次写入，一次撤销 */
@@ -2330,6 +2390,7 @@ function boot(): void {
 
   function setPane(pane: "map" | "note"): void {
     if (viewStore.get().pane === pane) return;
+    cardPeek.close();
     if (phoneQuery.matches) setMobileRail(false);
     noteView.flush();
     if (pane === "map") {
@@ -2604,6 +2665,7 @@ function boot(): void {
 
   function toggleReview(): void {
     const next = viewStore.get().mode === "edit" ? "review" : "edit";
+    cardPeek.close();
     viewStore.update((v) => {
       v.mode = next;
     });
@@ -2623,6 +2685,10 @@ function boot(): void {
    */
   function backOneStep(): boolean {
     if (closeTopDialog()) return true;
+    if (cardPeek.isOpen) {
+      cardPeek.close();
+      return true;
+    }
     if (addSheetOpen) {
       closeAddSheet();
       return true;
@@ -2670,7 +2736,7 @@ function boot(): void {
       closeAddSheet();
       return;
     }
-    if (document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask")) return;
+    if (document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek")) return;
 
     if (e.key === "Escape" && mobileRailOpen) {
       setMobileRail(false);

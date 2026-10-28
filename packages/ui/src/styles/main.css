@@ -1434,6 +1434,50 @@ body[data-pane="note"] .mm-rail-map-only {
   word-break: break-word;
 }
 
+/* ── 关联笔记卡：节点右侧的小签 ──
+   常显（张数是信息，不靠悬停才看得到）；占位用 padding 留出来，
+   小签本身绝对定位，不改变卡片的排版算法。 */
+.mm-node.has-cards {
+  padding-right: calc(var(--s-2) + 18px);
+}
+
+.mm-node-cards {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-1);
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 13px;
+  cursor: pointer;
+  transition: border-color var(--d-1) var(--ease), background var(--d-1) var(--ease);
+}
+
+.mm-node-cards:hover {
+  border-color: var(--kw-ink);
+}
+
+/* 触屏没有悬停：把命中圈向外扩，小签本身不用变大 */
+.mm-node-cards::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+}
+
+/* 正在改文字时不添乱 */
+.mm-node.editing .mm-node-cards {
+  display: none;
+}
+
 /* 答案 / 补充：默认折叠，先回忆再展开 */
 .mm-node-detail {
   display: block;

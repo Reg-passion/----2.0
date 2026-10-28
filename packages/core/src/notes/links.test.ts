@@ -1,0 +1,120 @@
+import {
+  cardIdsOf,
+  cardUsage,
+  cardsOfNode,
+  dropCardRefs,
+  linkCard,
+  setNodeCards,
+  unlinkCard,
+  walkSubjectNodes,
+} from "./links.ts";
+import { createCard, createNote } from "./notes.ts";
+import { emptyChapter, emptySubject, type Node, type Subject } from "../model/db.ts";
+
+function node(id: string, text: string, cards?: string[]): Node {
+  const n: Node = { id, text, x: 0, y: 0 };
+  if (cards) n.cards = cards;
+  return n;
+}
+
+function fixture(): { subject: Subject; cardA: string; cardB: string } {
+  const subject = emptySubject("s1", "政治");
+  const note = createNote("随身记");
+  const a = createCard("问题 A", "答案 A");
+  const b = createCard("问题 B", "答案 B");
+  note.cards = [a, b];
+  subject.notes[note.id] = note;
+
+  const chapter = emptyChapter("c1", "第一章");
+  chapter.map.nodes = [node("n1", "根卡", [a.id]), node("n2", "第二张")];
+  chapter.subMaps["f1"] = {
+    id: "f1",
+    name: "子图一",
+    owner: null,
+    nodes: [node("n3", "子图卡", [a.id, b.id])],
+    links: [],
+  };
+  subject.chapters["c1"] = chapter;
+  subject.order = ["c1"];
+  return { subject, cardA: a.id, cardB: b.id };
+}
+
+describe("节点关联卡片 linkCard / unlinkCard", () => {
+  it("挂一张卡，重复挂不会重复", () => {
+    const n = node("n1", "卡");
+    expect(linkCard(n, "c1")).toBe(true);
+    expect(linkCard(n, "c1")).toBe(false);
+    expect(n.cards).toEqual(["c1"]);
+  });
+
+  it("空 id 不挂", () => {
+    const n = node("n1", "卡");
+    expect(linkCard(n, "")).toBe(false);
+    expect(n.cards).toBeUndefined();
+  });
+
+  it("解除最后一张后整个字段删掉，保持数据干净", () => {
+    const n = node("n1", "卡", ["c1"]);
+    expect(unlinkCard(n, "c1")).toBe(true);
+    expect(n.cards).toBeUndefined();
+    expect(unlinkCard(n, "c1")).toBe(false);
+  });
+
+  it("setNodeCards 去重并识别没变化", () => {
+    const n = node("n1", "卡");
+    expect(setNodeCards(n, ["c1", "c1", "c2"])).toBe(true);
+    expect(n.cards).toEqual(["c1", "c2"]);
+    expect(setNodeCards(n, ["c1", "c2"])).toBe(false);
+    expect(setNodeCards(n, [])).toBe(true);
+    expect(n.cards).toBeUndefined();
+  });
+
+  it("cardIdsOf 返回副本，改不到原数组", () => {
+    const n = node("n1", "卡", ["c1"]);
+    cardIdsOf(n).push("c2");
+    expect(n.cards).toEqual(["c1"]);
+  });
+});
+
+describe("多节点共用与删除清理", () => {
+  it("同一张卡可挂多个节点（含子图）", () => {
+    const { subject, cardA } = fixture();
+    expect(cardUsage(subject, cardA)).toHaveLength(2);
+  });
+
+  it("cardUsage 给出章 / 子图 / 节点文字", () => {
+    const { subject, cardA } = fixture();
+    const sites = cardUsage(subject, cardA);
+    expect(sites.map((s) => s.nodeId)).toEqual(["n1", "n3"]);
+    expect(sites[0]).toMatchObject({ chapterName: "第一章", fileId: null, fileName: "章主图" });
+    expect(sites[1]).toMatchObject({ chapterName: "第一章", fileId: "f1", fileName: "子图一" });
+  });
+
+  it("dropCardRefs 扫全科摘引用并返回处数", () => {
+    const { subject, cardA, cardB } = fixture();
+    expect(dropCardRefs(subject, cardA)).toBe(2);
+    expect(cardUsage(subject, cardA)).toHaveLength(0);
+    expect(subject.chapters["c1"]!.subMaps["f1"]!.nodes[0]!.cards).toEqual([cardB]);
+  });
+
+  it("walkSubjectNodes 覆盖主图与子图", () => {
+    const { subject } = fixture();
+    const ids: string[] = [];
+    walkSubjectNodes(subject, (n) => ids.push(n.id));
+    expect(ids).toEqual(["n1", "n2", "n3"]);
+  });
+});
+
+describe("cardsOfNode", () => {
+  it("按挂载顺序返回卡，悬空 id 跳过", () => {
+    const { subject, cardA, cardB } = fixture();
+    const n = subject.chapters["c1"]!.map.nodes[1]!;
+    n.cards = [cardB, "ghost", cardA];
+    expect(cardsOfNode(subject, n).map((c) => c.question)).toEqual(["问题 B", "问题 A"]);
+  });
+
+  it("没挂卡返回空数组", () => {
+    const { subject } = fixture();
+    expect(cardsOfNode(subject, subject.chapters["c1"]!.map.nodes[1]!)).toEqual([]);
+  });
+});
