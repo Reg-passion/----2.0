@@ -6,6 +6,8 @@
 } from "./db.ts";
 import {
   collectLegacyCollapsed,
+  isDBLike,
+  isFutureVersion,
   normalizeCards,
   normalizeDB,
   normalizeSettings,
@@ -332,6 +334,64 @@ describe("normalizeMap 引用清洗", () => {
     const nodes = s.chapters["c1"]!.map.nodes;
     expect(nodes[0]!.note).toBe("nt_old");
     expect(nodes[1]!.note).toBeUndefined();
+  });
+
+  it("旧卡没 id 时并本一张不丢（兜底 id 带上笔记键）", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          notes: {
+            nA: {
+              title: "本A",
+              createdAt: 1,
+              updatedAt: 1,
+              cards: [{ text: "A卡0" }, { text: "A卡1" }],
+            },
+            nB: {
+              title: "本B",
+              createdAt: 2,
+              updatedAt: 2,
+              cards: [{ text: "B卡0" }, { text: "B卡1" }],
+            },
+          },
+        },
+      },
+    });
+    const book = Object.values(db.subjects["s1"]!.notes)[0]!;
+    expect(book.cards.map((c) => c.answer)).toEqual(["A卡0", "A卡1", "B卡0", "B卡1"]);
+    expect(new Set(book.cards.map((c) => c.id)).size).toBe(4);
+  });
+
+  it("并本只去真重复：同 id 且内容一字不差才丢，撞车的两张都留", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          notes: {
+            nA: {
+              title: "本A",
+              createdAt: 1,
+              updatedAt: 1,
+              cards: [{ id: "b1", question: "一", answer: "x" }],
+            },
+            nB: {
+              title: "本B",
+              createdAt: 2,
+              updatedAt: 2,
+              cards: [
+                { id: "b1", question: "一", answer: "x" },
+                { id: "b1", question: "二", answer: "y" },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const book = Object.values(db.subjects["s1"]!.notes)[0]!;
+    expect(book.cards.map((c) => c.question)).toEqual(["一", "二"]);
+    expect(book.cards[0]!.id).toBe("b1");
+    expect(book.cards[1]!.id).not.toBe("b1");
   });
 
   it("只有一本时原样通过，重复规范化结果不变", () => {
@@ -686,6 +746,48 @@ describe("normalizeDB 不删字段（给未来留空间）", () => {
       },
     });
     expect(db.subjects["s1"]!.chapters["c1"]!.map.nodes).toHaveLength(1);
+  });
+});
+
+describe("isDBLike", () => {
+  it("正常库与空库都认", () => {
+    expect(isDBLike(emptyDB())).toBe(true);
+    expect(isDBLike({ schemaVersion: 2, subjects: {}, subjectOrder: [] })).toBe(true);
+  });
+
+  it("JSON 合法但结构不是库：字符串 / 数组 / 缺 subjects / subjects 不是对象", () => {
+    expect(isDBLike("junk")).toBe(false);
+    expect(isDBLike(42)).toBe(false);
+    expect(isDBLike([])).toBe(false);
+    expect(isDBLike({})).toBe(false);
+    expect(isDBLike({ subjects: [] })).toBe(false);
+    expect(isDBLike({ subjects: "x" })).toBe(false);
+  });
+
+  it("没有存档时不算库，播种交给调用方", () => {
+    expect(isDBLike(null)).toBe(false);
+    expect(isDBLike(undefined)).toBe(false);
+  });
+});
+
+describe("isFutureVersion", () => {
+  it("当前版本与旧版本都不挡（旧档交给 normalizeDB 补字段）", () => {
+    expect(isFutureVersion(emptyDB())).toBe(false);
+    expect(isFutureVersion({ schemaVersion: 1, subjects: {} })).toBe(false);
+    // 1.x 备份根本没有 schemaVersion
+    expect(isFutureVersion({ subjects: {} })).toBe(false);
+  });
+
+  it("更高版本挡下来：normalizeDB 会把新字段剥光，落盘就打残它", () => {
+    expect(isFutureVersion({ schemaVersion: 3, subjects: {} })).toBe(true);
+    expect(isFutureVersion({ schemaVersion: 99, subjects: { s1: {} } })).toBe(true);
+  });
+
+  it("脏版本号不当作高版本（交给结构判定那条路留底）", () => {
+    expect(isFutureVersion({ schemaVersion: "3", subjects: {} })).toBe(false);
+    expect(isFutureVersion({ schemaVersion: NaN, subjects: {} })).toBe(false);
+    expect(isFutureVersion("junk")).toBe(false);
+    expect(isFutureVersion(null)).toBe(false);
   });
 });
 

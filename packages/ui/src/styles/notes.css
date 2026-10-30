@@ -577,7 +577,8 @@
   white-space: pre-wrap;
 }
 
-.mm-note-empty-actions {
+.mm-note-empty-actions,
+.mm-lib-empty-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s-2);
@@ -675,6 +676,27 @@
 /* 快捷输入条：手机随身记页的常驻随手记入口（桌面用工具栏按钮） */
 .mm-quick-add {
   display: none;
+}
+
+/* 卡库页内筛选行 */
+.mm-lib-search {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0 0 var(--s-3);
+}
+
+.mm-lib-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-small);
+}
+
+.mm-lib-search-count {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  white-space: nowrap;
 }
 
 .mm-note-card-list {
@@ -1425,6 +1447,12 @@
 
   .mm-note-toolbar .mm-btn {
     height: 36px;
+  }
+
+  /* 搜索框跟着这一档的控件高度走：手指点进去不至于比旁边按钮矮一截 */
+  .mm-lib-search-input {
+    height: 36px;
+    font-size: var(--fs-ui);
   }
 
   .mm-note-toolbar-hint {

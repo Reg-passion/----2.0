@@ -13,7 +13,7 @@
  */
 
 import type { MapDoc } from "../model/db.ts";
-import { buildAdjacency } from "./adjacency.ts";
+import { buildAdjacency, type Adjacency } from "./adjacency.ts";
 
 /**
  * 从全量画布数据计算「被折叠藏起来」的节点集合
@@ -92,8 +92,27 @@ export function withCollapsedView(
  * 算法：先算「其它折叠点」藏掉了谁，再从该节点 DFS，只数那些没被别的折叠点藏掉的。
  */
 export function countRevealable(map: MapDoc, nodeId: string): number {
-  const adj = buildAdjacency(map);
+  return revealCountFor(map, buildAdjacency(map), nodeId);
+}
 
+/**
+ * 一次算出所有「收起中」折叠点的 [+N]
+ *
+ * 渲染循环逐张卡调 countRevealable 的话，每张卡都重建一次邻接表 + 拷一遍节点
+ * （#collapseInput 那份），几十张收起的卡就把一趟重绘变成 O(N²)。这里建一次表算完。
+ */
+export function revealCounts(map: MapDoc): Map<string, number> {
+  const out = new Map<string, number>();
+  let adj: Adjacency | null = null;
+  for (const n of map.nodes) {
+    if (!(n.foldable && isCollapsed(n))) continue;
+    if (!adj) adj = buildAdjacency(map);
+    out.set(n.id, revealCountFor(map, adj, n.id));
+  }
+  return out;
+}
+
+function revealCountFor(map: MapDoc, adj: Adjacency, nodeId: string): number {
   // 其它折叠点藏掉的全部节点
   const otherHidden = new Set<string>();
   for (const n of map.nodes) {

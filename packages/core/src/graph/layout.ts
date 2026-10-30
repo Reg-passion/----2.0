@@ -137,10 +137,20 @@ export function estimateNodeWidth(node: Pick<Node, "text" | "side">): number {
   return Math.min(NODE_MAX_W, Math.max(46, Math.round(longest * 14 + 24)));
 }
 
-function sortedByY(map: MapDoc, ids: string[]): string[] {
+/**
+ * 「先 y 后 x」的排卡器：查坐标的表在入口建一次，往下传。
+ *
+ * 排版里每个父节点都要给自己的孩子排一次序，几千张卡时按老写法（每次调用现搭
+ * 两张全量 Map）是 O(N²)——3000 张实测 743ms，其中九成时间在建表上。
+ * 表只在 tidyLayout 运行期间有效：它只读原始坐标，排版结果另走 positions。
+ */
+function makeYOrder(map: MapDoc): (ids: string[]) => string[] {
   const y = new Map(map.nodes.map((n) => [n.id, n.y] as const));
   const x = new Map(map.nodes.map((n) => [n.id, n.x] as const));
-  return ids.slice().sort((a, b) => (y.get(a) ?? 0) - (y.get(b) ?? 0) || (x.get(a) ?? 0) - (x.get(b) ?? 0));
+  return (ids) =>
+    ids
+      .slice()
+      .sort((a, b) => (y.get(a) ?? 0) - (y.get(b) ?? 0) || (x.get(a) ?? 0) - (x.get(b) ?? 0));
 }
 
 /** 从某张卡出发沿父子连线能走到的全部节点（含自己） */
@@ -194,13 +204,15 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
 
   const adj = buildAdjacency(map);
   const byId = adj.byId;
+  const yOrder = makeYOrder(map);
+  const allIds = map.nodes.map((n) => n.id);
   const children = new Map<string, string[]>();
   const claimed = new Set<string>();
 
   const claim = (id: string): void => {
     if (claimed.has(id)) return;
     claimed.add(id);
-    const kids = sortedByY(map, adj.children.get(id) ?? []).filter((kid) => !claimed.has(kid));
+    const kids = yOrder(adj.children.get(id) ?? []).filter((kid) => !claimed.has(kid));
     children.set(id, kids);
     for (const kid of kids) claim(kid);
   };
@@ -215,7 +227,7 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
   let mainRoot: string | null = centerId;
   if (mainRoot == null) {
     let best = 0;
-    for (const n of sortedByY(map, map.nodes.map((x) => x.id))) {
+    for (const n of yOrder(allIds)) {
       if (adj.hasParent.has(n)) continue;
       const size = reachableFrom(adj, n).size;
       if (size > best) {
@@ -296,12 +308,12 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
       placeDown(id, originX, belowY);
       belowY += blockH(id) + rootGap;
     };
-    for (const id of sortedByY(map, map.nodes.map((n) => n.id))) {
+    for (const id of yOrder(allIds)) {
       if (claimed.has(id)) continue;
       if ((adj.parents.get(id) ?? []).some((p) => !claimed.has(p))) continue;
       placeStray(id);
     }
-    for (const id of sortedByY(map, map.nodes.map((n) => n.id))) {
+    for (const id of yOrder(allIds)) {
       if (!claimed.has(id)) placeStray(id);
     }
     return positions;
@@ -479,7 +491,7 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
   // 剩下的独立小树 / 散卡：搬到主图下面一支支排好，别留在四周（旧版「别丢」口径）。
   // 只从每支自己的根往下排：一张卡的爹还在等着排，它就该跟着爹走，
   // 自己当一根的话会跟爹挤在同一列上，还把下面那一截顶得七零八落。
-  const order = sortedByY(map, map.nodes.map((n) => n.id));
+  const order = yOrder(allIds);
   const placeStray = (id: string): void => {
     claim(id);
     place(id, 0, belowY, colsFor([id], 0, originX, 1, false));

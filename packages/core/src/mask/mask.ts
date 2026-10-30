@@ -119,10 +119,13 @@ export function computeMaskMap(state: MaskState, map: MapDoc, centerId: string |
  * 统计遮字进度（多少个已揭示 / 总数）
  *
  * 用于界面上显示「已揭示 3 / 7」。
+ * centerId 由调用方给：渲染那一趟已经算过一次，别再为了一张邻接表走第二遍。
  */
-export function maskProgress(state: MaskState, map: MapDoc): { revealed: number; total: number } {
-  const adj = buildAdjacency(map);
-  const centerId = findCenterId(map);
+export function maskProgress(
+  state: MaskState,
+  map: MapDoc,
+  centerId: string | null = findCenterId(map),
+): { revealed: number; total: number } {
   let total = 0;
   let revealed = 0;
 
@@ -133,7 +136,6 @@ export function maskProgress(state: MaskState, map: MapDoc): { revealed: number;
     if (state.revealed.has(n.id)) revealed++;
   }
 
-  void adj;
   return { revealed, total };
 }
 

@@ -19,7 +19,7 @@
 
 import type { Card, CardType, Note, Subject } from "../../../core/src/model/db.ts";
 import { cardType, notebookOf, noteStats, studyCards } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
+import { countHoles, findHoles, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
 import { alertDialog, confirmDialog } from "../ui/dialogs.ts";
 
@@ -128,18 +128,27 @@ export interface NoteViewCallbacks {
   onBackToHome?: () => void;
   /** 造卡台上点「卡库」：去看这个科目存好的卡 */
   onOpenCards?: () => void;
-  /** 造卡台存一张：main 落进当前科目的卡库 */
-  onSaveCard?: (question: string, answer: string, type: CardType) => void;
+  /** 造卡台存一张：subjectId 是「按下保存那一刻」的科目，动画这 200ms 里换了科也不会串到别科 */
+  onSaveCard?: (question: string, answer: string, type: CardType, subjectId: string) => void;
   /** 快捷输入条回车：main 用 cardFromText 成卡 */
   onQuickAdd?: (text: string) => void;
   onAddCard?: (type: CardType) => void;
-  onRemoveCard?: (cardId: string) => void;
-  onUpdateCard?: (cardId: string, patch: { question?: string; answer?: string }) => void;
-  onSetCardType?: (cardId: string, type: CardType) => void;
-  onToggleStar?: (cardId: string) => void;
-  onMoveCard?: (cardId: string, direction: -1 | 1) => void;
+  /**
+   * 下面这一组都要带 subjectId：卡片改动有 220ms 防抖，落笔时用户可能已经切了科、
+   * 甚至那一科已经没了。让 main 在写库那一刻才去问「当下是哪科」就会把字塞进别的本子里，
+   * 或者干脆塞不进任何本子。
+   */
+  onRemoveCard?: (cardId: string, subjectId: string) => void;
+  onUpdateCard?: (
+    cardId: string,
+    patch: { question?: string; answer?: string },
+    subjectId: string,
+  ) => void;
+  onSetCardType?: (cardId: string, type: CardType, subjectId: string) => void;
+  onToggleStar?: (cardId: string, subjectId: string) => void;
+  onMoveCard?: (cardId: string, direction: -1 | 1, subjectId: string) => void;
   /** 拖拽排序落点：toIndex 是「抽出来之后」的目标下标 */
-  onReorderCard?: (cardId: string, toIndex: number) => void;
+  onReorderCard?: (cardId: string, toIndex: number, subjectId: string) => void;
   onImport?: () => void;
 }
 
@@ -156,6 +165,8 @@ export interface NotesViewFlags {
 interface PendingEdit {
   patch: { question?: string; answer?: string };
   timer: ReturnType<typeof setTimeout> | null;
+  /** 敲下这一下时屏上显示的是哪一科的卡：防抖到点时可能已经换科了 */
+  subjectId: string;
 }
 
 /** 一个支持「划线标记关键词」的编辑框上下文 */
@@ -194,6 +205,8 @@ interface CardDrag {
   /** 每帧滚动的像素数，0 = 不在边缘 */
   edge: number;
   frame: number;
+  /** 摘掉挂在手柄与 document 上的监听、取消逐帧滚动：正常松手和被列表打断都走这一段 */
+  cleanup: () => void;
 }
 
 export class NoteView {
@@ -220,6 +233,8 @@ export class NoteView {
   #sheetWrap: HTMLElement;
   #sheetList: HTMLElement;
   #sheetCount: HTMLElement;
+  /** 弹层没开着时列表不建，数据变了就把这里置真，开弹层那一下再补（见 #renderSubjects） */
+  #sheetStale = true;
   #titleEl: HTMLElement | null = null;
   #metaEl: HTMLElement | null = null;
   #structureKey: string | null = null;
@@ -231,6 +246,12 @@ export class NoteView {
   #markCtx: KeywordArea | null = null;
   #cardDrag: CardDrag | null = null;
   #quickInput: HTMLInputElement | null = null;
+  // 卡库页内筛选：只在视图层存在，不进库、不进结构签名
+  #libQuery = "";
+  #libList: HTMLElement | null = null;
+  #libInput: HTMLInputElement | null = null;
+  #libCount: HTMLElement | null = null;
+  #libTimer: number | null = null;
 
   constructor(opts: NoteViewOptions) {
     this.#cb = opts.callbacks ?? {};
@@ -415,6 +436,11 @@ export class NoteView {
       // 哨兵必须是 null 而不是 ""：0 张卡的卡库 signature() 就是 ""，
       // 两边相等会跳过重绘，屏上留下上一科的卡，打字全丢进不存在的卡 id 里
       this.#structureKey = null;
+      // 筛选是「这一科里」的事：换科还留着旧关键词，手机上又只有一个被 CSS 藏掉的
+      // 清筛按钮，看起来就像卡库被清空了
+      if (this.#libTimer !== null) clearTimeout(this.#libTimer);
+      this.#libTimer = null;
+      this.#libQuery = "";
     }
 
     if (flags.home !== this.#home) {
@@ -445,6 +471,8 @@ export class NoteView {
       this.#renderContent();
     } else {
       this.#updateHead();
+      // 列表不重建的那条路：文本还是要跟着库走，否则撤销之后屏上留着旧字
+      if (book) this.#syncFields(book);
     }
   }
 
@@ -465,10 +493,14 @@ export class NoteView {
     return subject ? notebookOf(subject) : null;
   }
 
+  /**
+   * 卡库列表的「结构指纹」：只有真需要重排列表的变化才算变了——
+   * 卡的顺序（id 序列）和类型（决定行里有哪些输入框）。
+   * 星标不进这里：它为一张钮拆掉整个列表不值得（滚动位置、光标全丢），
+   * 点星时自己改按钮，页头统计走 #updateHead()。
+   */
   #signature(note: Note): string {
-    return note.cards
-      .map((card) => `${card.id}:${cardType(card)}:${card.star ? 1 : 0}`)
-      .join("|");
+    return note.cards.map((card) => `${card.id}:${cardType(card)}`).join("|");
   }
 
   #metaText(note: Note): string {
@@ -723,6 +755,8 @@ export class NoteView {
    */
   #commitDeck(dir: -1 | 0 | 1): void {
     if (this.#deckBusy) return;
+    const sid = this.#currentSid;
+    if (!sid) return;
     const { question, answer } = this.#readDeckFields();
     if (!question && !answer) return;
     this.#deckBusy = true;
@@ -735,9 +769,10 @@ export class NoteView {
       card.classList.add(dir === 0 ? "out-up" : dir < 0 ? "out-left" : "out-right");
     }
 
+    // 科目认这一刻的：动画期间用户可能已经点了别的科，落卡不能跟着跑
     window.setTimeout(() => {
       this.#deckSaved = true;
-      this.#cb.onSaveCard?.(question, answer, this.#deckMode);
+      this.#cb.onSaveCard?.(question, answer, this.#deckMode, sid);
       // onSaveCard 会触发主应用同步 → setSubjects → 重建造卡台。
       // 万一调用方没刷，这里兜底清场，别让旧内容赖在屏上
       if (this.#deckSaved) {
@@ -807,6 +842,8 @@ export class NoteView {
   #openSubjectSheet(): void {
     if (!this.#sheetWrap.hidden) return;
     this.#sheetWrap.hidden = false;
+    // 列表平时不建（见 #renderSubjects）：打开这一下才补上当前科目和卡数
+    if (this.#sheetStale) this.#renderSubjects();
     requestAnimationFrame(() => this.#sheetWrap.classList.add("open"));
   }
 
@@ -825,6 +862,13 @@ export class NoteView {
 
   #renderSubjects(): void {
     this.#sheetCount.textContent = String(this.#subjects.length);
+    // 弹层没开着就不建：这函数是每趟渲染（改一张卡、切一次页签）都会跑到的，
+    // 而科目列表只有在用户点「换科目」时才看得见。开弹层时补一次（见 #openSubjectSheet）。
+    if (this.#sheetWrap.hidden) {
+      this.#sheetStale = true;
+      return;
+    }
+    this.#sheetStale = false;
     const list = this.#sheetList;
     list.innerHTML = "";
 
@@ -885,10 +929,18 @@ export class NoteView {
 
   #renderContent(): void {
     this.#hideMarkFloat();
+    // 整块内容要换成新的：手上那场拖拽的监听和自动滚动先收掉，别留下挂死的 #cardDrag
+    this.#abortDrag();
     this.#content.innerHTML = "";
     this.#titleEl = null;
     this.#metaEl = null;
     this.#quickInput = null;
+    // 列表容器要被换成新的了：旧引用一律作废，防抖里那条待渲染的定时器也不能再动它
+    if (this.#libTimer !== null) clearTimeout(this.#libTimer);
+    this.#libTimer = null;
+    this.#libList = null;
+    this.#libInput = null;
+    this.#libCount = null;
 
     const subject = this.#currentSubject();
     const book = this.#notebook();
@@ -981,6 +1033,41 @@ export class NoteView {
     row.append(b1, b2, b3);
     empty.append(text, row);
     this.#content.append(head, empty, this.#quickAddBar());
+  }
+
+  /**
+   * 结构没变、文本却可能被外面换过（撤销/重做把整块库盖回来、粘贴导入）时，
+   * 列表不会重建 —— 屏上就留着上一次打的字，库里已经是旧值，两边各说各话。
+   * 这里按库里的值把输入框补回去。压着还没回写的那张卡跳过：
+   * 它正等着 220ms 定时器把用户手里的字交给主应用，盖回去等于吞字。
+   */
+  #syncFields(note: Note): void {
+    // 一次遍历把行按卡号归堆：几百张卡的库每敲一次字都全子树查两遍的话，手就顿住了
+    const rowEls = this.#content.querySelectorAll<HTMLElement>(".mm-note-card");
+    if (rowEls.length === 0) return;
+    const rows = new Map<string, HTMLElement>();
+    for (const row of rowEls) {
+      if (row.dataset.cardId) rows.set(row.dataset.cardId, row);
+    }
+    for (const card of note.cards) {
+      if (this.#pending.has(card.id)) continue;
+      const row = rows.get(card.id);
+      if (!row) continue;
+      for (const field of ["question", "answer"] as const) {
+        const el = row.querySelector(`[data-field="${field}"]`);
+        if (!(el instanceof HTMLTextAreaElement) && !(el instanceof HTMLInputElement)) continue;
+        if (el.value === card[field]) continue;
+        el.value = card[field];
+        const area = el instanceof HTMLTextAreaElement ? this.#kwAreas.get(el) : undefined;
+        if (area) {
+          area.sync();
+          area.refresh();
+        } else if (field === "answer") {
+          const countEl = row.querySelector(".mm-cloze-count");
+          if (countEl) countEl.textContent = `${countHoles(el.value)} 处挖空`;
+        }
+      }
+    }
   }
 
   #updateHead(): void {
@@ -1088,47 +1175,137 @@ export class NoteView {
 
     const list = document.createElement("div");
     list.className = "mm-note-card-list";
+    this.#libList = list;
 
-    if (book.cards.length === 0) {
+    // 快捷输入条：手机端常驻（桌面 CSS 藏掉），回车成卡
+    this.#content.append(head, toolbar, this.#libSearchRow(), list, this.#quickAddBar());
+    this.#renderList(book);
+    // 卡片刚插进文档才有布局；第一帧补一次同步，显示层才能让出滚动条的宽度
+    this.#syncKeywordOverlays();
+  }
+
+  /**
+   * 卡库页内的筛选行：只管这一科的列表，搜的是「屏上看得见的字」。
+   * 状态停在视图里（#libQuery），重绘卡库时带着它一起复原。
+   */
+  #libSearchRow(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "mm-lib-search";
+
+    const input = document.createElement("input");
+    input.type = "search";
+    input.className = "mm-input mm-lib-search-input";
+    input.placeholder = "搜问题或答案…";
+    input.spellcheck = false;
+    input.value = this.#libQuery;
+    input.setAttribute("aria-label", "在这一科的卡库里搜问题或答案");
+
+    const count = document.createElement("span");
+    count.className = "mm-lib-search-count";
+
+    // 输入框自己带 ×（type=search），清空走同一条路：值一变就重排列表
+    input.addEventListener("input", () => {
+      const raw = input.value;
+      if (this.#libTimer !== null) clearTimeout(this.#libTimer);
+      // 一行卡要重建两张带划线层的 textarea，几百张时逐字重排会把手绊住
+      this.#libTimer = window.setTimeout(() => {
+        this.#libTimer = null;
+        this.#setQuery(raw);
+      }, 160);
+    });
+
+    this.#libInput = input;
+    this.#libCount = count;
+    row.append(input, count);
+    return row;
+  }
+
+  #setQuery(raw: string): void {
+    const q = raw.trim().toLowerCase();
+    if (q === this.#libQuery) return;
+    this.#libQuery = q;
+    const book = this.#notebook();
+    if (book) this.#renderList(book);
+  }
+
+  /** 去掉（）【】只留字面：搜「赎买」要能命中「用（赎买）的方法」，也要能命中【赎买】 */
+  #plain(text: string): string {
+    return toPlainText(text).replace(/[【】]/g, "").toLowerCase();
+  }
+
+  #matchesQuery(card: Card): boolean {
+    if (!this.#libQuery) return true;
+    return `${this.#plain(card.question)}\n${this.#plain(card.answer)}`.includes(this.#libQuery);
+  }
+
+  /** 只换列表容器里的行：搜索行不动，敲到一半的字和光标才不会被吞掉 */
+  #renderList(book: Note): void {
+    const list = this.#libList;
+    if (!list) return;
+    // 正要重建这一批行，手上那场拖拽就已经是孤儿了：先把监听和自动滚动收掉
+    this.#abortDrag();
+    this.#hideMarkFloat();
+    const total = book.cards.length;
+    const shown = book.cards
+      .map((card, index) => ({ card, index }))
+      .filter((entry) => this.#matchesQuery(entry.card));
+
+    if (this.#libCount) {
+      this.#libCount.textContent = this.#libQuery
+        ? `${shown.length} / ${total} 张`
+        : total > 0
+          ? `${total} 张`
+          : "";
+    }
+
+    if (shown.length === 0) {
       const empty = document.createElement("div");
       empty.className = "mm-note-empty-state";
       const text = document.createElement("div");
       text.className = "mm-note-empty-text";
-      text.textContent = "卡库空了。\n回造卡台补几张，回来接着背。";
-      const row = document.createElement("div");
-      row.className = "mm-note-empty-actions";
-
-      const b1 = document.createElement("button");
-      b1.className = "mm-btn primary";
-      b1.textContent = "＋ 问答卡";
-      b1.addEventListener("click", () => this.#addCard("basic"));
-
-      const b2 = document.createElement("button");
-      b2.className = "mm-btn";
-      b2.textContent = "＋ 挖空卡";
-      b2.addEventListener("click", () => this.#addCard("cloze"));
-
-      const b3 = document.createElement("button");
-      b3.className = "mm-btn";
-      b3.textContent = "⇪ 粘贴导入";
-      b3.addEventListener("click", () => {
-        this.flush();
-        this.#cb.onImport?.();
-      });
-
-      row.append(b1, b2, b3);
-      empty.append(text, row);
-      list.append(empty);
-    } else {
-      book.cards.forEach((card, i) => {
-        list.append(this.#renderCardRow(card, i, book.cards.length));
-      });
+      const actions = document.createElement("div");
+      // 制卡那几个按钮手机上要藏（卡库不承担制卡），清筛那颗不能跟着一起藏：
+      // 筛到 0 张时它是唯一的出口，所以两种空态分两个容器类
+      actions.className = total === 0 ? "mm-note-empty-actions" : "mm-lib-empty-actions";
+      if (total === 0) {
+        text.textContent = "卡库空了。\n回造卡台补几张，回来接着背。";
+        const b1 = this.#emptyAddButton("＋ 问答卡", "basic");
+        const b2 = this.#emptyAddButton("＋ 挖空卡", "cloze");
+        const b3 = document.createElement("button");
+        b3.className = "mm-btn";
+        b3.textContent = "⇪ 粘贴导入";
+        b3.addEventListener("click", () => {
+          this.flush();
+          this.#cb.onImport?.();
+        });
+        actions.append(b1, b2, b3);
+      } else {
+        text.textContent = `这一科里没有含「${this.#libQuery}」的卡。`;
+        const clear = document.createElement("button");
+        clear.className = "mm-btn primary";
+        clear.textContent = "清掉筛选";
+        clear.addEventListener("click", () => {
+          if (this.#libInput) this.#libInput.value = "";
+          this.#setQuery("");
+          this.#libInput?.focus();
+        });
+        actions.append(clear);
+      }
+      empty.append(text, actions);
+      list.replaceChildren(empty);
+      return;
     }
 
-    // 快捷输入条：手机端常驻（桌面 CSS 藏掉），回车成卡
-    this.#content.append(head, toolbar, list, this.#quickAddBar());
-    // 卡片刚插进文档才有布局；第一帧补一次同步，显示层才能让出滚动条的宽度
-    this.#syncKeywordOverlays();
+    // 序号和上移下移都用「库里第几张」的真下标：筛着的行号不是行号
+    list.replaceChildren(...shown.map((entry) => this.#renderCardRow(entry.card, entry.index, total)));
+  }
+
+  #emptyAddButton(label: string, type: CardType): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.className = "mm-btn primary";
+    btn.textContent = label;
+    btn.addEventListener("click", () => this.#addCard(type));
+    return btn;
   }
 
   #quickAddBar(): HTMLElement {
@@ -1169,6 +1346,11 @@ export class NoteView {
 
   #addCard(type: CardType): void {
     this.flush();
+    // 新卡是空的，多半不在这几条命中里：与其把光标塞进别人的卡里，不如先把筛掉的那层掀开
+    if (this.#libQuery) {
+      this.#libQuery = "";
+      if (this.#libInput) this.#libInput.value = "";
+    }
     this.#cb.onAddCard?.(type);
     // 等主应用同步、重渲染后，把光标放到新卡第一个输入框
     setTimeout(() => {
@@ -1215,7 +1397,7 @@ export class NoteView {
     typeSel.value = type;
     typeSel.addEventListener("change", () => {
       this.#flushCard(card.id);
-      this.#cb.onSetCardType?.(card.id, typeSel.value as CardType);
+      this.#cb.onSetCardType?.(card.id, typeSel.value as CardType, this.#owningSid());
     });
 
     const spacer = document.createElement("span");
@@ -1227,7 +1409,12 @@ export class NoteView {
     starBtn.title = card.star ? "取消星标" : "加星（可只看星标背诵）";
     starBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      this.#cb.onToggleStar?.(card.id);
+      // 星标不进 signature，列表不会重渲染：这颗钮自己翻面，页头「N 星标」由 #updateHead() 补
+      const on = !starBtn.classList.contains("star");
+      starBtn.classList.toggle("star", on);
+      starBtn.textContent = on ? "★" : "☆";
+      starBtn.title = on ? "取消星标" : "加星（可只看星标背诵）";
+      this.#cb.onToggleStar?.(card.id, this.#owningSid());
     });
 
     const upBtn = document.createElement("button");
@@ -1237,7 +1424,7 @@ export class NoteView {
     upBtn.disabled = index === 0;
     upBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      this.#cb.onMoveCard?.(card.id, -1);
+      this.#cb.onMoveCard?.(card.id, -1, this.#owningSid());
     });
 
     const downBtn = document.createElement("button");
@@ -1247,7 +1434,7 @@ export class NoteView {
     downBtn.disabled = index === total - 1;
     downBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      this.#cb.onMoveCard?.(card.id, 1);
+      this.#cb.onMoveCard?.(card.id, 1, this.#owningSid());
     });
 
     const delBtn = document.createElement("button");
@@ -1263,7 +1450,7 @@ export class NoteView {
       });
       if (!ok) return;
       this.#dropPending(card.id);
-      this.#cb.onRemoveCard?.(card.id);
+      this.#cb.onRemoveCard?.(card.id, this.#owningSid());
     });
 
     head.append(grip, num, typeSel, spacer, starBtn, upBtn, downBtn, delBtn);
@@ -1409,6 +1596,33 @@ export class NoteView {
     );
   }
 
+  /** 这张卡在库里的第几张（屏上只有筛出来那几行时，DOM 行号不等于库下标） */
+  /** 这张卡属于哪一科：回调要带上，别让 main 在写库那一刻回头去猜「当下是哪科」 */
+  #owningSid(): string {
+    return this.#currentSid ?? "";
+  }
+
+  #realIndexOf(cardId: string): number {
+    return this.#notebook()?.cards.findIndex((c) => c.id === cardId) ?? -1;
+  }
+
+  /**
+   * 拖完之后的落位下标：屏上的行号不是库里的行号。
+   * 排在最前就抢「下面那张」的位置，否则接在「上面那张」后面——
+   * 直接给 0 会把卡插到整库顶上，越过背后没露面那几张。
+   * 没筛选时两种算法都和原来的 DOM 行号逐字相等。
+   */
+  #dropIndexOf(list: HTMLElement, row: HTMLElement): number {
+    const cards = this.#notebook()?.cards ?? [];
+    const rows = this.#cardRows(list);
+    const pos = rows.indexOf(row);
+    const anchorRow = pos <= 0 ? rows[1] : rows[pos - 1];
+    const anchor = cards.findIndex((c) => c.id === anchorRow?.dataset.cardId);
+    // 只剩这一行可见：没有参照物，原地不动
+    if (anchor < 0) return this.#realIndexOf(row.dataset.cardId ?? "");
+    return pos <= 0 ? anchor : anchor + 1;
+  }
+
   #startCardDrag(e: PointerEvent, cardId: string, row: HTMLElement): void {
     if (this.#cardDrag || !e.isPrimary) return;
     const list = row.parentElement;
@@ -1432,10 +1646,20 @@ export class NoteView {
       row,
       list,
       originalNext: row.nextElementSibling,
-      startIndex: this.#cardRows(list).indexOf(row),
+      startIndex: this.#realIndexOf(cardId),
       lastY: e.clientY,
       edge: 0,
       frame: 0,
+      cleanup: () => {
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onUp);
+        handle.removeEventListener("pointercancel", onCancel);
+        document.removeEventListener("keydown", onKey, true);
+        if (drag.frame) cancelAnimationFrame(drag.frame);
+        drag.frame = 0;
+        row.classList.remove("dragging");
+        list.classList.remove("drag-active");
+      },
     };
     this.#cardDrag = drag;
     row.classList.add("dragging");
@@ -1457,27 +1681,36 @@ export class NoteView {
     const onCancel = (): void => finish(false);
 
     const finish = (commit: boolean): void => {
-      handle.removeEventListener("pointermove", onMove);
-      handle.removeEventListener("pointerup", onUp);
-      handle.removeEventListener("pointercancel", onCancel);
-      document.removeEventListener("keydown", onKey, true);
-      if (drag.frame) cancelAnimationFrame(drag.frame);
-      row.classList.remove("dragging");
-      list.classList.remove("drag-active");
+      drag.cleanup();
       this.#cardDrag = null;
 
       if (!commit) {
+        // 列表已经被换成一批新行时，originalNext 早不在 list 里了，硬插会抛 NotFoundError
+        if (row.parentElement !== list || drag.originalNext?.parentElement !== list) return;
         list.insertBefore(row, drag.originalNext);
         return;
       }
-      const index = this.#cardRows(list).indexOf(row);
-      if (index !== drag.startIndex) this.#cb.onReorderCard?.(drag.cardId, index);
+      const index = this.#dropIndexOf(list, row);
+      if (index !== drag.startIndex) this.#cb.onReorderCard?.(drag.cardId, index, this.#owningSid());
     };
 
     handle.addEventListener("pointermove", onMove);
     handle.addEventListener("pointerup", onUp);
     handle.addEventListener("pointercancel", onCancel);
     document.addEventListener("keydown", onKey, true);
+  }
+
+  /**
+   * 列表被重建（搜索防抖到点、加卡清筛）时，正在拖的那一行连同手柄一起离开 DOM：
+   * 指针捕获失效，pointerup 永远不会再来，finish 也就永远不跑。不主动收场的代价是
+   * #cardDrag 一直挂着挡死之后每一次拖拽，而贴在边缘起动的逐帧自动滚动会拿着冻住的
+   * edge 一路自己滚下去。原位不动，交给下一次重绘出来的行。
+   */
+  #abortDrag(): void {
+    const drag = this.#cardDrag;
+    if (!drag) return;
+    drag.cleanup();
+    this.#cardDrag = null;
   }
 
   /** 指针贴近内容区上下边缘时每帧滚动列表：长列表要能把卡拖到屏幕外去的位置 */
@@ -1497,6 +1730,11 @@ export class NoteView {
       const d = this.#cardDrag;
       if (!d || d.edge === 0) {
         if (d) d.frame = 0;
+        return;
+      }
+      // 行被重绘换掉了：onMove 再也收不到，edge 会冻在这儿这个非零值，不收场就一路自己滚
+      if (!d.row.isConnected) {
+        this.#abortDrag();
         return;
       }
       this.#content.scrollTop += d.edge;
@@ -1535,6 +1773,7 @@ export class NoteView {
   #textArea(card: Card, field: "question" | "answer", rows: number, placeholder: string): HTMLTextAreaElement {
     const ta = document.createElement("textarea");
     ta.className = `mm-field-input ${field}`;
+    ta.dataset.field = field;
     ta.rows = rows;
     ta.value = card[field];
     ta.placeholder = placeholder;
@@ -1552,6 +1791,7 @@ export class NoteView {
     const input = document.createElement("input");
     input.type = "text";
     input.className = "mm-field-input";
+    input.dataset.field = field;
     input.value = card[field];
     input.placeholder = placeholder;
     input.addEventListener("input", () => this.#queueUpdate(card.id, { [field]: input.value }));
@@ -1581,20 +1821,37 @@ export class NoteView {
 
     const ta = document.createElement("textarea");
     ta.className = `mm-field-input ${field} mm-kw-input`;
+    ta.dataset.field = field;
     ta.rows = rows;
     ta.value = card[field];
     ta.placeholder = placeholder;
 
-    const sync = (): void => {
-      display.innerHTML = keywordMarkup(ta.value);
-      display.scrollTop = ta.scrollTop;
-      display.scrollLeft = ta.scrollLeft;
+    // 显示层的正文要跟字立刻变（它就是用户看见的那行字），但「让出滚动条宽度」
+    // 要读布局：放到下一帧合一次，别让每一下敲字都同步拉一次重排（老机型打字发黏）
+    let insetRight = "";
+    let geoQueued = false;
+    const syncGeometry = (): void => {
+      geoQueued = false;
       const cs = getComputedStyle(ta);
       const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
       const borderRight = parseFloat(cs.borderRightWidth) || 0;
       // 出现纵向滚动条后正文变窄，显示层也要让出同样的宽度，否则折行错位
       const gutter = Math.max(0, ta.offsetWidth - ta.clientWidth - borderLeft - borderRight);
-      display.style.right = `${borderRight + gutter}px`;
+      const right = `${borderRight + gutter}px`;
+      if (right !== insetRight) {
+        insetRight = right;
+        display.style.right = right;
+      }
+    };
+
+    const sync = (): void => {
+      display.innerHTML = keywordMarkup(ta.value);
+      display.scrollTop = ta.scrollTop;
+      display.scrollLeft = ta.scrollLeft;
+      if (!geoQueued) {
+        geoQueued = true;
+        requestAnimationFrame(syncGeometry);
+      }
     };
 
     this.#kwAreas.set(ta, { ta, cardId: card.id, field, refresh, sync });
@@ -1701,7 +1958,7 @@ export class NoteView {
   #queueUpdate(cardId: string, patch: { question?: string; answer?: string }): void {
     let item = this.#pending.get(cardId);
     if (!item) {
-      item = { patch: {}, timer: null };
+      item = { patch: {}, timer: null, subjectId: this.#owningSid() };
       this.#pending.set(cardId, item);
     }
     Object.assign(item.patch, patch);
@@ -1715,7 +1972,7 @@ export class NoteView {
     if (item.timer) clearTimeout(item.timer);
     this.#pending.delete(cardId);
     if (Object.keys(item.patch).length === 0) return;
-    this.#cb.onUpdateCard?.(cardId, item.patch);
+    this.#cb.onUpdateCard?.(cardId, item.patch, item.subjectId);
   }
 
   #flushAll(): void {
@@ -1853,7 +2110,7 @@ export class NoteView {
     starBtn.className = "mm-btn mm-btn-sm" + (card.star ? " on" : "");
     starBtn.textContent = card.star ? "★ 已加星" : "☆ 加星";
     starBtn.addEventListener("click", () => {
-      this.#cb.onToggleStar?.(card.id);
+      this.#cb.onToggleStar?.(card.id, this.#owningSid());
       starBtn.classList.toggle("on");
       const on = starBtn.classList.contains("on");
       starBtn.textContent = on ? "★ 已加星" : "☆ 加星";
@@ -2085,9 +2342,7 @@ export class NoteView {
 
       const span = document.createElement("span");
       span.className = "mm-cloze" + (revealed ? " revealed" : "") + (!hole.answer ? " blank" : "");
-      span.textContent = revealed
-        ? hole.raw
-        : "（" + "▢".repeat(Math.min(Math.max(hole.answer.length, 2), 8)) + "）";
+      span.textContent = revealed ? hole.raw : maskHole(hole.answer);
       span.title = revealed ? (opts.interactive ? "点击遮住" : "已揭示") : "点击揭示";
 
       if (opts.interactive) {
@@ -2345,6 +2600,12 @@ export class NoteView {
   }
 
   #onKeyDown(e: KeyboardEvent): void {
+    // 科目弹层盖在最上面：Esc 先收它，别一路顺手把背诵也退了（它只有点遮罩这一条关法）
+    if (e.key === "Escape" && !this.#sheetWrap.hidden) {
+      e.preventDefault();
+      this.#closeSubjectSheet();
+      return;
+    }
     const s = this.#study;
     if (!s) return;
     if (this.pane.style.display === "none") return;

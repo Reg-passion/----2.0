@@ -19,6 +19,9 @@
  *   - 过长的段落（> 300 字）按句号再切，避免一个块大得没法背
  */
 
+/** 挖空判据和渲染共用同一套（超长的（……）不算挖空），别在这儿另写一份正则 */
+import { countHoles } from "../cloze/parse.ts";
+
 /** 一段原文切出来的一个块 */
 export interface ParsedBlock {
   text: string;
@@ -47,12 +50,6 @@ function isHeadingLine(line: string): boolean {
   // 有逗号说明是句子片段，不是标题
   if (/[，,]/.test(t)) return false;
   return true;
-}
-
-/** 从文本里数挖空个数 */
-function countHolesIn(text: string): number {
-  const m = text.match(/（[^（）]*）/g);
-  return m ? m.length : 0;
 }
 
 /**
@@ -119,7 +116,7 @@ export function parsePastedText(raw: string): ParsedBlock[] {
         blocks.push({
           text: line,
           isHeading: true,
-          holeCount: countHolesIn(line),
+          holeCount: countHoles(line),
         });
         continue;
       }
@@ -138,7 +135,7 @@ export function parsePastedText(raw: string): ParsedBlock[] {
 /** 从单行生成块 */
 function makeBlocksFromLine(line: string): ParsedBlock[] {
   if (isHeadingLine(line)) {
-    return [{ text: line, isHeading: true, holeCount: countHolesIn(line) }];
+    return [{ text: line, isHeading: true, holeCount: countHoles(line) }];
   }
   return makeBlocksFromText(line);
 }
@@ -151,7 +148,7 @@ function makeBlocksFromText(text: string): ParsedBlock[] {
     return {
       text: trimmed,
       isHeading: isHeadingLine(trimmed),
-      holeCount: countHolesIn(trimmed),
+      holeCount: countHoles(trimmed),
     };
   });
 }

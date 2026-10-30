@@ -78,7 +78,11 @@ export class ContextMenu {
 
     // 点别处关闭
     setTimeout(() => {
-      window.addEventListener("mousedown", this.#onOutside, { once: true });
+      // 这一帧里已经被关掉或换成别的菜单了：别再往窗口上挂一套没人收的监听
+      if (this.#el !== el) return;
+      // 别用 once：按在菜单自己的分隔线/空白上时 #onOutside 只「不关」而不注销，
+      // 挂了 once 就等于这一次按完之后再点外面也关不掉了。
+      window.addEventListener("mousedown", this.#onOutside);
       // 触屏上长按弹出的菜单没有 mousedown 路径，补一条 touchstart
       window.addEventListener("touchstart", this.#onOutside, { passive: true });
       window.addEventListener("keydown", this.#onEsc);

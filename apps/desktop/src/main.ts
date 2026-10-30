@@ -38,6 +38,8 @@ import {
 import {
   collectExportCollapsed,
   collectLegacyCollapsed,
+  isDBLike,
+  isFutureVersion,
   normalizeDB,
   normalizeSettings,
 } from "../../../packages/core/src/model/normalize.ts";
@@ -46,7 +48,8 @@ import {
   countsLine,
   exportFileName,
   makePreImportSnapshot,
-  parsePreImportSnapshot,
+  parsePreImportSnapshots,
+  pushPreImportSnapshot,
   serializeExport,
   snapshotTimeLabel,
   type PreImportSnapshot,
@@ -58,6 +61,7 @@ import {
   createDebouncedSaver,
   loadJSON,
   saveJSON,
+  saveJSONMeasured,
   type StorageLike,
 } from "../../../packages/core/src/store/persist.ts";
 import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
@@ -337,14 +341,75 @@ function demoDB(): DB {
   return db;
 }
 
+// ─────────────────────────── 撤销栈上限 ───────────────────────────
+
+/** 最多记几步（一步 = 一份整库快照） */
+const UNDO_STEPS = 80;
+/** 快照合计的字节预算：库大到一定程度就先到预算，宁可少退几步也别把内存吃满 */
+const UNDO_BUDGET_BYTES = 24 * 1024 * 1024;
+
+// ─────────────────────────── 导入上限 ───────────────────────────
+
+/**
+ * 备份文件的大小闸（32MB ≈ 一千两百年节点的库还要多两百倍）
+ *
+ * 挑文件这一步在安卓上是系统选择器，accept 拦不住人从「微信文件」里选中视频或 PDF；
+ * 整份读进内存再 JSON.parse， WebView 会直接冻死在那一下，看起来像应用崩了。
+ */
+const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
+
 // ─────────────────────────── 启动 ───────────────────────────
 
 function boot(): void {
-  const storage = getStorage();
+  // 启动提示先攒着：下面的骨架重建会 document.body.innerHTML = ""，早期弹的框会被一起抹掉
+  const startupAlerts: Array<{ message: string; title: string }> = [];
+  const queueAlert = (message: string, title: string): void => {
+    startupAlerts.push({ message, title });
+  };
+
+  const { storage, durable } = getStorage();
+  if (!durable) {
+    queueAlert(
+      "这个窗口不让用本地存储，本次改动关掉页面就没了。请换普通窗口打开，或清理浏览器的存储空间。",
+      "改动无法保存",
+    );
+  }
 
   const loaded = loadJSON<unknown>(storage, KEYS.db);
-  if (!loaded.ok && loaded.error) void alertDialog(loaded.error, "存档读不出来");
-  const initialDB: DB = loaded.value ? normalizeDB(loaded.value) : demoDB();
+  if (!loaded.ok && loaded.error) queueAlert(loaded.error, "存档读不出来");
+
+  /** 认不出的存档：先留底、再提示，最后才退回示例库（当空库直接落盘会把原字节覆盖掉） */
+  const stashUnreadable = (why: string): DB => {
+    const backupKey = `${KEYS.db}.broken-${Date.now()}`;
+    try {
+      const raw = storage.getItem(KEYS.db);
+      // 留底只留最近一份：同一份坏档每次启动复制一遍，堆到配额见底就真救不回了
+      for (const k of storage.keys?.() ?? []) {
+        if (k.startsWith(`${KEYS.db}.broken-`)) storage.removeItem(k);
+      }
+      if (raw != null) storage.setItem(backupKey, raw);
+      queueAlert(
+        `${why}，原始数据已留底到 ${backupKey}。先别导入新数据，回电脑端重新导出一份备份。`,
+        "存档读不出来",
+      );
+    } catch {
+      queueAlert(`${why}，且留底也写不进去（存储空间不足？）。先别导入新数据。`, "存档读不出来");
+    }
+    return demoDB();
+  };
+
+  let initialDB: DB;
+  if (loaded.value == null) {
+    initialDB = demoDB();
+  } else if (isFutureVersion(loaded.value)) {
+    // 比当前 app 更高版本的存档：normalizeDB 会把新字段剥光、第一次落盘就打残它
+    initialDB = stashUnreadable("这份存档来自更高版本的应用，当前版本打不开");
+  } else if (isDBLike(loaded.value)) {
+    initialDB = normalizeDB(loaded.value);
+  } else {
+    // JSON 能解析、结构却认不出来
+    initialDB = stashUnreadable("存档结构认不出来");
+  }
 
   const loadedView = loadJSON<Partial<ViewState>>(storage, KEYS.view);
   const initialView: ViewState = {
@@ -367,15 +432,40 @@ function boot(): void {
   const initialSettings = normalizeSettings(loadJSON<unknown>(storage, KEYS.settings).value);
   const settingsStore = createStore<Settings>(initialSettings);
 
+  let saveFailureNotified = false;
+  let saveFailed = false;
+  /** 最近一次「界面上某一步没做成」的原因；手机上没有控制台，只能留在顶栏 */
+  let lastError: string | null = null;
+  /** 最近一次没被接住的异常原文，点开徽标才看 */
+  let lastErrorDetail = "";
+  /** 最近一次落盘量到的整库字节数：撤销栈的内存预算按它估 */
+  let dbBytes = 0;
   const saver = createDebouncedSaver(() => {
-    saveJSON(storage, KEYS.db, dbStore.get());
-    saveJSON(storage, KEYS.view, viewStore.get());
-    saveJSON(storage, KEYS.settings, settingsStore.get());
+    try {
+      dbBytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
+      saveJSON(storage, KEYS.view, viewStore.get());
+      saveJSON(storage, KEYS.settings, settingsStore.get());
+      saveFailed = false;
+    } catch (e) {
+      // 重试交给 saver；弹窗只在头一次打断用户，之后由顶栏那颗常驻徽标继续提示
+      if (!saveFailureNotified) {
+        saveFailureNotified = true;
+        void alertDialog(
+          "改动没能写进本机存储（空间可能满了）。先别关页面，导出一份备份或清理空间。",
+          "保存失败",
+        );
+      }
+      saveFailed = true;
+      throw e;
+    } finally {
+      // doSave 要在本趟返回后才把 dirty 清掉，所以这一画排到微任务里
+      queueMicrotask(paintSaveState);
+    }
   }, 400);
 
   // ── 撤销 / 重做（内容级快照；逐字符改卡不进历史，批量导入进） ──
-  const undoStack: DB[] = [];
-  const redoStack: DB[] = [];
+  const undoStack: HistoryStep[] = [];
+  const redoStack: HistoryStep[] = [];
 
   // ── 当前定位 ──
   function subjectNow(db: DB = dbStore.get()): Subject | null {
@@ -406,6 +496,20 @@ function boot(): void {
   /** 当前科目的卡库（每科恰好一本；没记过 = null） */
   function currentNote(db: DB = dbStore.get()): Note | null {
     const subject = subjectNow(db);
+    return subject ? notebookOf(subject) : null;
+  }
+
+  /**
+   * 卡所属那一科的卡库。卡片改动有 220ms 防抖，落笔时用户可能已经换科，
+   * 所以由 NoteView 把「敲下这一下时显示的是哪一科」一起带过来，按 id 定位；
+   * 这里绝不能用 subjectNow()——那等于赌「这 220ms 里没人动过选择」。
+   */
+  function subjectOf(sid: string, db: DB = dbStore.get()): Subject | null {
+    return db.subjects[sid] ?? null;
+  }
+
+  function noteOf(sid: string, db: DB = dbStore.get()): Note | null {
+    const subject = db.subjects[sid];
     return subject ? notebookOf(subject) : null;
   }
 
@@ -507,6 +611,60 @@ function boot(): void {
   const crumbPath = document.createElement("span");
   const crumbLeaf = document.createElement("strong");
   crumb.append(crumbPath, crumbLeaf);
+
+  // 故障徽标：平时不出现，只有存不住 / 没得存 / 界面抛错时才常驻
+  const saveState = document.createElement("span");
+  saveState.className = "mm-save-state";
+  saveState.hidden = true;
+
+  /**
+   * 顶栏那颗徽标：平时不出现，只有「用户该知道但没人管」的故障才常驻
+   *
+   * 配额满之后要一直留着证据，而不是开头弹一次就安静下来——
+   * 否则用户会带着几十分钟的改动关页面，还以为都存住了。
+   * 「未落盘」那半截不显示：防抖只有 400ms，跟着每次敲字闪一下只会让顶栏发抖，
+   * 真正要盯的是写失败。
+   *
+   * 三档按紧急程度排：
+   *  - 存不进去 —— 写了但写失败（改动还在内存里）
+   *  - 没在存 —— 这个窗口根本不让用本地存储，写一定「成功」，所以永远等不到写失败
+   *  - 出错了 —— 抛到顶层没人接的异常。界面有一半没画对，而安卓 WebView 里没有控制台，
+   *    静默失败在用户眼里就是「点了没反应」，他会一遍一遍按下去
+   */
+  function paintSaveState(): void {
+    const label = saveFailed ? "存不进去" : !durable ? "没在存" : lastError ? "出错了" : "";
+    saveState.hidden = label === "";
+    saveState.textContent = label;
+    saveState.title = saveFailed
+      ? "改动没能写进本机存储：先导出备份或清理空间，别关页面（系统会自己隔几秒再试一次）· 点此看详情"
+      : !durable
+        ? "这个窗口不让用本地存储，改动只留在内存里，关掉页面就没了 · 点此看详情"
+        : "界面上有一步没做成：数据已经写进本机存储，但这一屏可能没画对 · 点此看详情";
+  }
+
+  /**
+   * 把没人接住的异常落到徽标上
+   *
+   * 只负责「让人看见」：不改状态、不重试。同一趟动作里几个订阅者一起崩也只留最新一条
+   * ——要给用户的是「现在这个界面不可信」这个信号，不是一份异常清单。
+   */
+  function reportFailure(where: string, e: unknown): void {
+    console.error(`[${where}]`, e);
+    lastError = where;
+    lastErrorDetail = e instanceof Error ? e.message : String(e);
+    paintSaveState();
+  }
+
+  saveState.addEventListener("click", () => {
+    void alertDialog(
+      saveFailed
+        ? "改动没能写进本机存储（空间可能满了）。先别关页面，导出一份备份或清理空间。\n系统会自己隔几秒再试一次。"
+        : !durable
+          ? "这个窗口不让用本地存储，本次改动关掉页面就没了。\n请换普通窗口打开，或清理浏览器的存储空间。"
+          : `${lastError}：${lastErrorDetail}\n\n界面可能有一半没画对。数据已经写进本机存储，刷新页面就能恢复。`,
+      saveFailed ? "保存失败" : !durable ? "改动无法保存" : "出错了",
+    );
+  });
 
   const spacer = document.createElement("div");
   spacer.className = "mm-spacer";
@@ -626,7 +784,7 @@ function boot(): void {
   appearance.append(themeBtn, fontField);
 
   tools.append(mapTools, historyGroup, appearance);
-  topbar.append(railToggle, brand, tabs, crumb, spacer, reviewBtn, tools);
+  topbar.append(railToggle, brand, tabs, crumb, saveState, spacer, reviewBtn, tools);
 
   const main = document.createElement("div");
   main.className = "mm-main";
@@ -772,6 +930,11 @@ function boot(): void {
 
   document.body.append(topbar, main, railScrim, mobileBar);
 
+  // 骨架已经搭好，启动阶段攒下的提示现在才弹，按顺序一条一条来
+  void (async () => {
+    for (const item of startupAlerts) await alertDialog(item.message, item.title);
+  })();
+
   // ── 画布 ──
   let pendingCenterNodeId: string | null = null;
 
@@ -790,7 +953,6 @@ function boot(): void {
           v.selectedNodeId = id;
         });
         saver.schedule();
-        syncFromView();
       },
       onEditNode: (id) => {
         canvas.startEditNode(id);
@@ -851,7 +1013,6 @@ function boot(): void {
           v.selectedNodeId = null;
         });
         saver.schedule();
-        syncFromView();
       },
       onCreateSubject: () => void createSubjectFlow(),
       onRenameSubject: (sid) => void renameSubjectFlow(sid),
@@ -870,7 +1031,6 @@ function boot(): void {
           v.notesView = "home";
         });
         saver.schedule();
-        syncFromView();
       },
       onOpenCards: () => {
         noteView.flush();
@@ -878,11 +1038,11 @@ function boot(): void {
           v.notesView = "book";
         });
         saver.schedule();
-        syncFromView();
       },
-      onSaveCard: (question, answer, type) => {
+      onSaveCard: (question, answer, type, subjectId) => {
         mutateDB((db) => {
-          const subject = subjectNow(db);
+          // 用造卡台发起那一刻的科，不用 subjectNow()：飞卡动画里用户可能已经切了科
+          const subject = db.subjects[subjectId];
           if (!subject) return;
           const book = ensureNotebook(subject);
           book.cards.push(createCard(question, answer, type));
@@ -905,45 +1065,46 @@ function boot(): void {
           addCard(ensureNotebook(subject), "", "", type);
         }, false);
       },
-      onRemoveCard: (cardId) => {
+      onRemoveCard: (cardId, subjectId) => {
         cardPeek.close();
         mutateDB((db) => {
-          const note = currentNote(db);
+          const subject = subjectOf(subjectId, db);
+          if (!subject) return;
+          const note = notebookOf(subject);
           if (note) removeCard(note, cardId);
           // 卡没了，本科所有节点上的引用一起摘掉，不留悬空 id
-          const subject = subjectNow(db);
-          if (subject) dropCardRefs(subject, cardId);
+          dropCardRefs(subject, cardId);
         }, false);
       },
-      onUpdateCard: (cardId, patch) => {
+      onUpdateCard: (cardId, patch, subjectId) => {
         mutateDB((db) => {
-          const note = currentNote(db);
+          const note = noteOf(subjectId, db);
           if (!note) return;
           if (patch.question !== undefined) updateCardQuestion(note, cardId, patch.question);
           if (patch.answer !== undefined) updateCardAnswer(note, cardId, patch.answer);
         }, false);
       },
-      onSetCardType: (cardId, type) => {
+      onSetCardType: (cardId, type, subjectId) => {
         mutateDB((db) => {
-          const note = currentNote(db);
+          const note = noteOf(subjectId, db);
           if (note) setCardType(note, cardId, type);
         }, false);
       },
-      onToggleStar: (cardId) => {
+      onToggleStar: (cardId, subjectId) => {
         mutateDB((db) => {
-          const note = currentNote(db);
+          const note = noteOf(subjectId, db);
           if (note) toggleCardStar(note, cardId);
         }, false);
       },
-      onMoveCard: (cardId, direction) => {
+      onMoveCard: (cardId, direction, subjectId) => {
         mutateDB((db) => {
-          const note = currentNote(db);
+          const note = noteOf(subjectId, db);
           if (note) moveCard(note, cardId, direction);
         }, false);
       },
-      onReorderCard: (cardId, toIndex) => {
+      onReorderCard: (cardId, toIndex, subjectId) => {
         mutateDB((db) => {
-          const note = currentNote(db);
+          const note = noteOf(subjectId, db);
           if (note) moveCardTo(note, cardId, toIndex);
         }, false);
       },
@@ -958,40 +1119,84 @@ function boot(): void {
 
   // ─────────────────────────── 数据写入 ───────────────────────────
 
-  function pushHistory(): void {
-    undoStack.push(structuredClone(dbStore.get()));
-    if (undoStack.length > 80) undoStack.shift();
+  /**
+   * 一步历史 = 整库快照 + 那一刻的折叠态。
+   * 折叠/展开会把整支子树让位、坐标跟着变（写进库、record=false），而折叠字典存在视图态：
+   * 只回滚几何的话，撤销回来的是「折叠前的坐标 + 折叠后的状态」，卡片大面积重叠、连线穿卡。
+   */
+  interface HistoryStep {
+    db: DB;
+    collapsed: Record<string, boolean>;
+  }
+
+  /**
+   * 快照直接借「更新前的那个 state 对象」，不再自己 structuredClone 一遍。
+   *
+   * store.update 是「深克隆出草稿 → 改草稿 → 整个换掉引用」，旧 state 从这一刻起只有
+   * 这里还指着；全项目对数据的写都在 recipe 里（改的是克隆出来的草稿），界面层只读不写，
+   * 所以旧 state 天然就是一份不会动的快照 —— 少一整份整库深拷贝。
+   * ★ 谁要是绕开 mutateDB / viewStore.update 原地改库里的对象，历史会跟着一起坏。
+   */
+  function stepNow(): HistoryStep {
+    return { db: dbStore.get(), collapsed: viewStore.get().collapsed };
+  }
+
+  function trimUndo(): void {
+    // 步与步之间不共享结构（每次 update 整库克隆），所以「80 步」= 80 份整库：
+    // 除了步数再按字节收口，大库在手机上先撞到预算就丢最老的几步。至少留一步，
+    // 不能让「撤销」在库一大之后就变成死的按钮。
+    while (
+      undoStack.length > 1 &&
+      (undoStack.length > UNDO_STEPS || undoStack.length * dbBytes > UNDO_BUDGET_BYTES)
+    ) {
+      undoStack.shift();
+    }
+  }
+
+  function pushHistory(step: HistoryStep): void {
+    undoStack.push(step);
+    trimUndo();
     redoStack.length = 0;
   }
 
   function mutateDB(recipe: (db: DB) => void, record = true): void {
-    if (record) pushHistory();
+    // 先记账再改：渲染要按栈里有没有东西来决定撤销键的可用态
+    if (record) pushHistory(stepNow());
     dbStore.update(recipe);
     saver.schedule();
   }
 
-  function restoreDB(snapshot: DB): void {
-    dbStore.update((db) => {
-      db.schemaVersion = snapshot.schemaVersion;
-      db.subjects = snapshot.subjects;
-      db.subjectOrder = snapshot.subjectOrder;
+  function restoreDB(step: HistoryStep): void {
+    batchRender(() => {
+      dbStore.update((db) => {
+        db.schemaVersion = step.db.schemaVersion;
+        db.subjects = step.db.subjects;
+        db.subjectOrder = step.db.subjectOrder;
+      });
+      viewStore.update((v) => {
+        v.collapsed = { ...step.collapsed };
+      });
+      ensureSelection();
+      saver.schedule();
     });
-    ensureSelection();
-    saver.schedule();
-    syncFromView();
   }
 
   function undo(): void {
+    // 笔记面板里压着 220ms 没回写的字要先落进库：不然快照一盖回来，那一下编辑就凭空没了
+    noteView.flush();
     const prev = undoStack.pop();
     if (!prev) return;
-    redoStack.push(structuredClone(dbStore.get()));
+    redoStack.push(stepNow());
     restoreDB(prev);
   }
 
   function redo(): void {
+    noteView.flush();
     const next = redoStack.pop();
     if (!next) return;
-    undoStack.push(structuredClone(dbStore.get()));
+    // 走 pushHistory 之外的路：重做要把现状记回撤销栈，但不能清掉 redoStack 自己
+    undoStack.push(stepNow());
+    trimUndo();
     restoreDB(next);
   }
 
@@ -1002,7 +1207,6 @@ function boot(): void {
       v.selectedNodeId = id;
     });
     saver.schedule();
-    syncFromView();
   }
 
   function beginChildEditor(parentId: string): void {
@@ -1113,7 +1317,7 @@ function boot(): void {
       value: node.side ?? "",
       placeholder: "折叠在卡片里的内容：答案、解释、出处、易错点…",
       multiline: true,
-      hint: "留空并保存 = 删除答案区",
+      hint: "回车换行 · Ctrl/⌘+回车保存；留空并保存 = 删除答案区",
       okText: "保存",
     });
     if (text == null) return;
@@ -1169,21 +1373,23 @@ function boot(): void {
     const hiddenBefore = map
       ? hiddenByCollapse(withCollapsedView(map, collapsedBefore))
       : new Set<string>();
-    viewStore.update((v) => {
-      // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
-      if (v.collapsed[id]) delete v.collapsed[id];
-      else v.collapsed[id] = true;
+    // 折叠字典和这一支让出来的坐标是同一次动作：分两趟渲会先闪一帧卡叠卡
+    batchRender(() => {
+      viewStore.update((v) => {
+        // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
+        if (v.collapsed[id]) delete v.collapsed[id];
+        else v.collapsed[id] = true;
+      });
+      saver.schedule();
+      if (map) {
+        const hiddenAfter = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
+        const revealed = [...hiddenBefore].filter((hid) => !hiddenAfter.has(hid));
+        // 纵向那一档整张重排；横排两档：收起只合拢同侧兄弟，展开只安顿刚露出来的这支
+        if (viewStore.get().layoutMode === "down") reflowAfterFold(map);
+        else if (expanding) tidyAfterExpand(id, revealed);
+        else compactAfterFold(map, id);
+      }
     });
-    saver.schedule();
-    if (map) {
-      const hiddenAfter = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
-      const revealed = [...hiddenBefore].filter((hid) => !hiddenAfter.has(hid));
-      // 纵向那一档整张重排；横排两档：收起只合拢同侧兄弟，展开只安顿刚露出来的这支
-      if (viewStore.get().layoutMode === "down") reflowAfterFold(map);
-      else if (expanding) tidyAfterExpand(id, revealed);
-      else compactAfterFold(map, id);
-    }
-    syncFromView();
   }
 
   /**
@@ -1548,10 +1754,9 @@ function boot(): void {
       }),
     );
 
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    // 写回坐标那一趟已经把整层重绘过了，这里只要把镜头拉回来；
+    // 再来一次 resize 等于同一动作画两遍全图（大图上多花一倍）
+    requestAnimationFrame(() => canvas.fit());
   }
 
   /**
@@ -1562,12 +1767,13 @@ function boot(): void {
    */
   function setLayoutMode(mode: ViewState["layoutMode"]): void {
     if (viewStore.get().layoutMode === mode) return;
-    viewStore.update((v) => {
-      v.layoutMode = mode;
+    batchRender(() => {
+      viewStore.update((v) => {
+        v.layoutMode = mode;
+      });
+      saver.schedule();
+      tidyMap();
     });
-    saver.schedule();
-    tidyMap();
-    syncFromView();
   }
 
   // ─────────────────────────── 学科 / 章 ───────────────────────────
@@ -1618,13 +1824,12 @@ function boot(): void {
     );
 
     // 留着底才给这一项：它是「导入」专属的退路
-    const preImport = readPreImportSnapshot();
-    if (preImport) {
+    for (const entry of preImportEntries()) {
       items.push({
-        label: `撤回上次导入（${snapshotTimeLabel(preImport.at, new Date())}留底）`,
+        label: entry.label,
         divider: true,
         danger: true,
-        onClick: () => void revertImportFlow(preImport),
+        onClick: () => void revertImportFlow(entry.snap),
       });
     }
 
@@ -1704,11 +1909,41 @@ function boot(): void {
   async function importDataFile(file: File): Promise<void> {
     // 覆盖前先把笔记面板压着的改动落进库里，不然这份底里少最后一次编辑
     noteView.flush();
+    // 手机从微信/文件管理器挑的是 content:// 授权：文件可能还在下载、已被移走，或压根读不到
+    if (file.size > MAX_IMPORT_BYTES) {
+      await alertDialog(
+        `「${file.name}」有 ${(file.size / 1024 / 1024).toFixed(1)} MB，` +
+          `比备份该有的大得多（上限 ${MAX_IMPORT_BYTES / 1024 / 1024} MB）。\n\n` +
+          "请确认挑的是这个应用「导出备份」出来的 .json 文件。",
+        "导入失败",
+      );
+      return;
+    }
+    let text: string;
+    try {
+      text = await file.text();
+    } catch (e) {
+      await alertDialog(
+        `读不到「${file.name}」：${e instanceof Error ? e.message : String(e)}\n\n` +
+          "文件可能还在下载、已经被移走，或者这个窗口没拿到它的读取权限。",
+        "导入失败",
+      );
+      return;
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+      parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
     } catch {
       await alertDialog(`「${file.name}」不是有效的 JSON 文件。`, "导入失败");
+      return;
+    }
+
+    // 更高版本的备份：normalizeDB 会剥掉它不认识的新字段，落盘就等于把新档打残，宁可拒收
+    if (isFutureVersion(parsed)) {
+      await alertDialog(
+        `「${file.name}」来自更高版本的应用，现在导入会把新数据改坏。先升级应用再导入。`,
+        "版本太高",
+      );
       return;
     }
 
@@ -1751,11 +1986,18 @@ function boot(): void {
     if (!choice) return;
 
     // 两条路都先钉底：合并也可能并进一大堆不想要的东西，撤回是同一条退路
-    writePreImportSnapshot();
+    const stashed = writePreImportSnapshot();
+    // 钉不上必须说：那句「可以撤回」是用户点整库覆盖的唯一理由
+    const noBackupCover =
+      "\n\n注意：本机存储写不进去，覆盖前的底没能留下，这一步之后撤回不了。";
+    // 合并这条还有会话内的撤销栈兜着，别说成「完全退不回去」
+    const noBackupMerge =
+      "\n\n注意：本机存储写不进去，并入前的底没能留下，「学科 / 章管理」里的撤回用不了；" +
+      "本次会话内按 Ctrl+Z 还能退这一步。";
 
     if (choice === "alt") {
       applyWholeDB(next, collapsed);
-      await alertDialog(`已导入 ${countsLine(counts)}。`, "导入完成");
+      await alertDialog(`已导入 ${countsLine(counts)}。` + (stashed ? "" : noBackupCover), "导入完成");
       return;
     }
 
@@ -1766,47 +2008,72 @@ function boot(): void {
     await alertDialog(
       `已并入：新增 ${result.subjects} 个学科、${result.chapters} 章、${result.cards} 张卡` +
         (result.same > 0 ? `；${result.same} 处两边同 ID，保持现状。` : "。") +
-        "\n并错了可到「学科 / 章管理」撤回，或按 Ctrl+Z。",
+        (stashed
+          ? "\n并错了可到「学科 / 章管理」撤回，或按 Ctrl+Z。"
+          : noBackupMerge),
       "合并完成",
     );
   }
 
   /** 整库换内容 + 回到干净的一章：导入和撤回走同一条落库路径 */
   function applyWholeDB(next: DB, collapsed: Record<string, true>): void {
-    mutateDB((db) => {
-      db.subjects = next.subjects;
-      db.subjectOrder = next.subjectOrder;
+    batchRender(() => {
+      mutateDB((db) => {
+        db.subjects = next.subjects;
+        db.subjectOrder = next.subjectOrder;
+      });
+      viewStore.update((v) => {
+        v.current.subjectId = null;
+        v.current.chapterId = null;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+        v.notesView = "home";
+        v.collapsed = collapsed;
+        v.pane = "map";
+        v.mode = "edit";
+      });
+      ensureSelection();
+      saver.schedule();
     });
-    viewStore.update((v) => {
-      v.current.subjectId = null;
-      v.current.chapterId = null;
-      v.current.subMapId = null;
-      v.selectedNodeId = null;
-      v.notesView = "home";
-      v.collapsed = collapsed;
-      v.pane = "map";
-      v.mode = "edit";
-    });
-    ensureSelection();
-    saver.schedule();
-    syncFromView();
     requestAnimationFrame(() => canvas.fit());
   }
 
-  function writePreImportSnapshot(): void {
+  /**
+   * 覆盖 / 合并前钉一份底
+   *
+   * @returns 有没有真的钉上。钉不上（配额满）时调用方必须如实说，
+   *          不能继续讲「可撤回」——那正是用户唯一退路没了的时候。
+   */
+  function writePreImportSnapshot(): boolean {
+    const snap = makePreImportSnapshot(dbStore.get(), viewStore.get().collapsed, Date.now());
     try {
-      saveJSON(
-        storage,
-        KEYS.preimport,
-        makePreImportSnapshot(dbStore.get(), viewStore.get().collapsed, Date.now()),
-      );
+      // 新底排最前，旧的往里挤：只留一份的话，连着试错两个文件时第二次覆盖就把唯一退路顶掉了
+      saveJSON(storage, KEYS.preimport, pushPreImportSnapshot(readPreImportSnapshots(), snap));
+      return true;
     } catch {
-      // 留底写不下（配额满）也不该挡住导入：用户已经明确点过「导入并覆盖」
+      // 两份一起写更容易顶到配额：退化成只留最新这份，也别挡住导入
+      try {
+        saveJSON(storage, KEYS.preimport, snap);
+        return true;
+      } catch {
+        // 留底写不下（配额满）也不该挡住导入：用户已经明确点过「导入并覆盖」
+        return false;
+      }
     }
   }
 
-  function readPreImportSnapshot(): PreImportSnapshot | null {
-    return parsePreImportSnapshot(loadJSON<unknown>(storage, KEYS.preimport).value);
+  function readPreImportSnapshots(): PreImportSnapshot[] {
+    return parsePreImportSnapshots(loadJSON<unknown>(storage, KEYS.preimport).value);
+  }
+
+  /** 留底那几项的文案：新的一份叫「上次」，更旧的叫「更早一次」 */
+  function preImportEntries(): Array<{ label: string; snap: PreImportSnapshot }> {
+    const names = ["上次", "更早一次"];
+    const now = new Date();
+    return readPreImportSnapshots().map((snap, i) => ({
+      label: `撤回${names[i] ?? "更早"}导入（${snapshotTimeLabel(snap.at, now)}留底）`,
+      snap,
+    }));
   }
 
   /**
@@ -1828,9 +2095,16 @@ function boot(): void {
     if (!ok) return;
 
     noteView.flush();
-    writePreImportSnapshot();
+    const stashed = writePreImportSnapshot();
     applyWholeDB(snap.db, snap.collapsed);
-    await alertDialog(`已换回 ${countsLine(back)}。`, "撤回完成");
+    await alertDialog(
+      `已换回 ${countsLine(back)}。` +
+        (stashed
+          ? ""
+          : "\n\n注意：本机存储写不进去，换回来之前那份内容没能钉底；" +
+            "想再换回去只能靠「导出备份」了。"),
+      "撤回完成",
+    );
   }
 
   async function createSubjectFlow(): Promise<void> {
@@ -1848,20 +2122,21 @@ function boot(): void {
     subject.chapters[cid] = chapter;
     subject.order = [cid];
 
-    mutateDB((db) => {
-      db.subjects[sid] = subject;
-      db.subjectOrder.push(sid);
+    batchRender(() => {
+      mutateDB((db) => {
+        db.subjects[sid] = subject;
+        db.subjectOrder.push(sid);
+      });
+      viewStore.update((v) => {
+        v.current.subjectId = sid;
+        v.current.chapterId = cid;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+        // 从造卡台里建的科目直接落到造卡台；导图页建的留在导图
+        if (v.pane === "note") v.notesView = "home";
+      });
+      saver.schedule();
     });
-    viewStore.update((v) => {
-      v.current.subjectId = sid;
-      v.current.chapterId = cid;
-      v.current.subMapId = null;
-      v.selectedNodeId = null;
-      // 从造卡台里建的科目直接落到造卡台；导图页建的留在导图
-      if (v.pane === "note") v.notesView = "home";
-    });
-    saver.schedule();
-    syncFromView();
     requestAnimationFrame(() => canvas.fit());
   }
 
@@ -1883,6 +2158,8 @@ function boot(): void {
   async function deleteSubject(sid: string): Promise<void> {
     const subject = dbStore.get().subjects[sid];
     if (!subject) return;
+    // 先落下这一科卡库里压着的改动：本科马上就没了，那 220ms 再回写就找不到本子
+    noteView.flush();
     const book = notebookOf(subject);
     const cardCount = book?.cards.length ?? 0;
     const ok = await confirmDialog({
@@ -1894,25 +2171,23 @@ function boot(): void {
       danger: true,
     });
     if (!ok) return;
-    mutateDB((db) => {
-      delete db.subjects[sid];
-      db.subjectOrder = db.subjectOrder.filter((id) => id !== sid);
+    batchRender(() => {
+      mutateDB((db) => {
+        delete db.subjects[sid];
+        db.subjectOrder = db.subjectOrder.filter((id) => id !== sid);
+      });
+      viewStore.update((v) => {
+        if (v.current.subjectId === sid) {
+          v.current.subjectId = null;
+          v.current.chapterId = null;
+          v.current.subMapId = null;
+          v.selectedNodeId = null;
+        }
+      });
+      ensureSelection();
+      saver.schedule();
     });
-    viewStore.update((v) => {
-      if (v.current.subjectId === sid) {
-        v.current.subjectId = null;
-        v.current.chapterId = null;
-        v.current.subMapId = null;
-        v.selectedNodeId = null;
-      }
-    });
-    ensureSelection();
-    saver.schedule();
-    syncFromView();
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    requestAnimationFrame(() => canvas.fit());
   }
 
   async function createChapterFlow(sid: string): Promise<void> {
@@ -1930,24 +2205,22 @@ function boot(): void {
     if (!name?.trim()) return;
 
     const cid = makeChapterId();
-    mutateDB((db) => {
-      const s = db.subjects[sid];
-      if (!s) return;
-      s.chapters[cid] = emptyChapter(cid, name.trim());
-      s.order.push(cid);
+    batchRender(() => {
+      mutateDB((db) => {
+        const s = db.subjects[sid];
+        if (!s) return;
+        s.chapters[cid] = emptyChapter(cid, name.trim());
+        s.order.push(cid);
+      });
+      viewStore.update((v) => {
+        v.current.subjectId = sid;
+        v.current.chapterId = cid;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+      });
+      saver.schedule();
     });
-    viewStore.update((v) => {
-      v.current.subjectId = sid;
-      v.current.chapterId = cid;
-      v.current.subMapId = null;
-      v.selectedNodeId = null;
-    });
-    saver.schedule();
-    syncFromView();
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    requestAnimationFrame(() => canvas.fit());
   }
 
   async function renameChapterFlow(sid: string, cid: string): Promise<void> {
@@ -1977,26 +2250,24 @@ function boot(): void {
     });
     if (!ok) return;
 
-    mutateDB((db) => {
-      const s = db.subjects[sid];
-      if (!s) return;
-      delete s.chapters[cid];
-      s.order = s.order.filter((id) => id !== cid);
+    batchRender(() => {
+      mutateDB((db) => {
+        const s = db.subjects[sid];
+        if (!s) return;
+        delete s.chapters[cid];
+        s.order = s.order.filter((id) => id !== cid);
+      });
+      viewStore.update((v) => {
+        if (v.current.chapterId === cid) {
+          v.current.chapterId = null;
+          v.current.subMapId = null;
+          v.selectedNodeId = null;
+        }
+      });
+      ensureSelection();
+      saver.schedule();
     });
-    viewStore.update((v) => {
-      if (v.current.chapterId === cid) {
-        v.current.chapterId = null;
-        v.current.subMapId = null;
-        v.selectedNodeId = null;
-      }
-    });
-    ensureSelection();
-    saver.schedule();
-    syncFromView();
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    requestAnimationFrame(() => canvas.fit());
   }
 
   // ─────────────────────────── 子图 ───────────────────────────
@@ -2007,11 +2278,7 @@ function boot(): void {
       v.selectedNodeId = null;
     });
     saver.schedule();
-    syncFromView();
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    requestAnimationFrame(() => canvas.fit());
   }
 
   /** 在某个节点上开一张子图：挂在当前章下面，节点用 child 指过去 */
@@ -2093,28 +2360,26 @@ function boot(): void {
     });
     if (!ok) return;
 
-    mutateDB((db) => {
-      const ch = chapterNow(db);
-      if (!ch) return;
-      delete ch.subMaps[fid];
-      ch.subMapOrder = ch.subMapOrder.filter((x) => x !== fid);
-      // 指过来的节点要一起清掉，否则节点菜单点进去是空的
-      for (const doc of [ch.map, ...Object.values(ch.subMaps)]) {
-        for (const n of doc.nodes) if (n.child === fid) delete n.child;
+    batchRender(() => {
+      mutateDB((db) => {
+        const ch = chapterNow(db);
+        if (!ch) return;
+        delete ch.subMaps[fid];
+        ch.subMapOrder = ch.subMapOrder.filter((x) => x !== fid);
+        // 指过来的节点要一起清掉，否则节点菜单点进去是空的
+        for (const doc of [ch.map, ...Object.values(ch.subMaps)]) {
+          for (const n of doc.nodes) if (n.child === fid) delete n.child;
+        }
+      });
+      if (viewStore.get().current.subMapId === fid) {
+        viewStore.update((v) => {
+          v.current.subMapId = null;
+          v.selectedNodeId = null;
+        });
+        requestAnimationFrame(() => canvas.fit());
       }
+      saver.schedule();
     });
-    if (viewStore.get().current.subMapId === fid) {
-      viewStore.update((v) => {
-        v.current.subMapId = null;
-        v.selectedNodeId = null;
-      });
-      requestAnimationFrame(() => {
-        canvas.resize();
-        canvas.fit();
-      });
-    }
-    saver.schedule();
-    syncFromView();
   }
 
   // ─────────────────────────── 随身记操作 ───────────────────────────
@@ -2235,10 +2500,7 @@ function boot(): void {
   /** 换图/换章之后把视图拉回来：导图页才需要，笔记页动画布没有意义 */
   function refocusMap(): void {
     if (viewStore.get().pane !== "map") return;
-    requestAnimationFrame(() => {
-      canvas.resize();
-      canvas.fit();
-    });
+    requestAnimationFrame(() => canvas.fit());
   }
 
   function openSubject(sid: string): void {
@@ -2252,7 +2514,6 @@ function boot(): void {
       v.selectedNodeId = null;
     });
     saver.schedule();
-    syncFromView();
     refocusMap();
   }
 
@@ -2265,7 +2526,6 @@ function boot(): void {
       draft.selectedNodeId = null;
     });
     saver.schedule();
-    syncFromView();
     refocusMap();
   }
 
@@ -2397,7 +2657,40 @@ function boot(): void {
     requestAnimationFrame(() => canvas.resize());
   }
 
+  /**
+   * 一趟动作只渲一次
+   *
+   * db / view 两个 store 都订阅了 syncFromView，一次动作连着改库和视图态就渲两三趟
+   * （每张卡重建、整列卡库重排）。batchRender 期间把渲染先记账，退出时统一补一趟。
+   * ★ 只包住「改数据」那一段：后面紧跟 canvas.fit / refocusMap 之类要读现成 DOM 的
+   *   调用必须留在窗口外面，否则它们量到的是上一趟的卡。
+   */
+  let renderHold = 0;
+  let renderQueued = false;
+
+  function batchRender(run: () => void): void {
+    renderHold++;
+    try {
+      run();
+    } finally {
+      renderHold--;
+      if (renderHold === 0 && renderQueued) {
+        renderQueued = false;
+        syncFromView();
+      }
+    }
+  }
+
+  /** 渲染入口：订阅、手动补渲都走这里，被 batchRender 圈住时只记账 */
   function syncFromView(): void {
+    if (renderHold > 0) {
+      renderQueued = true;
+      return;
+    }
+    renderNow();
+  }
+
+  function renderNow(): void {
     const st = viewStore.get();
     const db = dbStore.get();
     const showMap = st.pane === "map";
@@ -2434,6 +2727,7 @@ function boot(): void {
     redoBtn.disabled = redoStack.length === 0;
     mobileUndoBtn.disabled = undoBtn.disabled;
     mobileRedoBtn.disabled = redoBtn.disabled;
+    paintSaveState();
     // 中间那颗 FAB 是「就地新建」：导图态加节点，笔记卡库页加卡。
     // 复习时不给加节点，避免把抽背现场改成编辑现场（笔记态仍可新建，背到一半想记下来是常事）。
     const onNotesHome = !showMap && phoneQuery.matches && st.notesView === "home";
@@ -2474,7 +2768,7 @@ function boot(): void {
       if (st.mode === "review" && mask.active) {
         const centerId = findCenterId(map);
         canvas.setMask(computeMaskMap(mask, map, centerId));
-        const p = maskProgress(mask, map);
+        const p = maskProgress(mask, map, centerId);
         maskInfo.textContent = `已揭示 ${p.revealed} / ${p.total}`;
         maskToolbar.style.display = "";
       } else {
@@ -2521,7 +2815,6 @@ function boot(): void {
       v.pane = pane;
     });
     saver.schedule();
-    syncFromView();
   }
 
   mapTab.addEventListener("click", () => setPane("map"));
@@ -2655,13 +2948,8 @@ function boot(): void {
     if (st.pane === "map") row("整理排版", tidyMap);
     row("导出备份…", () => void exportDataFile());
     row("导入备份…", () => pickImportFile());
-    const preImport = readPreImportSnapshot();
-    if (preImport) {
-      row(
-        `撤回上次导入（${snapshotTimeLabel(preImport.at, new Date())}留底）`,
-        () => void revertImportFlow(preImport),
-        true,
-      );
+    for (const entry of preImportEntries()) {
+      row(entry.label, () => void revertImportFlow(entry.snap), true);
     }
     row(
       settingsStore.get().theme === "dark" ? "切换到浅色" : "切换到深色",
@@ -2805,13 +3093,15 @@ function boot(): void {
   function toggleReview(): void {
     const next = viewStore.get().mode === "edit" ? "review" : "edit";
     cardPeek.close();
-    viewStore.update((v) => {
-      v.mode = next;
+    // 遮字态不在视图态里：分开两趟渲的话，第一趟渲的是「按钮已改成退出、卡还没遮」
+    batchRender(() => {
+      viewStore.update((v) => {
+        v.mode = next;
+      });
+      if (next === "review") activateMask(mask);
+      else deactivateMask(mask);
+      saver.schedule();
     });
-    if (next === "review") activateMask(mask);
-    else deactivateMask(mask);
-    saver.schedule();
-    syncFromView();
   }
 
   reviewBtn.addEventListener("click", toggleReview);
@@ -2855,7 +3145,6 @@ function boot(): void {
         v.notesView = "home";
       });
       saver.schedule();
-      syncFromView();
       return true;
     }
     if (st.pane === "map" && st.mode === "review") {
@@ -2940,13 +3229,46 @@ function boot(): void {
   });
 
   // ── 初次渲染 ──
-  dbStore.subscribe(() => syncFromView());
-  viewStore.subscribe(() => syncFromView());
+  // 渲染抛错必须留证据：库已经改完、只是这一屏没画对，用户看不出来就会以为「点了没反应」
+  const onStoreChange = (): void => {
+    try {
+      syncFromView();
+    } catch (e) {
+      reportFailure("界面刷新", e);
+      return;
+    }
+    // 下一趟画干净了，徽标就收起来：常驻一条早就过去的错误，只会教会人忽略它
+    if (lastError) {
+      lastError = null;
+      lastErrorDetail = "";
+      paintSaveState();
+    }
+  };
+  dbStore.subscribe(onStoreChange);
+  viewStore.subscribe(onStoreChange);
   syncFromView();
+
+  /**
+   * 开场那几下「适应画布」只在没人动过视野时才补。
+   *
+   * 补 fit 排到 120ms 和字体就绪之后，是等卡片真量得出尺寸；可慢设备 / 慢字体时
+   * 用户多半已经自己拖过图了，这时候再把整张图拉回居中就是「我拖它抢」。
+   */
+  let viewTouched = false;
+  for (const kind of ["pointerdown", "wheel", "touchstart"] as const) {
+    mapPane.addEventListener(
+      kind,
+      () => {
+        viewTouched = true;
+      },
+      { capture: true, passive: true },
+    );
+  }
 
   const fitWhenReady = (delay: number): void => {
     requestAnimationFrame(() => {
       setTimeout(() => {
+        if (viewTouched) return;
         canvas.resize();
         canvas.fit();
         zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
@@ -2959,39 +3281,96 @@ function boot(): void {
 
   if (document.fonts?.ready) {
     document.fonts.ready.then(() => {
+      if (viewTouched) return;
       canvas.resize();
       canvas.fit();
       zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
     });
   }
 
-  window.addEventListener("resize", () => canvas.resize());
+  // 拖窗口边缘、手机弹出键盘时 resize 每帧连发：合到下一帧一次就够
+  let resizeQueued = false;
+  window.addEventListener("resize", () => {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    requestAnimationFrame(() => {
+      resizeQueued = false;
+      canvas.resize();
+    });
+  });
+  // 笔记那边一抛就把落盘那一步顶掉了，而且正好挑在退出这一刻 —— 改动就这么没了
   window.addEventListener("beforeunload", () => {
-    noteView.flush();
-    saver.flush();
+    try {
+      noteView.flush();
+    } finally {
+      saver.flush();
+    }
+  });
+  // 安卓 WebView 被系统回收时常常只给 pagehide，不给 beforeunload
+  window.addEventListener("pagehide", () => {
+    try {
+      noteView.flush();
+    } finally {
+      saver.flush();
+      paintSaveState();
+    }
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
-      noteView.flush();
-      saver.flush();
+      try {
+        noteView.flush();
+      } finally {
+        saver.flush();
+      }
     }
+  });
+
+  // 事件回调里抛的、Promise 里抛的，兜到最后都落到这里 —— APK 里没有控制台，徽标是唯一的出口
+  window.addEventListener("error", (e) => {
+    // 图片/脚本这类资源加载失败也会派发 error，那时没有 error 对象，别当成界面故障
+    if (!e.error) return;
+    reportFailure("出错", e.error);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    reportFailure("出错", e.reason);
   });
 }
 
 // ─────────────────────────── 存储 ───────────────────────────
 
-function getStorage(): StorageLike {
+function getStorage(): { storage: StorageLike; durable: boolean } {
   try {
     const test = "__mm_test__";
     localStorage.setItem(test, "1");
     localStorage.removeItem(test);
-    return localStorage;
+    // Storage 上没有 keys()，用 length/key(i) 现搭一个：坏档留底要靠它清掉历史那一份
+    return {
+      storage: {
+        getItem: (k) => localStorage.getItem(k),
+        setItem: (k, v) => void localStorage.setItem(k, v),
+        removeItem: (k) => void localStorage.removeItem(k),
+        keys: () => {
+          const out: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k !== null) out.push(k);
+          }
+          return out;
+        },
+      },
+      durable: true,
+    };
   } catch {
+    // 内存兜底只为让界面还能用；必须让用户知道这次改动不会落盘
     const mem = new Map<string, string>();
     return {
-      getItem: (k) => mem.get(k) ?? null,
-      setItem: (k, v) => void mem.set(k, v),
-      removeItem: (k) => void mem.delete(k),
+      storage: {
+        getItem: (k) => mem.get(k) ?? null,
+        setItem: (k, v) => void mem.set(k, v),
+        removeItem: (k) => void mem.delete(k),
+        keys: () => [...mem.keys()],
+      },
+      durable: false,
     };
   }
 }

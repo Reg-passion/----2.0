@@ -218,6 +218,9 @@ export interface Subject {
   readerPages: Record<string, ReaderPage>;
 }
 
+/** 当前 app 认得的存档结构版本；比它高的存档不许静默降级（见 normalize.ts 的 isFutureVersion） */
+export const SCHEMA_VERSION = 2 as const;
+
 export interface DB {
   schemaVersion: 2;
   subjects: Record<string, Subject>;
@@ -287,7 +290,7 @@ export function emptySubject(id: SubjectId, name: string): Subject {
 }
 
 export function emptyDB(): DB {
-  return { schemaVersion: 2, subjects: {}, subjectOrder: [] };
+  return { schemaVersion: SCHEMA_VERSION, subjects: {}, subjectOrder: [] };
 }
 
 export function defaultViewState(): ViewState {

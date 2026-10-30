@@ -20,7 +20,7 @@
 
 import type { MapDoc, Node } from "../../../core/src/model/db.ts";
 import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
-import { countRevealable, hiddenByCollapse, withCollapsedView } from "../../../core/src/graph/collapse.ts";
+import { hiddenByCollapse, revealCounts, withCollapsedView } from "../../../core/src/graph/collapse.ts";
 import { levelsOf } from "../../../core/src/graph/levels.ts";
 import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
 import {
@@ -112,6 +112,13 @@ const NODE_MIN_H = 26;
 
 /** 量卡尺寸时的临时层宽：远大于任何卡片坐标，量完由 #applySpace 收回真实包络 */
 const MEASURE_W = 100000;
+
+/**
+ * 拖动的死区：位移小于 4 **屏幕像素** 算「点了一下」，既不长卡也不挪卡。
+ * 圆点拖线和拖卡共用。按屏幕像素而不是内容坐标计，是因为缩到 20% 时
+ * 内容坐标被放大 5 倍，手抖一下就已经越过死区，卡会跟着乱跑。
+ */
+const DRAG_SLOP = 4;
 
 /** 触摸手势阈值：位移小于 8px 算点击；长按 520ms；双击间隔 320ms */
 const TOUCH_SLOP = 8;
@@ -244,6 +251,8 @@ export class CanvasView {
       : null;
   /** 已展开答案区的节点（只存在内存里，不进存档） */
   #detailOpen = new Set<string>();
+  /** 本趟渲染算好的「展开这张能露几张」，只收折叠点；见 render 里的 revealCounts */
+  #revealCounts = new Map<string, number>();
 
   // 连线
   #linkEls: LinkEls[] = [];
@@ -256,6 +265,10 @@ export class CanvasView {
     hoverId: string | null;
     /** true = 关系线（按住 Ctrl 拖）；false = 长子卡 / 收编 */
     relation: boolean;
+    startX: number;
+    startY: number;
+    /** 挪出死区才算真的拖线；只是点一下圆点不能长卡 */
+    moved: boolean;
   } | null = null;
   /** Ctrl 批量连线的起点与目标 */
   #chainSource: string | null = null;
@@ -383,10 +396,16 @@ export class CanvasView {
     this.#collapsed = collapsed;
     this.#selectedId = selectedId;
 
-    if (this.#detailOpen.size > 0) {
+    if (!sameMap) {
+      // 节点集变了就把「展开中的答案」和「量过的卡尺寸」里指向已删节点的键裁掉。
+      // 尺寸缓存原本只写不删：换章、换子图、删卡留下的全是死键，一路堆着不说，
+      // 排版拿它当真实尺寸也会算歪。
       const alive = new Set(map.nodes.map((n) => n.id));
       for (const id of this.#detailOpen) {
         if (!alive.has(id)) this.#detailOpen.delete(id);
+      }
+      for (const id of [...this.#knownSizes.keys()]) {
+        if (!alive.has(id)) this.#knownSizes.delete(id);
       }
     }
 
@@ -757,7 +776,33 @@ export class CanvasView {
     this.#finishEdit("done");
     if (this.#detailOpen.has(id)) this.#detailOpen.delete(id);
     else this.#detailOpen.add(id);
-    this.render();
+
+    // 就地换这一张卡的答案区：整层 render 会把所有卡重造一遍（丢悬停态、全部重量尺寸），
+    // 手机上几十张卡的图点一下「▸ 答案」就是一次全图重建。卡不在屏上时仍走整层。
+    const el = this.#nodeEls.get(id);
+    const node = this.#map.nodes.find((n) => n.id === id);
+    const old = el?.querySelector(".mm-node-detail") ?? null;
+    if (!el || !node || !old) {
+      this.render();
+      return;
+    }
+    const fresh = this.#detailBlock(node);
+    if (fresh) el.insertBefore(fresh, old);
+    old.remove();
+
+    // 卡变高变矮，包围盒、连线和画布空间跟着这一步收放；锚点逻辑保证画面不跳
+    const w = el.offsetWidth || NODE_MIN_W;
+    const h = el.offsetHeight || NODE_MIN_H;
+    this.#knownSizes.set(id, { w, h });
+    const box = this.#nodeBoxes.get(id);
+    if (box) {
+      box.w = w;
+      box.h = h;
+    }
+    const anchor = this.#viewportAnchor();
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
+    this.#redrawLinksOf(id);
   }
 
   /**
@@ -777,8 +822,11 @@ export class CanvasView {
     // 重排后再钉回原处，拖卡/折叠/改字时视图才不会整体跳一下。
     const anchor = this.#viewportAnchor();
 
-    const hidden = hiddenByCollapse(this.#collapseInput());
+    // 折叠合并出来的那份图一趟只算一次：往下的 hidden 和 [+N] 都读它
+    const view = this.#collapseInput();
+    const hidden = hiddenByCollapse(view);
     const visible = this.#visibleMap(hidden);
+    this.#revealCounts = revealCounts(view);
 
     this.#renderNodes(visible);
     this.#renderLinks(visible);
@@ -786,13 +834,19 @@ export class CanvasView {
     this.#restoreAnchor(anchor);
   }
 
-  /** 视口中心对应的内容点；重绘前后拿它把画面钉在原处 */
-  #viewportAnchor(): { x: number; y: number; w: number; h: number } | null {
+  /** 视口中心对应的内容点；不依赖已上屏的卡，空图建第一张卡时也拿得到 */
+  #centerAnchor(): { x: number; y: number; w: number; h: number } | null {
     const vp = this.#viewport();
-    if (vp.width <= 0 || vp.height <= 0 || this.#nodeEls.size === 0) return null;
+    if (vp.width <= 0 || vp.height <= 0) return null;
     const rect = this.wrap.getBoundingClientRect();
     const p = this.#screenToContent(rect.left + vp.width / 2, rect.top + vp.height / 2);
     return { x: p.x, y: p.y, w: vp.width, h: vp.height };
+  }
+
+  /** 视口中心对应的内容点；重绘前后拿它把画面钉在原处 */
+  #viewportAnchor(): { x: number; y: number; w: number; h: number } | null {
+    if (this.#nodeEls.size === 0) return null;
+    return this.#centerAnchor();
   }
 
   #restoreAnchor(anchor: { x: number; y: number; w: number; h: number } | null): void {
@@ -867,13 +921,13 @@ export class CanvasView {
     //   可用宽度不够，会被挤成竖条，量出的尺寸是假的（缓存跟着写脏，整理就算歪）。
     //   紧接着 render() 里的 #applySpace 会按真实内容收回来，不会画出来。
     this.nodeLayer.style.width = `${MEASURE_W}px`;
-    for (const [id, el] of this.#nodeEls) {
-      const n = this.#map.nodes.find((x) => x.id === id);
-      if (!n) continue;
+    for (const n of map.nodes) {
+      const el = this.#nodeEls.get(n.id);
+      if (!el) continue;
       const w = el.offsetWidth || NODE_MIN_W;
       const h = el.offsetHeight || NODE_MIN_H;
-      this.#nodeBoxes.set(id, { x: n.x, y: n.y, w, h });
-      this.#knownSizes.set(id, { w, h });
+      this.#nodeBoxes.set(n.id, { x: n.x, y: n.y, w, h });
+      this.#knownSizes.set(n.id, { w, h });
     }
 
     // 字号档只改 CSS 变量、不走 render，卡片尺寸却变了：重挂一轮观察。
@@ -910,35 +964,8 @@ export class CanvasView {
     el.append(text);
 
     // 答案 / 补充：默认折叠，抽背时先只看题干
-    if (n.side?.trim()) {
-      const detail = document.createElement("div");
-      detail.className = "mm-node-detail";
-
-      const open = this.#detailOpen.has(n.id);
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "mm-node-detail-toggle";
-      toggle.textContent = open ? "▾ 答案" : "▸ 答案";
-      toggle.title = open ? "收起答案 / 补充" : "展开答案 / 补充";
-      toggle.addEventListener("mousedown", (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-      });
-      toggle.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this.toggleDetail(n.id);
-      });
-      detail.append(toggle);
-
-      if (open) {
-        const side = document.createElement("span");
-        side.className = "mm-node-side";
-        side.textContent = n.side;
-        detail.append(side);
-      }
-
-      el.append(detail);
-    }
+    const detail = this.#detailBlock(n);
+    if (detail) el.append(detail);
 
     // 折叠按钮：任何有子节点的卡片都可以折叠
     if (kids > 0) {
@@ -948,7 +975,7 @@ export class CanvasView {
       // data-fold 给 CSS 用：展开态的「−」是纯装饰，只在悬停时露；折叠态的 N 是信息，常显。
       btn.dataset.fold = isCollapsed ? "on" : "off";
       if (isCollapsed) {
-        const count = countRevealable(this.#collapseInput(), n.id);
+        const count = this.#revealCounts.get(n.id) ?? 0;
         btn.textContent = `+${count}`;
         btn.title = `展开（${count} 张）`;
       } else {
@@ -1003,6 +1030,43 @@ export class CanvasView {
     el.append(linkHandle);
 
     return el;
+  }
+
+  /**
+   * 卡上的「答案 / 补充」那一块（▸ 按钮 + 展开后的正文）
+   *
+   * 整层重绘和单卡就地展开共用这一份构造，两条路画出来的卡才是同一个东西。
+   * @returns 这张卡没有 side 时返回 null
+   */
+  #detailBlock(n: Node): HTMLElement | null {
+    if (!n.side?.trim()) return null;
+
+    const detail = document.createElement("div");
+    detail.className = "mm-node-detail";
+
+    const open = this.#detailOpen.has(n.id);
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "mm-node-detail-toggle";
+    toggle.textContent = open ? "▾ 答案" : "▸ 答案";
+    toggle.title = open ? "收起答案 / 补充" : "展开答案 / 补充";
+    toggle.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    toggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleDetail(n.id);
+    });
+    detail.append(toggle);
+
+    if (open) {
+      const side = document.createElement("span");
+      side.className = "mm-node-side";
+      side.textContent = n.side;
+      detail.append(side);
+    }
+    return detail;
   }
 
   #renderLinks(map: MapDoc): void {
@@ -1274,8 +1338,10 @@ export class CanvasView {
     // 临时卡会撑大内容包围盒（它可能建在内容外面），先让空间包住它再摆视野，
     // 否则后续 #recenterEditing 用的是「还不认识这张卡」的旧空间。
     // 空间变大时内容偏移也会变，钉住视口中心的内容点，刚点出来的卡才不会跑离手指/鼠标。
+    // ★ 这里必须用 #centerAnchor：空图时还没有任何卡，用 #viewportAnchor 会返回 null，
+    //   新章的第一张卡就会跟着空间原点一起飞出屏外（实测双击 548,294 → 卡落在 1439,929）。
     if (state.ghost) {
-      const anchor = this.#viewportAnchor();
+      const anchor = this.#centerAnchor();
       this.#applySpace();
       this.#restoreAnchor(anchor);
     }
@@ -1512,7 +1578,15 @@ export class CanvasView {
     if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
     this.linkLayer.append(path);
 
-    this.#linkDrag = { from, path, hoverId: null, relation };
+    this.#linkDrag = {
+      from,
+      path,
+      hoverId: null,
+      relation,
+      startX: clientX,
+      startY: clientY,
+      moved: false,
+    };
     this.canvas.classList.add("linking");
     this.#nodeEls.get(from)?.classList.add("link-source");
     this.#updateLinkDrag(clientX, clientY);
@@ -1523,6 +1597,13 @@ export class CanvasView {
     if (!drag) return;
     const a = this.#nodeBoxes.get(drag.from);
     if (!a) return;
+
+    if (!drag.moved) {
+      const dx = clientX - drag.startX;
+      const dy = clientY - drag.startY;
+      if (dx * dx + dy * dy < DRAG_SLOP * DRAG_SLOP) return;
+      drag.moved = true;
+    }
 
     const p = this.#screenToContent(clientX, clientY);
     drag.path.setAttribute("d", linkPathD(a, { x: p.x, y: p.y, w: 1, h: 1 }));
@@ -1539,19 +1620,24 @@ export class CanvasView {
   #finishLinkDrag(clientX: number, clientY: number): void {
     const drag = this.#linkDrag;
     if (!drag) return;
-    const { from, relation } = drag;
+    const { from, relation, moved } = drag;
     const to = this.#nodeAtPoint(clientX, clientY);
-    const p = this.#screenToContent(clientX, clientY);
     this.#cancelLinkDrag();
 
-    if (to && to !== from) {
+    // 没挪出死区 = 只是点了下圆点；拖回源卡自己也不该在它身上再长一张
+    if (!moved || to === from) return;
+
+    if (to) {
       if (relation) this.#callbacks.onCreateLinks?.(from, [to]);
       else this.#callbacks.onAttachChild?.(from, to);
       return;
     }
 
     // 松手在空白：父子线模式下就地长一张子卡（关系线没有落点可言）
-    if (!relation) this.#callbacks.onCreateChildAt?.(from, p.x - 40, p.y - 15);
+    if (!relation) {
+      const p = this.#screenToContent(clientX, clientY);
+      this.#callbacks.onCreateChildAt?.(from, p.x - 40, p.y - 15);
+    }
   }
 
   #clearLinkHover(): void {
@@ -1572,6 +1658,32 @@ export class CanvasView {
     if (!this.#pan) return;
     this.#pan = null;
     this.canvas.classList.remove("panning");
+  }
+
+  /**
+   * 等不到 mouseup 了（切窗口、弹了系统框）：把卡放回原地。
+   * 不放回的话卡片会悬在半空——DOM 已跟着手指走了，数据却没落库，
+   * 下一次重绘又按旧坐标画回来，看起来像卡自己弹回去。
+   */
+  #cancelNodeDrag(): void {
+    const drag = this.#drag;
+    this.#drag = null;
+    if (this.#longPressTimer) {
+      clearTimeout(this.#longPressTimer);
+      this.#longPressTimer = null;
+    }
+    if (!drag?.moved) return;
+    const el = this.#nodeEls.get(drag.id);
+    if (el) {
+      el.style.left = `${drag.origX - this.#layerOrigin.x}px`;
+      el.style.top = `${drag.origY - this.#layerOrigin.y}px`;
+    }
+    const box = this.#nodeBoxes.get(drag.id);
+    if (box) {
+      box.x = drag.origX;
+      box.y = drag.origY;
+    }
+    this.#redrawLinksOf(drag.id);
   }
 
   /** Ctrl + 点击：第一次点是起点，之后每次点一个目标 */
@@ -2078,8 +2190,9 @@ export class CanvasView {
       this.canvas.classList.add("panning");
     });
 
-    // 鼠标按下 = 开始拖卡
+    // 鼠标按下 = 开始拖卡（只认左键：右键要留给菜单，中键留给平移）
     this.nodeLayer.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       const target = e.target as HTMLElement;
       if (target.closest(".mm-node-editor")) return; // 编辑框里自己处理光标
       // 编辑操作行 / 折叠 / 答案按钮自己处理
@@ -2146,7 +2259,7 @@ export class CanvasView {
           this.#longPressed = true;
           this.#longPressTimer = null;
           this.#callbacks.onRevealBranch?.(id);
-        }, 520);
+        }, TOUCH_LONG_PRESS);
       }
 
       e.preventDefault();
@@ -2233,9 +2346,11 @@ export class CanvasView {
       }
     });
 
+    // 焦点离开窗口 = 这一笔手势作废：浏览器不会再送 mouseup，粘着不放会留下悬空的卡
     window.addEventListener("blur", () => {
       this.#endPan();
       this.#cancelLinkDrag();
+      this.#cancelNodeDrag();
       this.#commitChain();
     });
 
@@ -2369,11 +2484,11 @@ export class CanvasView {
       return;
     }
     if (!this.#drag) return;
-    const dx = (clientX - this.#drag.startX) / this.#zoom;
-    const dy = (clientY - this.#drag.startY) / this.#zoom;
+    const sx = clientX - this.#drag.startX;
+    const sy = clientY - this.#drag.startY;
 
-    // 死区 4px，避免点击时误判为拖动
-    if (!this.#drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    // 死区按屏幕像素判，缩放再小也不会手抖一下就把卡带跑
+    if (!this.#drag.moved && Math.abs(sx) + Math.abs(sy) < DRAG_SLOP) return;
 
     // 一旦真的开始拖动，取消长按判定（拖动 ≠ 长按）
     if (this.#longPressTimer) {
@@ -2386,8 +2501,8 @@ export class CanvasView {
     const el = this.#nodeEls.get(this.#drag.id);
     if (!el) return;
     // 坐标可以为负：画布是无限的，撞不到任何边界
-    const nx = Math.round(this.#drag.origX + dx);
-    const ny = Math.round(this.#drag.origY + dy);
+    const nx = Math.round(this.#drag.origX + sx / this.#zoom);
+    const ny = Math.round(this.#drag.origY + sy / this.#zoom);
     const lx = nx - this.#layerOrigin.x;
     const ly = ny - this.#layerOrigin.y;
     if (el.style.left === `${lx}px` && el.style.top === `${ly}px`) return;

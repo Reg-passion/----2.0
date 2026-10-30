@@ -40,8 +40,11 @@ interface MountSpec {
   danger: boolean;
   /** 打开后焦点落在哪个按钮上 */
   focus: "ok" | "cancel";
-  /** 回车是否直接确认 */
-  enterSubmits: boolean;
+  /**
+   * 回车怎么算确认。
+   * `always` 直接提交；`modifier` 只认 Ctrl/⌘+回车（多行框里回车留给换行）；`never` 回车不动。
+   */
+  enterSubmits: "always" | "modifier" | "never";
   onOk: () => void;
   onAlt?: () => void;
   onCancel: () => void;
@@ -134,15 +137,19 @@ function mount(spec: MountSpec): void {
   openDialogs.push(dismiss);
 
   const onKey = (e: KeyboardEvent): void => {
+    // 只认栈顶那一层：叠了框时，底下那层的监听器先注册、会先跑，
+    // 不加这道判据，按一次 Esc 关掉的是压在下面的框。
+    if (openDialogs[openDialogs.length - 1] !== dismiss) return;
     if (e.key === "Escape") {
       e.preventDefault();
-      e.stopPropagation();
+      e.stopImmediatePropagation();
       finish(spec.onCancel);
       return;
     }
-    if (e.key === "Enter" && spec.enterSubmits) {
+    if (e.key === "Enter" && spec.enterSubmits !== "never") {
+      if (spec.enterSubmits === "modifier" && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      e.stopPropagation();
+      e.stopImmediatePropagation();
       finish(spec.onOk);
     }
   };
@@ -190,7 +197,8 @@ export function askText(opts: AskTextOptions): Promise<string | null> {
       cancelText: "取消",
       danger: false,
       focus: "ok",
-      enterSubmits: true,
+      // 多行框里的回车是换行，不是提交
+      enterSubmits: opts.multiline ? "modifier" : "always",
       onOk: () => resolve(control.value),
       onCancel: () => resolve(null),
     });
@@ -212,7 +220,7 @@ export function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
       danger: Boolean(opts.danger),
       // 删除类确认默认把焦点给「取消」：回车不该顺手删掉东西
       focus: opts.danger ? "cancel" : "ok",
-      enterSubmits: false,
+      enterSubmits: "never",
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
     });
@@ -242,7 +250,7 @@ export function choiceDialog(opts: ChoiceOptions): Promise<"ok" | "alt" | null> 
       danger: false,
       // 推荐项拿焦点，但它不危险：回车在这颗框里本来也不直接提交
       focus: "ok",
-      enterSubmits: false,
+      enterSubmits: "never",
       onOk: () => resolve("ok"),
       onAlt: () => resolve("alt"),
       onCancel: () => resolve(null),
@@ -260,7 +268,7 @@ export function alertDialog(message: string, title = "提示"): Promise<void> {
       cancelText: null,
       danger: false,
       focus: "ok",
-      enterSubmits: true,
+      enterSubmits: "always",
       onOk: () => resolve(),
       onCancel: () => resolve(),
     });
@@ -292,7 +300,7 @@ export function panelDialog(opts: PanelOptions): Promise<boolean> {
       cancelText: opts.cancelText ?? "取消",
       danger: false,
       focus: opts.focus ?? "ok",
-      enterSubmits: false,
+      enterSubmits: "never",
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
     });
@@ -342,7 +350,7 @@ export function showTextDialog(opts: ShowTextOptions): Promise<void> {
       cancelText: null,
       danger: false,
       focus: "ok",
-      enterSubmits: false,
+      enterSubmits: "never",
       onOk: () => resolve(),
       onCancel: () => resolve(),
     });

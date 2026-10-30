@@ -119,15 +119,22 @@ export function toPlainText(text: string): string {
 }
 
 /**
+ * 遮住一个挖空后该显示成什么
+ *
+ * 挖空在界面上遮住时统一显示成等长的 ▢ 串（空白挖空给两个格），
+ * 三处渲染（导出文本、卡库翻卡、背诵浮层）都走这里，别各写一遍。
+ */
+export function maskHole(answer: string): string {
+  const len = Math.min(Math.max(answer.length, 2), 8);
+  return "（" + "▢".repeat(len) + "）";
+}
+
+/**
  * 生成「全部遮住」时的展示文本
  * 空白挖空显示为 ▢，有答案的挖空显示为相同长度的 ▢
  */
 export function toMaskedText(text: string): string {
   return parse(text)
-    .map((s) => {
-      if (s.type === "text") return s.text;
-      const len = s.answer.length || 2;
-      return "（" + "▢".repeat(Math.min(len, 8)) + "）";
-    })
+    .map((s) => (s.type === "text" ? s.text : maskHole(s.answer)))
     .join("");
 }

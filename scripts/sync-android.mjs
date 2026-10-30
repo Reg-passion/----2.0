@@ -10,9 +10,12 @@
  *
  * assets/ 顶层手工维护的 capacitor.config.json 与 capacitor.plugins.json 不在
  * public/ 里面，本脚本只重写 app/ 与 assets/public/ 这两个纯生成物目录。
+ *
+ * 先比对目录指纹：已经一致就整目录跳过，不产生任何写入（Gradle 不会白重跑资源任务）。
  */
 
-import { cpSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
 
 const ROOT = process.cwd();
@@ -46,20 +49,57 @@ function countFiles(dir) {
   return { files, tests };
 }
 
+/**
+ * 目录内容指纹：路径排序后逐个喂「相对路径 + 文件字节」。
+ * 用来判断镜像是不是已经和 dist/web 一字不差——是就别再删了重拷。
+ */
+function contentHash(dir) {
+  const list = [];
+  const walk = (d, prefix) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(join(d, entry.name), rel);
+      else if (!isTestArtifact(entry.name)) list.push(rel);
+    }
+  };
+  walk(dir, "");
+  const h = createHash("sha256");
+  for (const rel of list.sort()) {
+    h.write(rel);
+    h.write("\0");
+    h.write(readFileSync(join(dir, rel)));
+    h.write("\0");
+  }
+  return { hash: h.digest("hex").slice(0, 16), files: list.length };
+}
+
 if (!existsSync(join(SRC, "index.html"))) {
   console.error("[sync-android] 没找到 dist/web/index.html —— 先跑 npm run build");
   process.exit(1);
 }
 
 const src = countFiles(SRC);
-console.log(`[sync-android] 源 ${relativeLabel(SRC)}：${src.files} 个文件（测试产物 ${src.tests} 个）`);
+const srcSum = contentHash(SRC);
+console.log(
+  `[sync-android] 源 ${relativeLabel(SRC)}：${src.files} 个文件（测试产物 ${src.tests} 个）指纹 ${srcSum.hash}`,
+);
 
 for (const dest of TARGETS) {
+  const label = relativeLabel(dest);
+  // 已经一字不差就别删了重拷：整包重刷会让 Gradle 认为资源全变，后面每次构建都白重跑一遍打包
+  if (existsSync(join(dest, "index.html"))) {
+    const have = contentHash(dest);
+    if (have.hash === srcSum.hash) {
+      console.log(`[sync-android] -> ${label}：${have.files} 个文件，与源一致，跳过写入`);
+      continue;
+    }
+    console.log(`[sync-android] -> ${label}：指纹 ${have.hash} ≠ ${srcSum.hash}，重写`);
+  }
   rmSync(dest, { recursive: true, force: true });
   cpSync(SRC, dest, { recursive: true, filter: (p) => !isTestArtifact(p) });
   const after = countFiles(dest);
   console.log(
-    `[sync-android] -> ${relativeLabel(dest)}：${after.files} 个文件，测试产物 ${after.tests} 个` +
+    `[sync-android]    ${after.files} 个文件，测试产物 ${after.tests} 个` +
       (after.tests === 0 ? "" : "  ★ 仍有测试文件，检查 filter"),
   );
   console.log(`             剔掉 ${src.files - after.files} 个，${src.files} → ${after.files}`);

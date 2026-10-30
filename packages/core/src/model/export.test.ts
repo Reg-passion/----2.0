@@ -10,8 +10,12 @@ import {
   exportFileName,
   makePreImportSnapshot,
   parsePreImportSnapshot,
-  snapshotTimeLabel,
+  parsePreImportSnapshots,
+  PRE_IMPORT_KEEP,
+  pushPreImportSnapshot,
   serializeExport,
+  snapshotTimeLabel,
+  type PreImportSnapshot,
 } from "./export.ts";
 import { collectExportCollapsed, collectLegacyCollapsed, normalizeDB } from "./normalize.ts";
 
@@ -198,6 +202,35 @@ describe("导入前的留底", () => {
   it("collapsed 写成脏值也只认 truthy 的", () => {
     const snap = parsePreImportSnapshot({ at: 1, db: emptyDB(), collapsed: { a: 1, b: 0, c: "x", d: null } });
     expect(snap!.collapsed).toEqual({ a: true, c: true });
+  });
+
+  it("上一版只留一份（单对象）：照样认，不能当用户没留过底", () => {
+    const legacy = makePreImportSnapshot(sampleDB(), NO_FOLDS, 1_700_000_000_000);
+    const list = parsePreImportSnapshots(JSON.parse(JSON.stringify(legacy)));
+    expect(list.length).toBe(1);
+    expect(list[0]!.at).toBe(1_700_000_000_000);
+    expect(list[0]!.db.subjects["s_pol"]!.chapters["c1"]!.map.nodes[0]!.x).toBe(-420);
+  });
+
+  it("数组底按原顺序认，坏的那一条单独丢掉而不拖累整摞", () => {
+    const good = makePreImportSnapshot(emptyDB(), NO_FOLDS, 7);
+    const list = parsePreImportSnapshots([
+      { ...good, at: 30 },
+      { db: null },
+      { ...good, at: 12 },
+    ]);
+    expect(list.map((s) => s.at)).toEqual([30, 12]);
+    expect(parsePreImportSnapshots(null)).toEqual([]);
+    expect(parsePreImportSnapshots([])).toEqual([]);
+  });
+
+  it("压新底排最前，超过留底份数就从最旧那份扔掉", () => {
+    let list: PreImportSnapshot[] = [];
+    for (const at of [1, 2, 3, 4]) {
+      list = pushPreImportSnapshot(list, makePreImportSnapshot(emptyDB(), NO_FOLDS, at));
+    }
+    expect(list.map((s) => s.at)).toEqual([4, 3]);
+    expect(list.length).toBe(PRE_IMPORT_KEEP);
   });
 
   it("时间说人话：当天只报时分，跨天补日期", () => {

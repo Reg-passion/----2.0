@@ -111,6 +111,34 @@ export function makePreImportSnapshot(
   return { at, db, collapsed: folded };
 }
 
+/** 留底留几份：只留一份的话，第二次整库覆盖就把唯一退路顶掉了，而选错文件往往正是连着试两次 */
+export const PRE_IMPORT_KEEP = 2;
+
+/**
+ * 读留底：现在存的是「最近几份」的数组（新的在前），旧版只有单独一份对象。
+ * 两种形状都要认——用户库里可能正躺着上一版留的那一份，不能当他不存在。
+ */
+export function parsePreImportSnapshots(raw: unknown): PreImportSnapshot[] {
+  if (Array.isArray(raw)) {
+    const out: PreImportSnapshot[] = [];
+    for (const item of raw) {
+      const snap = parsePreImportSnapshot(item);
+      if (snap) out.push(snap);
+    }
+    return out;
+  }
+  const single = parsePreImportSnapshot(raw);
+  return single ? [single] : [];
+}
+
+/** 压一份新底进去：新的排最前，超出的从最旧那份扔掉 */
+export function pushPreImportSnapshot(
+  list: PreImportSnapshot[],
+  snap: PreImportSnapshot,
+): PreImportSnapshot[] {
+  return [snap, ...list].slice(0, PRE_IMPORT_KEEP);
+}
+
 /** 读底：形状不认识就当没有，别让一份脏留底把管理菜单卡死 */
 export function parsePreImportSnapshot(raw: unknown): PreImportSnapshot | null {
   if (raw == null || typeof raw !== "object") return null;

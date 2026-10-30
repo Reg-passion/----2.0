@@ -19,6 +19,7 @@ import { isCardType } from "../notes/notes.ts";
 import {
   defaultSettings,
   emptyDB,
+  SCHEMA_VERSION,
   type Card,
   type Chapter,
   type ChapterId,
@@ -32,6 +33,7 @@ import {
 } from "./db.ts";
 import { createTextBlock, splitBlocks } from "../reader/blocks.ts";
 import { sanitizeClozes } from "../reader/cloze.ts";
+import { makeBlockId } from "./ids.ts";
 import {
   isClozeMode,
   isSplitRule,
@@ -132,13 +134,20 @@ function normalizeMap(input: unknown): MapDoc {
  * 兼容旧结构（旧的 Block 只有 text 一个字段）：
  *   旧：{ id, text }         → 自动拆成 { question: 第一行, answer: 剩余 }
  *   新：{ id, question, answer } → 原样保留
+ *
+ * noteKey 只用来给缺 id 的旧卡兜底命名：并本时按 id 去重，光用行号的话
+ * 两本的第 0 张都叫 b_0，后一本的卡会被当成重复项整片丢掉。
  */
-function normalizeCard(item: unknown, index: number): Card | null {
+function normalizeCard(item: unknown, index: number, noteKey?: string): Card | null {
   if (item == null || typeof item !== "object") return null;
   const raw = item as Record<string, unknown>;
 
   const id =
-    typeof raw.id === "string" && raw.id !== "" ? raw.id : `b_${index}`;
+    typeof raw.id === "string" && raw.id !== ""
+      ? raw.id
+      : noteKey
+        ? `b_${noteKey}_${index}`
+        : `b_${index}`;
 
   // 新结构
   if (typeof raw.question === "string" || typeof raw.answer === "string") {
@@ -183,16 +192,29 @@ function normalizeCard(item: unknown, index: number): Card | null {
   return null;
 }
 
-function normalizeCards(input: unknown): Card[] {
+/** 两张卡是不是同一张（id 相同且内容一字不差），用来区分「真重复」和「id 撞车的两张卡」 */
+function sameCard(a: Card, b: Card): boolean {
+  return (
+    a.question === b.question &&
+    a.answer === b.answer &&
+    a.type === b.type &&
+    a.star === b.star
+  );
+}
+
+function normalizeCards(input: unknown, noteKey?: string): Card[] {
   const raw = Array.isArray(input) ? input : [];
   const out: Card[] = [];
-  const seen = new Set<string>();
+  const byId = new Map<string, Card>();
 
   raw.forEach((item, i) => {
-    const card = normalizeCard(item, i);
+    const card = normalizeCard(item, i, noteKey);
     if (!card) return;
-    if (seen.has(card.id)) return;
-    seen.add(card.id);
+    const prev = byId.get(card.id);
+    if (prev && sameCard(prev, card)) return;
+    // id 撞了但内容不同 = 两张不同的卡，重发 id 都留下，别静默丢一张
+    if (prev) card.id = makeBlockId();
+    byId.set(card.id, card);
     out.push(card);
   });
 
@@ -210,7 +232,7 @@ function normalizeNote(id: string, input: unknown): Note | null {
   return {
     id: id as Note["id"],
     title: toStringValue(n.title) || "未命名笔记",
-    cards: normalizeCards(cardsSource),
+    cards: normalizeCards(cardsSource, id),
     createdAt: typeof n.createdAt === "number" ? n.createdAt : now,
     updatedAt: typeof n.updatedAt === "number" ? n.updatedAt : now,
     ...(Array.isArray(n.tags) ? { tags: n.tags.filter((t) => typeof t === "string") } : {}),
@@ -327,7 +349,7 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
 
   list.sort((a, b) => a.createdAt - b.createdAt);
   const keep = list[0]!;
-  const seen = new Set<string>();
+  const byId = new Map<string, Card>();
   const cards: Card[] = [];
   let createdAt = keep.createdAt;
   let updatedAt = keep.updatedAt;
@@ -336,8 +358,12 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
     createdAt = Math.min(createdAt, note.createdAt);
     updatedAt = Math.max(updatedAt, note.updatedAt);
     for (const card of note.cards) {
-      if (seen.has(card.id)) continue;
-      seen.add(card.id);
+      const prev = byId.get(card.id);
+      if (prev && sameCard(prev, card)) continue;
+      // 旧卡没 id 时两本的第 0 张会撞成同一个 b_0，内容却是两张不同的卡：
+      // 重发一个 id 都留下，按 id 去重只能用来去真重复
+      if (prev) card.id = makeBlockId();
+      byId.set(card.id, card);
       cards.push(card);
     }
   }
@@ -574,6 +600,32 @@ function sweepChapter(chapter: Chapter, notes: Record<string, Note>): void {
 }
 
 // ─────────────────────────── 顶层 ───────────────────────────
+
+/**
+ * 存档根节点是不是一份 DB
+ *
+ * 只守住「结构完全认不出」这一档（字符串、数组、缺 subjects），字段细节仍交给 normalizeDB。
+ * 用来区分「第一次打开还没有存档」和「存档坏了但 JSON 还能解析」——后者必须先留底，
+ * 否则空库在第一次落盘时就把原字节覆盖掉了。
+ */
+export function isDBLike(input: unknown): boolean {
+  if (input == null || typeof input !== "object" || Array.isArray(input)) return false;
+  const subjects = (input as { subjects?: unknown }).subjects;
+  return subjects != null && typeof subjects === "object" && !Array.isArray(subjects);
+}
+
+/**
+ * 存档是不是出自更高版本的 app
+ *
+ * normalizeDB 只认形状不认版本号：一份 v3 存档进来会被降级成 v2，新字段全被剥掉，
+ * 第一次落盘就把新档打残。而它形状是对的，isDBLike 放行、留底也不触发，坏得无声无息。
+ * 所以载入前要单独挡这一道，宁可不开也不改写。
+ */
+export function isFutureVersion(input: unknown): boolean {
+  if (input == null || typeof input !== "object" || Array.isArray(input)) return false;
+  const v = (input as { schemaVersion?: unknown }).schemaVersion;
+  return typeof v === "number" && Number.isFinite(v) && v > SCHEMA_VERSION;
+}
 
 /**
  * 规范化整个 DB

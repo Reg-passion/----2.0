@@ -3,9 +3,10 @@
  *
  * 存储键分离（原版这一点做对了，保留）：
  *   - 内容库：mindmap2-db-v1        —— 导图 / 笔记 / 章节，可导出备份
- *   - 视图态：mindmap2-view-v1      —— 折叠状态、当前章、当前模块，不进备份
+ *   - 视图态：mindmap2-view-v1      —— 当前章、当前模块等，不进备份（折叠是唯一例外：
+ *                                     备份文件顶部单独带一份 collapsed，换设备后折叠还在）
  *   - 设置：  mindmap2-settings-v1  —— 主题、字号
- *   - 留底：  mindmap2-preimport-v1 —— 整库覆盖前的一份底，不进备份
+ *   - 留底：  mindmap2-preimport-v1 —— 整库覆盖前的最近两份底（新的在前），不进备份
  *
  * ★ 铁律（来自原版 AGENTS.md）：
  *   「进度只写自己的键，绝不混进内容 DB（导出备份不带进度）」
@@ -19,13 +20,15 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  /** 枚举现有的键；缺实现时留底只覆盖写，不去清历史 */
+  keys?(): string[];
 }
 
 export const KEYS = {
   db: "mindmap2-db-v1",
   view: "mindmap2-view-v1",
   settings: "mindmap2-settings-v1",
-  /** 整库覆盖前的留底，只有一份，撤回完就作废 */
+  /** 整库覆盖前的留底：最近两份，新的在前；撤回会把「撤回前的现状」再钉一份顶上去 */
   preimport: "mindmap2-preimport-v1",
 } as const;
 
@@ -59,6 +62,11 @@ export function loadJSON<T>(storage: StorageLike, key: string): LoadResult<T> {
     // 留底：把也许还能救的原始字节挪到备份键
     const backupKey = `${key}.broken-${Date.now()}`;
     try {
+      // 只留最近一份：同一份坏档每次启动都复制一遍，键会一直堆到配额见底，
+      // 到那时连留底都写不进去，真档就彻底救不回了
+      for (const k of storage.keys?.() ?? []) {
+        if (k.startsWith(`${key}.broken-`)) storage.removeItem(k);
+      }
       storage.setItem(backupKey, raw);
     } catch {
       return {
@@ -83,6 +91,17 @@ export function loadJSON<T>(storage: StorageLike, key: string): LoadResult<T> {
  */
 export function saveJSON(storage: StorageLike, key: string, value: unknown): void {
   storage.setItem(key, JSON.stringify(value));
+}
+
+/**
+ * 写入并回报序列化后的字节数
+ *
+ * 序列化本来就要做一次，把长度顺手交出去：撤销栈按「留下多少整库」设预算要用。
+ */
+export function saveJSONMeasured(storage: StorageLike, key: string, value: unknown): number {
+  const text = JSON.stringify(value);
+  storage.setItem(key, text);
+  return text.length;
 }
 
 /**

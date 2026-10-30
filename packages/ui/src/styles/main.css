@@ -530,6 +530,29 @@ body[data-pane="note"] .mm-crumb {
   text-overflow: ellipsis;
 }
 
+/* 写不进本机存储时的常驻徽标：平时整颗不出现，出现就不能消失到写成功为止 */
+.mm-save-state {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+  color: var(--danger);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+
+.mm-save-state[hidden] {
+  display: none;
+}
+
+.mm-save-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 /* 模块切换：导图 / 文字笔记 */
 .mm-module-tabs {
   display: flex;

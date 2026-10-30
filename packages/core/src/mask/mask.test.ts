@@ -188,6 +188,13 @@ describe("maskProgress", () => {
     revealNode(s, "b");
     expect(maskProgress(s, makeMap())).toEqual({ revealed: 2, total: 4 });
   });
+
+  it("调用方给了 centerId 就用人家的", () => {
+    const s = createMaskState();
+    activateMask(s);
+    // 排除的是 a（root 仍因 raw 跳过）：证明这个数没再自己走一遍图去找中心卡
+    expect(maskProgress(s, makeMap(), "a")).toEqual({ revealed: 0, total: 3 });
+  });
 });
 
 describe("findCenterId", () => {

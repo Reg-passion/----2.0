@@ -11,6 +11,7 @@ function memStorage(initial: Record<string, string> = {}): StorageLike & { dump(
     removeItem: (k) => {
       delete data[k];
     },
+    keys: () => Object.keys(data),
     dump: () => ({ ...data }),
   };
 }
@@ -43,6 +44,29 @@ describe("loadJSON", () => {
     const s = memStorage({ [KEYS.db]: "坏数据" });
     loadJSON(s, KEYS.db);
     expect(s.dump()[KEYS.db]).toBe("坏数据");
+  });
+
+  it("留底只留最近一份（同一份坏档反复启动不把配额吃光）", () => {
+    const s = memStorage({
+      [KEYS.db]: "坏数据",
+      [`${KEYS.db}.broken-111`]: "上一次启动的留底",
+      [`${KEYS.db}.broken-222`]: "再上一次的留底",
+    });
+    const r = loadJSON(s, KEYS.db);
+    const backups = Object.keys(s.dump()).filter((k) => k.startsWith(`${KEYS.db}.broken-`));
+    expect(backups).toEqual([r.backupKey]);
+    expect(s.dump()[r.backupKey!]).toBe("坏数据");
+    // 别的键不受牵连
+    expect(s.dump()[KEYS.view]).toBeUndefined();
+  });
+
+  it("留底不清别的键（只扫这一个键的 broken 前缀）", () => {
+    const s = memStorage({
+      [KEYS.db]: "坏数据",
+      [`${KEYS.view}.broken-111`]: "视图键的留底",
+    });
+    loadJSON(s, KEYS.db);
+    expect(s.dump()[`${KEYS.view}.broken-111`]).toBe("视图键的留底");
   });
 
   it("读取抛错时返回失败", () => {

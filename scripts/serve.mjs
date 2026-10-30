@@ -14,6 +14,8 @@ import { extname, join, normalize, resolve } from "node:path";
 
 const ROOT = resolve(process.cwd(), "dist/web");
 const PORT = Number(process.env.PORT ?? 5273);
+/** 显式开了才允许往后找空端口；默认占位即失败，见 listen 的注释 */
+const PORT_SHIFT = process.env.PORT_SHIFT === "1";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -57,12 +59,12 @@ const server = createServer(async (req, res) => {
 });
 
 /**
- * 监听端口，被占用时自动顺延到下一个
+ * 监听端口
  *
- * ★ 为什么需要：之前手动起的服务没关，再跑 serve 就直接 EADDRINUSE 崩掉，
- *   还得自己去查进程。自动换端口省掉这一步。
- * ★ 顺延时必须喊一嗓子：浏览器数据按端口隔离，新端口是空库（播种示例），
- *   不喊就会有人把空库当成自己的库（已经栽过两次）。
+ * ★ 被占用时默认直接退出，不顺延：浏览器数据按 origin 隔离，换了端口就是另一个库，
+ *   首次打开只会播种示例数据。已经有两个人把顺延后的空库当成自己的库，
+ *   拿它「整库覆盖」回 5273，真档被顶掉。宁可让第二次启动失败，也不能悄悄开出第二个库。
+ * ★ 确实要并排开第二个库（比如做隔离实测）：显式给 PORT，或加 PORT_SHIFT=1 让它自己往后找。
  * ★ 只打印真正绑上的端口：listen 的成功回调是 'listening' 监听器，失败那次
  *   注册的不会自删，顺延成功后会连着新回调一起触发，控制台就会先报旧端口
  *   再报新端口，把人直接带去空库。所以失败时要把成功回调摘掉。
@@ -81,18 +83,18 @@ function listen(port, tries = 10) {
 
   const onError = (err) => {
     server.removeListener("listening", onListening);
-    if (err.code === "EADDRINUSE" && tries > 0) {
+    if (err.code === "EADDRINUSE" && PORT_SHIFT && tries > 0) {
       console.log(`  端口 ${port} 被占用，试 ${port + 1} …`);
-      console.log(`  ⚠ 数据按端口隔离：你的库在占着 ${port} 的那个实例上。`);
-      console.log(`    ${port + 1} 是空库，首次打开只会播种示例数据；`);
-      console.log(`    不是故意要第二个库就关掉本窗口，直接开 http://127.0.0.1:${port}`);
+      console.log(`  ⚠ 数据按端口隔离：${port + 1} 是另一个库，首开只播种示例数据。`);
       listen(port + 1, tries - 1);
       return;
     }
     if (err.code === "EADDRINUSE") {
-      console.error(`\n  ✗ 5273-${port} 全都被占用了。`);
-      console.error(`    可能是之前开的服务没关（关掉那个窗口），或者换一个端口：`);
-      console.error(`    $env:PORT=8899; npm run serve\n`);
+      console.error(`\n  ✗ 端口 ${port} 已经被占用了，这个服务不顺延换端口（顺延＝悄悄换到另一个库上）。`);
+      console.error(`    多半是之前开的窗口没关：先看一眼   netstat -ano | findstr :${port}`);
+      console.error(`    要并排起第二个隔离实例（测试用，数据不共用）：`);
+      console.error(`      $env:PORT=5299; npm run serve`);
+      console.error(`    要让本脚本自己往后找空端口：$env:PORT_SHIFT=1（记得它开出来的是空库）\n`);
       process.exit(1);
     }
     throw err;
