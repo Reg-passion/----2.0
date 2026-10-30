@@ -645,6 +645,21 @@ describe("suggestChildPosition 新卡落位", () => {
   it("父卡不存在返回 0,0", () => {
     expect(suggestChildPosition({ nodes: [], links: [] }, "ghost")).toEqual({ x: 0, y: 0 });
   });
+
+  it("给实测尺寸就按实测避让：矮胖卡估出来薄，落位不能压在它身上", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "p", text: "父", x: 0, y: 0 },
+        { id: "k", text: "看着短", x: 300, y: 0 },
+      ],
+      links: [{ from: "p", to: "k" }],
+    };
+    const estimated = suggestChildPosition(map, "p");
+    const measured = suggestChildPosition(map, "p", { sizes: { k: { w: 120, h: 260 } } });
+    // 量出来 260 高的那张，底边在 260；估算只当它一行
+    expect(measured.y).toBeGreaterThanOrEqual(260 + 24);
+    expect(measured.y - estimated.y).toBeGreaterThan(100);
+  });
 });
 
 describe("suggestSiblingPosition 同级落位", () => {

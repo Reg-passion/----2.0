@@ -20,7 +20,12 @@
 
 import type { MapDoc, Node } from "../../../core/src/model/db.ts";
 import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
-import { hiddenByCollapse, revealCounts, withCollapsedView } from "../../../core/src/graph/collapse.ts";
+import {
+  hiddenByCollapse,
+  isFoldedIn,
+  revealCounts,
+  withCollapsedView,
+} from "../../../core/src/graph/collapse.ts";
 import { levelsOf } from "../../../core/src/graph/levels.ts";
 import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
 import {
@@ -971,7 +976,7 @@ export class CanvasView {
     if (kids > 0) {
       const btn = document.createElement("span");
       btn.className = "mm-fold-btn";
-      const isCollapsed = this.#collapsed[n.id] ?? n.isCollapsed ?? false;
+      const isCollapsed = isFoldedIn(n, this.#collapsed);
       // data-fold 给 CSS 用：展开态的「−」是纯装饰，只在悬停时露；折叠态的 N 是信息，常显。
       btn.dataset.fold = isCollapsed ? "on" : "off";
       if (isCollapsed) {

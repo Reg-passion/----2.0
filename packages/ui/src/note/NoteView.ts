@@ -18,8 +18,15 @@
  */
 
 import type { Card, CardType, Note, Subject } from "../../../core/src/model/db.ts";
-import { cardType, notebookOf, noteStats, studyCards } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
+import {
+  cardHaystack,
+  cardType,
+  notebookOf,
+  normalizeQuery,
+  noteStats,
+  studyCards,
+} from "../../../core/src/notes/notes.ts";
+import { countHoles, findHoles, maskHole } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
 import { alertDialog, confirmDialog } from "../ui/dialogs.ts";
 
@@ -1221,21 +1228,16 @@ export class NoteView {
   }
 
   #setQuery(raw: string): void {
-    const q = raw.trim().toLowerCase();
+    const q = normalizeQuery(raw);
     if (q === this.#libQuery) return;
     this.#libQuery = q;
     const book = this.#notebook();
     if (book) this.#renderList(book);
   }
 
-  /** 去掉（）【】只留字面：搜「赎买」要能命中「用（赎买）的方法」，也要能命中【赎买】 */
-  #plain(text: string): string {
-    return toPlainText(text).replace(/[【】]/g, "").toLowerCase();
-  }
-
   #matchesQuery(card: Card): boolean {
     if (!this.#libQuery) return true;
-    return `${this.#plain(card.question)}\n${this.#plain(card.answer)}`.includes(this.#libQuery);
+    return cardHaystack(card).includes(this.#libQuery);
   }
 
   /** 只换列表容器里的行：搜索行不动，敲到一半的字和光标才不会被吞掉 */

@@ -19,7 +19,7 @@
 
 import type { Card, CardType, Note, Subject } from "../model/db.ts";
 import { makeBlockId, makeNoteId } from "../model/ids.ts";
-import { countHoles } from "../cloze/parse.ts";
+import { countHoles, toPlainText } from "../cloze/parse.ts";
 
 // ─────────────────────────── 随身记定位 ───────────────────────────
 
@@ -70,6 +70,24 @@ export function cardType(card: Card): CardType {
 
 export function isCardType(v: unknown): v is CardType {
   return v === "basic" || v === "cloze";
+}
+
+/**
+ * 一张卡拿来比字的样子：正面 + 背面，扒掉（）【】标记再小写
+ *
+ * 卡库页内搜和「节点挂卡」选择器共用这一份，两个入口搜同一个词才会有同一个结果。
+ */
+export function cardHaystack(card: Card): string {
+  return `${plainForSearch(card.question)}\n${plainForSearch(card.answer)}`;
+}
+
+/** 搜索词归一化；返回空串表示没在搜 */
+export function normalizeQuery(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function plainForSearch(text: string): string {
+  return toPlainText(text).replace(/[【】]/g, "").toLowerCase();
 }
 
 /** 往随身记里加一张卡 */

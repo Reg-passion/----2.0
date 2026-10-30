@@ -553,12 +553,6 @@ export function compactSiblingsAfterFold(
 
   const gap = opts.gap ?? DEFAULTS.rowGap;
   const sizeOfNode = (n: Node): NodeSize => sizeOf(n, opts.sizes);
-  const boxOf = (n: Node): Box => ({
-    x: n.x,
-    y: n.y,
-    w: sizeOfNode(n).w,
-    h: sizeOfNode(n).h,
-  });
   const midOf = (n: Node): number => n.x + sizeOfNode(n).w / 2;
   const parentMid = midOf(parent);
   const sideOf = (n: Node): 1 | -1 | 0 => {
@@ -599,14 +593,18 @@ export function compactSiblingsAfterFold(
   if (moveIds.length === 0 || topMost === Infinity) return moved;
 
   let dy = foldedBottom + gap - topMost;
+  // 不能让上去的卡压住的那一批：包围盒算一次，别每挪一张就把全图重量一遍
+  const standing: Box[] = [];
+  for (const n of map.nodes) {
+    if (moveSet.has(n.id) || afterHidden.has(n.id)) continue;
+    standing.push(nodeBox(n, opts.sizes));
+  }
   for (const id of moveIds) {
     if (afterHidden.has(id)) continue;
     const n = adj.byId.get(id);
     if (!n) continue;
-    const b = boxOf(n);
-    for (const other of map.nodes) {
-      if (moveSet.has(other.id) || afterHidden.has(other.id)) continue;
-      const s = boxOf(other);
+    const b = nodeBox(n, opts.sizes);
+    for (const s of standing) {
       if (b.x >= s.x + s.w || b.x + b.w <= s.x) continue;
       // 整张在下面：上移碰不到它
       if (s.y >= b.y + b.h - 1) continue;
@@ -680,9 +678,16 @@ function overlaps(a: Box, b: Box): boolean {
  * 从 startY 往下找一个不压住任何卡片的位置
  *
  * 新卡宽高按默认值估（文字通常很短）；放完用户还可以拖。
+ * 已存在的卡要按实测尺寸算包围盒，否则量出来的长卡在这一步当成 36 高，新卡就压上去。
  */
-function findFreeY(map: MapDoc, box: Box, startY: number, gap = 24): number {
-  const others = map.nodes.map((n) => nodeBox(n));
+function findFreeY(
+  map: MapDoc,
+  box: Box,
+  startY: number,
+  sizes?: NodeSizes,
+  gap = 24,
+): number {
+  const others = map.nodes.map((n) => nodeBox(n, sizes));
   let y = startY;
   // 最多挪 200 次，避免异常数据导致死循环
   for (let guard = 0; guard < 200; guard++) {
@@ -705,6 +710,8 @@ export interface SuggestOptions {
   /** 新卡默认高度（估算用） */
   height?: number;
   columnGap?: number;
+  /** 画布实测出来的卡尺寸：有就按真尺寸避让 */
+  sizes?: NodeSizes;
 }
 
 /** 新子节点：放在父卡右边，垂直方向排在该父卡所有子节点的下面 */
@@ -727,11 +734,11 @@ export function suggestChildPosition(
 
   let startY = parent.y;
   if (kids.length > 0) {
-    startY = Math.max(...kids.map((kid) => kid.y + estimateNodeHeight(kid) + 24));
+    startY = Math.max(...kids.map((kid) => kid.y + sizeOf(kid, opts.sizes).h + 24));
   }
 
   const x = parent.x + gap;
-  const y = findFreeY(map, { x, y: startY, w: width, h: height }, startY);
+  const y = findFreeY(map, { x, y: startY, w: width, h: height }, startY, opts.sizes);
   return { x, y };
 }
 
@@ -750,8 +757,8 @@ export function suggestSiblingPosition(
 
   const width = opts.width ?? 120;
   const height = opts.height ?? 36;
-  const startY = node.y + estimateNodeHeight(node) + 24;
-  const y = findFreeY(map, { x: node.x, y: startY, w: width, h: height }, startY);
+  const startY = node.y + sizeOf(node, opts.sizes).h + 24;
+  const y = findFreeY(map, { x: node.x, y: startY, w: width, h: height }, startY, opts.sizes);
   return { x: node.x, y };
 }
 

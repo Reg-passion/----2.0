@@ -95,7 +95,7 @@ npm run serve
 
 | 命令 | 作用 |
 |---|---|
-| `npm test` | 跑全部测试（398 个） |
+| `npm test` | 跑全部测试（403 个） |
 | `npm run typecheck` | 类型检查 |
 | `npm run build` | 编译 + 拷贝资源到 `dist/web` |
 | `npm run sync:android` | `dist/web` → 安卓两处镜像（先删后拷、剔掉 `*.test.js`） |
@@ -257,7 +257,7 @@ npm run serve
 
 ## 测试覆盖
 
-**398 个测试**，重点钉住原版踩过的坑：
+**403 个测试**，重点钉住原版踩过的坑：
 
 | 坑 | 测试 |
 |---|---|

@@ -679,6 +679,7 @@ describe("normalizeDB 旧版（1.x）数据迁移", () => {
   });
 
   it("折叠点被单独收集给视图态", () => {
+    // 上面两条钉住「normalizeDB 不认 isCollapsed」，所以 boot 和导入两条路都得自己调这个收集器
     expect(collectLegacyCollapsed(legacyDB())).toEqual({ n1: true });
   });
 });

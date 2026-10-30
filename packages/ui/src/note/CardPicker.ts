@@ -6,7 +6,7 @@
  */
 
 import type { Card } from "../../../core/src/model/db.ts";
-import { cardType } from "../../../core/src/notes/notes.ts";
+import { cardHaystack, cardType, normalizeQuery } from "../../../core/src/notes/notes.ts";
 import { countHoles } from "../../../core/src/cloze/parse.ts";
 import { countMarks } from "../../../core/src/cloze/keywords.ts";
 import { panelDialog } from "../ui/dialogs.ts";
@@ -63,7 +63,7 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
     if (filter === "cloze" && type !== "cloze") return false;
     if (filter === "star" && !card.star) return false;
     if (!keyword) return true;
-    return (card.question + "\n" + card.answer).toLowerCase().includes(keyword);
+    return cardHaystack(card).includes(keyword);
   };
 
   const renderFilters = (): void => {
@@ -130,7 +130,7 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
   };
 
   search.addEventListener("input", () => {
-    keyword = search.value.trim().toLowerCase();
+    keyword = normalizeQuery(search.value);
     renderList();
   });
 

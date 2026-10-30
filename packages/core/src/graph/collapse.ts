@@ -12,7 +12,7 @@
  *   自由连线可能连成圈，DFS 要防环，且不能把折叠点自己藏掉（点谁收谁，它得留着）。
  */
 
-import type { MapDoc } from "../model/db.ts";
+import type { MapDoc, Node } from "../model/db.ts";
 import { buildAdjacency, type Adjacency } from "./adjacency.ts";
 
 /**
@@ -83,6 +83,16 @@ export function withCollapsedView(
     }),
     links: map.links,
   };
+}
+
+/**
+ * 这张卡此刻算不算收起
+ *
+ * 视图态优先；视图态没记到的才回落节点上的旧字段（2.0 之前折叠存在内容库里）。
+ * 画布画按钮和菜单判「能不能展开」都走这里，两处口径必须一样。
+ */
+export function isFoldedIn(node: Node, collapsed: Record<string, boolean>): boolean {
+  return collapsed[node.id] ?? node.isCollapsed === true;
 }
 
 /**

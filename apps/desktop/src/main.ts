@@ -85,6 +85,7 @@ import {
 } from "../../../packages/core/src/graph/layout.ts";
 import {
   hiddenByCollapse,
+  isFoldedIn,
   withCollapsedView,
 } from "../../../packages/core/src/graph/collapse.ts";
 import {
@@ -416,6 +417,11 @@ function boot(): void {
     ...defaultViewState(),
     ...(loadedView.ok && loadedView.value ? loadedView.value : {}),
   };
+  // 旧档把折叠写在节点上，而 normalizeDB 的白名单里没有 isCollapsed（剥掉了就不再落盘）。
+  // 导入那条路早就捞了一次，boot 没捞：view 键里没记到的节点会全展开，第一次存盘把底抹平。
+  if (loaded.ok && isDBLike(loaded.value)) {
+    initialView.collapsed = { ...collectLegacyCollapsed(loaded.value), ...initialView.collapsed };
+  }
   // 旧存档可能带着已经移除的阅读器页；统一拉回两个模块
   initialView.pane = initialView.pane === "note" ? "note" : "map";
   initialView.railOpen = initialView.railOpen !== false;
@@ -1212,7 +1218,7 @@ function boot(): void {
   function beginChildEditor(parentId: string): void {
     const map = mapNow();
     if (!map || !map.nodes.some((n) => n.id === parentId)) return;
-    const pos = suggestChildPosition(map, parentId);
+    const pos = suggestChildPosition(map, parentId, { sizes: canvas.cardSizes() });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
 
@@ -1220,7 +1226,7 @@ function boot(): void {
     const map = mapNow();
     if (!map || !map.nodes.some((n) => n.id === siblingId)) return;
     const parentId = buildAdjacency(map).parents.get(siblingId)?.[0] ?? null;
-    const pos = suggestSiblingPosition(map, siblingId);
+    const pos = suggestSiblingPosition(map, siblingId, { sizes: canvas.cardSizes() });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
 
@@ -1272,12 +1278,12 @@ function boot(): void {
     if (!map) return null;
 
     if (edit.action === "child") {
-      const pos = suggestChildPosition(map, nodeId);
+      const pos = suggestChildPosition(map, nodeId, { sizes: canvas.cardSizes() });
       return { x: pos.x, y: pos.y, parentId: nodeId };
     }
 
     const parentId = buildAdjacency(map).parents.get(nodeId)?.[0] ?? null;
-    const pos = suggestSiblingPosition(map, nodeId);
+    const pos = suggestSiblingPosition(map, nodeId, { sizes: canvas.cardSizes() });
     return { x: pos.x, y: pos.y, parentId };
   }
 
@@ -1299,7 +1305,7 @@ function boot(): void {
       m.links = m.links.filter((l) => !(l.from === parentId && l.to === id));
       if (grandId) m.links.push({ from: grandId, to: id });
 
-      const pos = suggestSiblingPosition(m, parentId);
+      const pos = suggestSiblingPosition(m, parentId, { sizes: canvas.cardSizes() });
       const n = m.nodes.find((item) => item.id === id);
       if (n) {
         n.x = Math.round(pos.x);
@@ -1402,18 +1408,8 @@ function boot(): void {
       after: viewStore.get().collapsed,
       sizes: canvas.cardSizes(),
     });
-    if (moved.size === 0) return;
-    mutateDB((db) => {
-      const m = mapNow(db);
-      if (!m) return;
-      for (const n of m.nodes) {
-        const p = moved.get(n.id);
-        if (p) {
-          n.x = p.x;
-          n.y = p.y;
-        }
-      }
-    }, false);
+    // 折叠是顺手整理的排布，不该占掉一格撤销
+    writePositions(moved, true, false);
   }
 
   /**
@@ -1436,18 +1432,7 @@ function boot(): void {
       stillHidden,
       canvas.cardSizes(),
     );
-    if (positions.size === 0) return;
-    mutateDB((db) => {
-      const m = mapNow(db);
-      if (!m) return;
-      for (const n of m.nodes) {
-        const p = positions.get(n.id);
-        if (p) {
-          n.x = p.x;
-          n.y = p.y;
-        }
-      }
-    }, false);
+    writePositions(positions, true, false);
   }
 
   /**
@@ -1486,7 +1471,7 @@ function boot(): void {
     if (!map || !node) return;
 
     const collapsible = (buildAdjacency(map).children.get(nodeId)?.length ?? 0) > 0;
-    const collapsed = viewStore.get().collapsed[nodeId] ?? node.isCollapsed ?? false;
+    const collapsed = isFoldedIn(node, viewStore.get().collapsed);
 
     const items: MenuItem[] = [
       { label: "编辑文字", onClick: () => canvas.startEditNode(nodeId) },

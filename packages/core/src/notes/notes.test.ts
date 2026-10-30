@@ -1,6 +1,7 @@
 import {
   addCard,
   cardFromText,
+  cardHaystack,
   cardType,
   createCard,
   createNote,
@@ -10,6 +11,7 @@ import {
   moveCardTo,
   notebookOf,
   noteStats,
+  normalizeQuery,
   removeCard,
   setCardType,
   studyCards,
@@ -296,5 +298,31 @@ describe("背诵顺序", () => {
     expect(order.map((c) => c.question).sort()).toEqual(["A", "B", "C", "D", "E"]);
     expect(order.map((c) => c.question)).not.toEqual(["A", "B", "C", "D", "E"]);
     expect(note.cards.map((c) => c.question)).toEqual(["A", "B", "C", "D", "E"]);
+  });
+});
+
+describe("cardHaystack 搜索口径", () => {
+  it("括号扒掉，跨括号的词也命中", () => {
+    const card = createCard("为什么要", "用（赎买）的方法实现和平改造");
+    expect(cardHaystack(card)).toContain("用赎买的方法");
+  });
+
+  it("【】关键词标记同样不进搜索串", () => {
+    const card = createCard("", "答案是【赎买】");
+    expect(cardHaystack(card)).toContain("是赎买");
+    expect(cardHaystack(card)).not.toContain("【");
+  });
+
+  it("大小写归一，查询侧去首尾空白", () => {
+    const card = createCard("What is AI?", "artificial intelligence");
+    const q = normalizeQuery("  Artificial ");
+    expect(q).toBe("artificial");
+    expect(cardHaystack(card).includes(q)).toBe(true);
+  });
+
+  it("正面背面都能搜到", () => {
+    const card = createCard("赎买", "用和平方式");
+    expect(cardHaystack(card)).toContain("赎买");
+    expect(cardHaystack(card)).toContain("和平方式");
   });
 });
