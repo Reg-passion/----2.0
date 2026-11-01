@@ -1678,6 +1678,71 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 }
 
+/* 子图角签：这张卡挂着子图时，左上角长出一截「子图 ›」纸签，点它直接进去。
+   和右下角的折叠签同一种做法（从边框长出来、底色 inherit 卡片），差别在两处：
+   一是描边不再跟卡片走。折叠签悬停才露，淡一档无妨；这签常显，卡片那根 #e1e3e6
+   的发丝线立不住，看着像没画完的框 —— 所以固定用 --line-strong，再加一层 el-1 把它从画布上抬起来。
+   二是尾巴缀一个 accent 色的 ›：常显的小东西光靠两个字说不清「我点了会怎样」，
+   箭头把「这是入口」写进形状里。圆角放开到 --r-2，跟卡片自己的圆角同档，不再是个方头。
+   放左上是因为右上角是连线圆点、右下角是折叠签、右中是笔记卡小签。 */
+.mm-node-submap {
+  position: absolute;
+  right: 100%;
+  top: -1px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 16px;
+  padding: 0 5px 0 6px;
+  border: 1px solid var(--line-strong);
+  /* 右边不描：签的右沿就压在卡片左边框的内侧，再画一根会变成 2px 的接缝，
+     悬停时更明显 —— 一圈紫框里夹着一条竖线，像签被切断了。让卡片自己的边框封口。 */
+  border-right: 0;
+  border-radius: var(--r-2) 0 0 var(--r-2);
+  background-color: inherit;
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  line-height: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  box-shadow: var(--el-1);
+  transition: color var(--d-1) var(--ease), border-color var(--d-1) var(--ease);
+}
+
+.mm-node-submap:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+/* 箭头只上色、不跟着 hover 变深：它是「入口」的记号，不是文字 */
+.mm-node-submap::after {
+  content: "›";
+  margin-left: 2px;
+  color: var(--accent);
+  font-weight: 800;
+  line-height: 1;
+}
+
+/* 触屏没有悬停：命中圈向外扩，签本身不用变大。
+   右边不扩（right:0 焊在卡片边框上）：扩进卡里就抢走「点卡片选中 / 拖动」的那条边。 */
+.mm-node-submap::before {
+  content: "";
+  position: absolute;
+  inset: -7px 0 -7px -7px;
+}
+
+/* 正在改文字时不添乱 */
+.mm-node.editing .mm-node-submap {
+  display: none;
+}
+
 /* 连线圆点：悬停 / 选中时出现，拖出去连父子线（空白长子卡、落到别的卡上收编它）。
    锚在右边框的「上」段 —— 下段是折叠签的位置，两者都是悬停才出现，
    若都压在卡片中线会互相盖住（圆点还有 inset:-5px 的透明命中圈，会吃掉签的点击）。 */
@@ -2488,6 +2553,21 @@ body[data-pane="note"] .mm-rail-map-only {
   /* 触屏没有悬停：展开态的签必须常驻，否则「收起这一支」这个动作根本点不到 */
   .mm-fold-btn[data-fold="off"] {
     opacity: 1;
+  }
+
+  /* 子图角签和折叠签同档放大。命中圈只往卡外的空档扩（right:0 焊住卡片边），
+     别把「点卡片选中 / 双击编辑」的左沿吃掉。箭头跟着字一起放大，不再单拧一档。 */
+  .mm-node-submap {
+    height: 24px;
+    padding: 0 8px 0 9px;
+    font-size: var(--fs-micro);
+    line-height: 22px;
+  }
+
+  .mm-node-submap::before {
+    content: "";
+    position: absolute;
+    inset: -14px 0 -14px -14px;
   }
 
   .mm-link-handle {

@@ -13,7 +13,6 @@ import type { MapDoc, Node } from "../model/db.ts";
 import type { Adjacency } from "./adjacency.ts";
 import { buildAdjacency } from "./adjacency.ts";
 import { findRootId } from "./levels.ts";
-import { hiddenByCollapse, withCollapsedView } from "./collapse.ts";
 
 export interface NodePosition {
   x: number;
@@ -511,151 +510,6 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
   return positions;
 }
 
-// ─────────────────────────── 折叠后的局部收拢 ───────────────────────────
-
-export interface FoldCompactOptions {
-  /** 折叠后的视图态折叠表（调用方已经写入了这张卡） */
-  after: Record<string, boolean>;
-  /** 画布实测尺寸；折叠前量到的值正好覆盖刚藏起来的那一支 */
-  sizes?: NodeSizes;
-  /** 合拢后两张卡之间至少留的缝 */
-  gap?: number;
-}
-
-/**
- * 收起一张卡后，把同一侧、排在它下面的兄弟往上收，贴到折叠卡下沿
- *
- * 父卡、另一侧、以及和折叠卡本身咬在一起的兄弟一律不碰；x 坐标一个都不改，
- * 保持用户手工摆的横向位置。上移量还会被上方的卡挡住，宁可少收也不压卡。
- *
- * 收的是「折叠卡下沿到下一张同侧兄弟」的整段空档，不只折叠那一支刚让出来的
- * 高度——图里本来就有的大缝也一起收掉，收完才是排过版的样子。
- *
- * @returns 需要改坐标的卡；不需要收拢时返回空 Map
- */
-export function compactSiblingsAfterFold(
-  map: MapDoc,
-  foldedId: string,
-  opts: FoldCompactOptions,
-): Map<string, NodePosition> {
-  const moved = new Map<string, NodePosition>();
-  const adj = buildAdjacency(map);
-  const folded = adj.byId.get(foldedId);
-  if (!folded) return moved;
-  const parentId = (adj.parents.get(foldedId) ?? [])[0];
-  if (!parentId) return moved;
-  const parent = adj.byId.get(parentId);
-  if (!parent) return moved;
-
-  const afterHidden = hiddenByCollapse(withCollapsedView(map, opts.after));
-  // 这一支被更上面的折叠点一起藏掉了，屏幕上根本没有它，谈不上收
-  if (afterHidden.has(foldedId)) return moved;
-
-  const gap = opts.gap ?? DEFAULTS.rowGap;
-  const sizeOfNode = (n: Node): NodeSize => sizeOf(n, opts.sizes);
-  const midOf = (n: Node): number => n.x + sizeOfNode(n).w / 2;
-  const parentMid = midOf(parent);
-  const sideOf = (n: Node): 1 | -1 | 0 => {
-    const mid = midOf(n);
-    return mid < parentMid - 1 ? -1 : mid > parentMid + 1 ? 1 : 0;
-  };
-
-  const foldedSize = sizeOfNode(folded);
-  const foldedBottom = folded.y + foldedSize.h;
-  const foldedSide = sideOf(folded);
-  const moveIds: string[] = [];
-  const moveSet = new Set<string>();
-  let topMost = Infinity;
-
-  for (const sid of adj.children.get(parentId) ?? []) {
-    if (sid === foldedId) continue;
-    const sibling = adj.byId.get(sid);
-    if (!sibling || afterHidden.has(sid)) continue;
-    if (sideOf(sibling) !== foldedSide) continue;
-
-    const visible = visibleSubtree(adj, sid, afterHidden);
-    let top = Infinity;
-    for (const id of visible) {
-      const n = adj.byId.get(id);
-      if (n) top = Math.min(top, n.y);
-    }
-    // 和折叠卡本身咬在一起：硬挪会把它从卡上拖过去，跳过
-    if (top < foldedBottom - 1) continue;
-    topMost = Math.min(topMost, top);
-
-    // 连暂时藏着的后代一起挪，之后展开时支内相对位置还是原样
-    for (const id of fullSubtree(adj, sid)) {
-      if (moveSet.has(id)) continue;
-      moveSet.add(id);
-      moveIds.push(id);
-    }
-  }
-  if (moveIds.length === 0 || topMost === Infinity) return moved;
-
-  let dy = foldedBottom + gap - topMost;
-  // 不能让上去的卡压住的那一批：包围盒算一次，别每挪一张就把全图重量一遍
-  const standing: Box[] = [];
-  for (const n of map.nodes) {
-    if (moveSet.has(n.id) || afterHidden.has(n.id)) continue;
-    standing.push(nodeBox(n, opts.sizes));
-  }
-  for (const id of moveIds) {
-    if (afterHidden.has(id)) continue;
-    const n = adj.byId.get(id);
-    if (!n) continue;
-    const b = nodeBox(n, opts.sizes);
-    for (const s of standing) {
-      if (b.x >= s.x + s.w || b.x + b.w <= s.x) continue;
-      // 整张在下面：上移碰不到它
-      if (s.y >= b.y + b.h - 1) continue;
-      dy = Math.max(dy, s.y + s.h + gap - b.y);
-    }
-  }
-  dy = Math.min(0, Math.round(dy));
-  if (dy === 0) return moved;
-
-  for (const id of moveIds) {
-    const n = adj.byId.get(id);
-    if (!n) continue;
-    moved.set(id, { x: Math.round(n.x), y: Math.round(n.y + dy) });
-  }
-  return moved;
-}
-
-/** 这一支当前看得见的节点（含自己） */
-function visibleSubtree(adj: Adjacency, rootId: string, hidden: Set<string>): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>([rootId]);
-  const stack = [rootId];
-  for (let i = 0; i < stack.length; i++) {
-    const id = stack[i]!;
-    out.push(id);
-    for (const kid of adj.children.get(id) ?? []) {
-      if (seen.has(kid) || hidden.has(kid)) continue;
-      seen.add(kid);
-      stack.push(kid);
-    }
-  }
-  return out;
-}
-
-/** 这一支的全部后代（含藏着的），用来整支搬动 */
-function fullSubtree(adj: Adjacency, rootId: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>([rootId]);
-  const stack = [rootId];
-  for (let i = 0; i < stack.length; i++) {
-    const id = stack[i]!;
-    out.push(id);
-    for (const kid of adj.children.get(id) ?? []) {
-      if (seen.has(kid)) continue;
-      seen.add(kid);
-      stack.push(kid);
-    }
-  }
-  return out;
-}
-
 // ─────────────────────────── 新卡落位 ───────────────────────────
 
 interface Box {
@@ -780,6 +634,10 @@ const PARK_COL_STEP = 170; // 这一列放不下时，往右换列的列宽
  * 只动这一支，别的卡一个不碰；仍然藏着的卡不算障碍——它们的折叠点将来展开时
  * 会自己重找空位，不会一直留在旧坐标上（旧版 2026-10-12 修的「明明有空位却
  * 滑到最下面」就是障碍算成了全量数据）。
+ *
+ * ★ sizes 必须带上这一支每张卡的实测尺寸：刚露出来的卡还没渲染，缺了就只能按文字
+ * 估高估宽，块高、居中、列位全跟着偏，缝就忽大忽小（旧版不会，它先渲染一趟再排版）。
+ * 调用方要先拿画布把这批卡量出来（见 CanvasView.measureNodes）。
  *
  * @returns 刚露出来的卡的新坐标；root 不在结果里
  */

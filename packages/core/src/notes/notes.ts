@@ -17,8 +17,8 @@
  *   2. 节点上的 note 字段只是遗留的快捷引用，不参与本模块逻辑
  */
 
-import type { Card, CardType, Note, Subject } from "../model/db.ts";
-import { makeBlockId, makeNoteId } from "../model/ids.ts";
+import type { Card, CardType, Note, NoteChapter, Subject } from "../model/db.ts";
+import { makeBlockId, makeNoteChapterId, makeNoteId } from "../model/ids.ts";
 import { countHoles, toPlainText } from "../cloze/parse.ts";
 
 // ─────────────────────────── 随身记定位 ───────────────────────────
@@ -183,6 +183,88 @@ export function moveCardTo(note: Note, cardId: string, toIndex: number): boolean
   return true;
 }
 
+// ─────────────────────────── 章节细分 ───────────────────────────
+
+/**
+ * 章节是「总卡库之上的分组名」，不是另一本笔记：
+ * 卡仍按原顺序住在 note.cards 里，chapterId 只是一个归属标记。
+ *
+ * 一张卡最多归一 章 —— 按章背诵和芯片计数都靠这一条才不用去重。
+ * 旧卡不强制分章（用户 2026-10-30 明确「跳过」），「未分章」随时能筛。
+ */
+
+/** 已有章节；没分过章时是空数组 */
+export function chaptersOf(note: Note): NoteChapter[] {
+  return note.chapters ?? [];
+}
+
+/** 建一章，可顺带把挑中的卡归进去 */
+export function createChapter(
+  note: Note,
+  name: string,
+  cardIds: Iterable<string> = [],
+): NoteChapter {
+  const chapter: NoteChapter = { id: makeNoteChapterId(), name: name.trim() || "未命名章节" };
+  (note.chapters ??= []).push(chapter);
+  assignToChapter(note, cardIds, chapter.id);
+  note.updatedAt = Date.now();
+  return chapter;
+}
+
+/** 改名；空名不落库（由调用方提示） */
+export function renameChapter(note: Note, chapterId: string, name: string): boolean {
+  const chapter = chaptersOf(note).find((c) => c.id === chapterId);
+  const next = name.trim();
+  if (!chapter || !next) return false;
+  chapter.name = next;
+  note.updatedAt = Date.now();
+  return true;
+}
+
+/** 删章不删卡：成员卡摘掉归属标记，回到「未分章」 */
+export function deleteChapter(note: Note, chapterId: string): boolean {
+  const list = note.chapters;
+  if (!list) return false;
+  const idx = list.findIndex((c) => c.id === chapterId);
+  if (idx < 0) return false;
+  list.splice(idx, 1);
+  if (list.length === 0) delete note.chapters;
+  for (const card of note.cards) {
+    if (card.chapterId === chapterId) delete card.chapterId;
+  }
+  note.updatedAt = Date.now();
+  return true;
+}
+
+/**
+ * 批量归章；chapterId = null 表示移出（回到未分章）
+ *
+ * 返回真正改了几张卡：已经在该章的不重复写，章节不存在则一张不动。
+ */
+export function assignToChapter(
+  note: Note,
+  cardIds: Iterable<string>,
+  chapterId: string | null,
+): number {
+  if (chapterId !== null && !chaptersOf(note).some((c) => c.id === chapterId)) return 0;
+  const ids = new Set(cardIds);
+  let changed = 0;
+  for (const card of note.cards) {
+    if (!ids.has(card.id)) continue;
+    if ((card.chapterId ?? null) === chapterId) continue;
+    if (chapterId === null) delete card.chapterId;
+    else card.chapterId = chapterId;
+    changed++;
+  }
+  if (changed > 0) note.updatedAt = Date.now();
+  return changed;
+}
+
+/** 这一章里的卡（保持总库顺序） */
+export function cardsInChapter(note: Note, chapterId: string): Card[] {
+  return note.cards.filter((card) => card.chapterId === chapterId);
+}
+
 // ─────────────────────────── 快捷成卡 ───────────────────────────
 
 /**
@@ -240,6 +322,8 @@ export interface StudyOrderOptions {
   starOnly?: boolean;
   /** 打乱顺序 */
   shuffle?: boolean;
+  /** 只背这一章；缺省 / null = 整库 */
+  chapterId?: string | null;
   /** 可注入随机源，便于测试 */
   random?: () => number;
 }
@@ -250,7 +334,10 @@ export interface StudyOrderOptions {
  * 每次开始背诵都重新生成，不记录进度——用户明确不要「掌握度」那套。
  */
 export function studyCards(note: Note, opts: StudyOrderOptions = {}): Card[] {
-  const cards = opts.starOnly ? note.cards.filter((card) => card.star) : note.cards.slice();
+  const pool = opts.chapterId
+    ? note.cards.filter((card) => card.chapterId === opts.chapterId)
+    : note.cards;
+  const cards = opts.starOnly ? pool.filter((card) => card.star) : pool.slice();
   if (!opts.shuffle) return cards;
 
   const random = opts.random ?? Math.random;

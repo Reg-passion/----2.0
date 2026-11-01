@@ -27,13 +27,14 @@ import {
   type MapDoc,
   type Node,
   type Note,
+  type NoteChapter,
   type Settings,
   type SubMap,
   type Subject,
 } from "./db.ts";
 import { createTextBlock, splitBlocks } from "../reader/blocks.ts";
 import { sanitizeClozes } from "../reader/cloze.ts";
-import { makeBlockId } from "./ids.ts";
+import { makeBlockId, makeNoteChapterId } from "./ids.ts";
 import {
   isClozeMode,
   isSplitRule,
@@ -158,6 +159,10 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
     };
     if (raw.star) card.star = 1;
     if (isCardType(raw.type) && raw.type === "cloze") card.type = "cloze";
+    // 归属先原样带过来，normalizeNote 里再对着本章节表清悬空
+    if (typeof raw.chapterId === "string" && raw.chapterId !== "") {
+      card.chapterId = raw.chapterId;
+    }
     // 两面都空 → 丢掉
     if (!card.question.trim() && !card.answer.trim()) return null;
     return card;
@@ -221,6 +226,28 @@ function normalizeCards(input: unknown, noteKey?: string): Card[] {
   return out;
 }
 
+/**
+ * 章节表：只认 { id, name }，坏项丢掉、重 id 只留第一份
+ *
+ * 缺 id 的旧/手写章节目录补一个，名字空的给默认名 —— 宁可留个空章节，
+ * 也不让上面挂着的卡突然变成「未分章」。
+ */
+function normalizeNoteChapters(input: unknown): NoteChapter[] {
+  if (!Array.isArray(input)) return [];
+  const out: NoteChapter[] = [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (item == null || typeof item !== "object") continue;
+    const raw = item as Partial<NoteChapter>;
+    const id =
+      typeof raw.id === "string" && raw.id !== "" ? raw.id : makeNoteChapterId();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: toStringValue(raw.name).trim() || "未命名章节" });
+  }
+  return out;
+}
+
 function normalizeNote(id: string, input: unknown): Note | null {
   if (input == null || typeof input !== "object") return null;
   const n = input as Partial<Note> & { blocks?: unknown };
@@ -229,10 +256,23 @@ function normalizeNote(id: string, input: unknown): Note | null {
   // 兼容：旧数据用 blocks，新数据用 cards
   const cardsSource = Array.isArray(n.cards) ? n.cards : n.blocks;
 
+  const cards = normalizeCards(cardsSource, id);
+  const chapters = normalizeNoteChapters(n.chapters);
+  // 章节被删 / 存档被手改过 → 卡上的归属跟着清掉，别留一个筛不出来的幽灵章
+  if (chapters.length > 0) {
+    const ids = new Set(chapters.map((ch) => ch.id));
+    for (const card of cards) {
+      if (card.chapterId && !ids.has(card.chapterId)) delete card.chapterId;
+    }
+  } else {
+    for (const card of cards) delete card.chapterId;
+  }
+
   return {
     id: id as Note["id"],
     title: toStringValue(n.title) || "未命名笔记",
-    cards: normalizeCards(cardsSource, id),
+    cards,
+    ...(chapters.length > 0 ? { chapters } : {}),
     createdAt: typeof n.createdAt === "number" ? n.createdAt : now,
     updatedAt: typeof n.updatedAt === "number" ? n.updatedAt : now,
     ...(Array.isArray(n.tags) ? { tags: n.tags.filter((t) => typeof t === "string") } : {}),
@@ -353,11 +393,26 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
   const cards: Card[] = [];
   let createdAt = keep.createdAt;
   let updatedAt = keep.updatedAt;
+  const mergedChapters: NoteChapter[] = [];
+  const chapterIds = new Set<string>();
 
   for (const note of list) {
     createdAt = Math.min(createdAt, note.createdAt);
     updatedAt = Math.max(updatedAt, note.updatedAt);
+    // 章节跟着卡一起搬；id 撞了就换新 id，这一本里卡的归属同步重指
+    const chapterRemap = new Map<string, string>();
+    for (const chapter of note.chapters ?? []) {
+      let cid = chapter.id;
+      if (chapterIds.has(cid)) {
+        cid = makeNoteChapterId();
+        chapterRemap.set(chapter.id, cid);
+      }
+      chapterIds.add(cid);
+      mergedChapters.push(cid === chapter.id ? chapter : { ...chapter, id: cid });
+    }
     for (const card of note.cards) {
+      const moved = card.chapterId ? chapterRemap.get(card.chapterId) : undefined;
+      if (moved) card.chapterId = moved;
       const prev = byId.get(card.id);
       if (prev && sameCard(prev, card)) continue;
       // 旧卡没 id 时两本的第 0 张会撞成同一个 b_0，内容却是两张不同的卡：
@@ -369,6 +424,8 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
   }
 
   keep.cards = cards;
+  if (mergedChapters.length > 0) keep.chapters = mergedChapters;
+  else delete keep.chapters;
   keep.createdAt = createdAt;
   keep.updatedAt = updatedAt;
   keep.title = "随身记";

@@ -604,6 +604,24 @@ describe("placeRevealedBranch 展开找空位", () => {
     expect(pos.get("k11")!.x).toBe(pos.get("k1")!.x + w1 + 48);
     expect(pos.get("k11")!.y).toBe(pos.get("k1")!.y);
   });
+
+  it("给了实测尺寸就按实测排：块高、居中、行缝全认量出来的，不认文字估的", () => {
+    const f = parked("none");
+    // 实测和估算差得远（真卡一行 30、长卡三行 71，估算一律 +16 的皮），
+    // 只认估算的话缝会多出几像素、整支还会从父卡中线飘开——展开时看着就是「留白忽大忽小」
+    const sizes = { root: { w: 100, h: 40 }, k1: { w: 120, h: 20 }, k2: { w: 120, h: 80 } };
+    const pos = placeRevealedBranch(
+      { nodes: f.nodes, links: f.links },
+      "root",
+      f.revealed,
+      f.hidden,
+      sizes,
+    );
+    expect(pos.get("k1")!.x).toBe(648); // 500 + 实测宽 100 + 列缝 48
+    expect(pos.get("k1")!.y).toBe(257); // 父卡中线 320 − 实测块高 126 的一半
+    expect(pos.get("k2")!.y).toBe(303); // 257 + 实测 20 + 行缝 26
+    expect(pos.get("k2")!.y - (pos.get("k1")!.y + sizes.k1.h)).toBe(26);
+  });
 });
 
 describe("suggestChildPosition 新卡落位", () => {

@@ -699,6 +699,225 @@
   white-space: nowrap;
 }
 
+/* 卡库章节条：选择按钮 + 全部 / 各章芯片；多选时整条换成操作行 */
+.mm-chapter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  padding: 0 0 var(--s-3);
+}
+
+.mm-chapter-select {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-small);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+}
+
+.mm-chapter-select:hover {
+  border-color: var(--accent-line);
+}
+
+.mm-chapter-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mm-chapter-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mm-chapter-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.mm-chapter-chip {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.mm-chapter-pick {
+  height: 28px;
+  max-width: 170px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.mm-chapter-pick:hover {
+  color: var(--ink);
+}
+
+.mm-chapter-pick.on {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.mm-chapter-more {
+  padding: 0 8px;
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-small);
+  cursor: pointer;
+}
+
+.mm-chapter-more:hover {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.mm-chapter-hint {
+  flex: 0 0 auto;
+  font-size: var(--fs-small);
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+/* 多选操作行 */
+.mm-pick-count {
+  margin-right: auto;
+  font-size: var(--fs-small);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 多选时的卡片行：不摆输入框，只留勾选和一行预览 */
+.mm-pick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--s-3) var(--s-4);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mm-pick-card:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mm-pick-card.selected {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.mm-pick-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mm-select-box {
+  flex: 0 0 20px;
+  height: 20px;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.mm-pick-card.selected .mm-select-box {
+  border-color: var(--primary-fill);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+}
+
+.mm-pick-num {
+  font-size: var(--fs-small);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mm-pick-chapter {
+  max-width: 40%;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-full);
+  color: var(--accent-strong);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mm-pick-text {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 「归入章节」弹框里的单选列表 */
+.mm-chapter-target {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 46vh;
+  overflow: auto;
+}
+
+.mm-chapter-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-2);
+  font-size: var(--fs-ui);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.mm-chapter-target-row:hover {
+  background: var(--surface);
+}
+
+.mm-chapter-target-row input {
+  accent-color: var(--accent);
+}
+
 .mm-note-card-list {
   display: flex;
   flex-direction: column;
@@ -1739,6 +1958,25 @@
   /* 头部只剩背诵一个动作：拉通整行当主按钮 */
   .mm-note-head-actions .mm-btn.primary {
     flex: 1;
+  }
+
+  /* 章节条：芯片和选择按钮抬到 36px，手指点得着 */
+  .mm-chapter-select,
+  .mm-chapter-pick {
+    height: 36px;
+  }
+
+  .mm-chapter-more {
+    padding: 0 10px;
+    font-size: var(--fs-ui);
+  }
+
+  .mm-pick-card {
+    padding: var(--s-3);
+  }
+
+  .mm-pick-text {
+    font-size: var(--fs-body);
   }
 }
 

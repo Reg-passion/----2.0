@@ -166,6 +166,20 @@ export interface Card {
   type?: CardType;
   /** 重点卡 */
   star?: 1;
+  /** 归在哪一章（随身记章节 id）；没有 = 还没分章。一张卡最多归一 章 */
+  chapterId?: string;
+}
+
+/**
+ * 随身记章节 —— 总卡库之上的一个分组名
+ *
+ * 用户 2026-10-30 定的模型：总卡库不变，需要细分时从总库里挑几张卡、起个章节名。
+ * 章节只装名字，卡上的 chapterId 才是归属；删章节只摘标记，卡一张不少。
+ * 旧卡不强制分章（跳过），「未分章」永远能筛出来。
+ */
+export interface NoteChapter {
+  id: string;
+  name: string;
 }
 
 /**
@@ -188,6 +202,8 @@ export interface Note {
   title: string;
   /** 单问题卡列表 */
   cards: Card[];
+  /** 章节（可空数组/缺省 = 还没分过章）；顺序就是卡库芯片上的顺序 */
+  chapters?: NoteChapter[];
   createdAt: number;
   updatedAt: number;
   tags?: string[];

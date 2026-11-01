@@ -42,6 +42,11 @@ export function makeChapterId(): string {
   return `c_${randomPart(10)}`;
 }
 
+/** 随身记章节 id：和导图的章 id 分开前缀，日志里一眼能分清 */
+export function makeNoteChapterId(): string {
+  return `nc_${randomPart(8)}`;
+}
+
 export function makeReaderPageId(): string {
   return `r_${randomPart(10)}`;
 }

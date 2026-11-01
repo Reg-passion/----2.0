@@ -1,10 +1,15 @@
 import {
   addCard,
+  assignToChapter,
   cardFromText,
   cardHaystack,
   cardType,
+  cardsInChapter,
+  chaptersOf,
   createCard,
+  createChapter,
   createNote,
+  deleteChapter,
   ensureNotebook,
   isCardType,
   moveCard,
@@ -13,6 +18,7 @@ import {
   noteStats,
   normalizeQuery,
   removeCard,
+  renameChapter,
   setCardType,
   studyCards,
   toggleCardStar,
@@ -298,6 +304,85 @@ describe("背诵顺序", () => {
     expect(order.map((c) => c.question).sort()).toEqual(["A", "B", "C", "D", "E"]);
     expect(order.map((c) => c.question)).not.toEqual(["A", "B", "C", "D", "E"]);
     expect(note.cards.map((c) => c.question)).toEqual(["A", "B", "C", "D", "E"]);
+  });
+});
+
+describe("章节细分", () => {
+  function book(): { note: ReturnType<typeof createNote>; ids: string[] } {
+    const note = createNote("随身记");
+    addCard(note, "A", "");
+    addCard(note, "B", "");
+    addCard(note, "C", "");
+    return { note, ids: note.cards.map((c) => c.id) };
+  }
+
+  it("createChapter 建章并把挑中的卡归进去，其余留在未分章", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "  第一章  ", [ids[0]!, ids[2]!]);
+    expect(ch.name).toBe("第一章");
+    expect(chaptersOf(note)).toHaveLength(1);
+    expect(cardsInChapter(note, ch.id).map((c) => c.question)).toEqual(["A", "C"]);
+    expect(note.cards[1]!.chapterId).toBeUndefined();
+  });
+
+  it("空章节名给默认名", () => {
+    const { note } = book();
+    expect(createChapter(note, "   ").name).toBe("未命名章节");
+  });
+
+  it("一张卡只归一 章：再归入新章会从旧章移走", () => {
+    const { note, ids } = book();
+    const a = createChapter(note, "甲", [ids[0]!]);
+    const b = createChapter(note, "乙", [ids[0]!]);
+    expect(cardsInChapter(note, a.id)).toHaveLength(0);
+    expect(cardsInChapter(note, b.id)).toHaveLength(1);
+  });
+
+  it("assignToChapter(null) 移出章节，卡留在总库", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "甲", [ids[1]!]);
+    expect(assignToChapter(note, [ids[1]!], null)).toBe(1);
+    expect(note.cards).toHaveLength(3);
+    expect(chaptersOf(note)).toHaveLength(1);
+    expect(cardsInChapter(note, ch.id)).toHaveLength(0);
+    expect(note.cards[1]!.chapterId).toBeUndefined();
+  });
+
+  it("重复归入同一章不再记账", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "甲", [ids[0]!]);
+    expect(assignToChapter(note, [ids[0]!], ch.id)).toBe(0);
+    expect(assignToChapter(note, [ids[0]!], "ghost")).toBe(0);
+  });
+
+  it("renameChapter 改名，空名不改", () => {
+    const { note } = book();
+    const ch = createChapter(note, "旧名");
+    expect(renameChapter(note, ch.id, "新名")).toBe(true);
+    expect(chaptersOf(note)[0]!.name).toBe("新名");
+    expect(renameChapter(note, ch.id, "   ")).toBe(false);
+    expect(chaptersOf(note)[0]!.name).toBe("新名");
+  });
+
+  it("deleteChapter 只摘标记，卡一张不丢，最后一章删掉不留空数组", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "甲", [ids[0]!, ids[1]!]);
+    expect(deleteChapter(note, ch.id)).toBe(true);
+    expect(note.cards).toHaveLength(3);
+    expect(note.cards.every((c) => c.chapterId === undefined)).toBe(true);
+    expect("chapters" in note).toBe(false);
+    expect(deleteChapter(note, ch.id)).toBe(false);
+  });
+
+  it("studyCards 按章取卡，可与只看星标叠加", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "甲", [ids[0]!, ids[1]!]);
+    note.cards[0]!.star = 1;
+    expect(studyCards(note, { chapterId: ch.id }).map((c) => c.question)).toEqual(["A", "B"]);
+    expect(studyCards(note, { chapterId: ch.id, starOnly: true }).map((c) => c.question)).toEqual([
+      "A",
+    ]);
+    expect(studyCards(note, { chapterId: "ghost" })).toHaveLength(0);
   });
 });
 

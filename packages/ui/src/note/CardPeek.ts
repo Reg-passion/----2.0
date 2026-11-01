@@ -42,8 +42,10 @@ export class CardPeek {
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-label", "关联的笔记卡");
 
-    let current = -1;
-    const openAnswers = new Set<string>();
+    // 只挂一张卡时列表没有选择意义，直接进卡面，少点一层
+    let current = opts.cards.length === 1 ? 0 : -1;
+    // 平时翻卡就是看内容，答案直接摊开；复习模式仍先藏答案，留给自己想
+    const openAnswers = new Set<string>(opts.review ? [] : opts.cards.map((c) => c.id));
     const kwRevealed = new Set<string>();
     const holesRevealed = new Set<string>();
     let kwMasked = opts.review;
@@ -239,7 +241,12 @@ export class CardPeek {
       const type = cardType(card);
       const index = opts.cards.indexOf(card);
       const out: HTMLElement[] = [];
-      out.push(head(`第 ${index + 1} / ${opts.cards.length} 张`, opts.cards.length > 1));
+      out.push(
+        head(
+          opts.cards.length > 1 ? `第 ${index + 1} / ${opts.cards.length} 张` : "笔记卡",
+          opts.cards.length > 1,
+        ),
+      );
 
       const body = document.createElement("div");
       body.className = "mm-card-peek-body";

@@ -90,6 +90,8 @@ export interface CanvasCallbacks {
   onNodeContextMenu?: (id: string, clientX: number, clientY: number) => void;
   /** 点击节点上的笔记卡徽标（anchor 是徽标的屏幕矩形，用于贴边弹层） */
   onOpenNodeCards?: (id: string, anchor: NodeCardsAnchor) => void;
+  /** 点击节点上的「子图」角标（childId 是这张卡挂的子图文件 id） */
+  onOpenNodeSubmap?: (id: string, childId: string) => void;
   /** Ctrl 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
   onCreateLinks?: (from: string, targets: string[]) => void;
   /** 拖圆点落在空白：在落点长一张子卡（父子连线，可折叠） */
@@ -564,6 +566,43 @@ export class CanvasView {
     return out;
   }
 
+  /**
+   * 把还没渲染的卡先量一遍真尺寸，连缓存一起回整套表
+   *
+   * 展开那一瞬间，刚露出来的卡还没进 DOM：不量就只能按文字估高，估出来的高矮差几像素、
+   * 宽能差二十几，缝就忽大忽小、下一列跟着错位（旧版没这问题，它是先渲染一趟再排版）。
+   * 这里只给这批卡建一层用完就扔的临时卡，省掉旧版那一整趟全图重绘；量到的值写进尺寸缓存，
+   * 紧接着的那趟 render 会自己复核。
+   */
+  measureNodes(map: MapDoc, ids: string[]): Map<string, { w: number; h: number }> {
+    if (ids.length === 0) return this.cardSizes();
+    const want = new Set(ids);
+    const lv = levelsOf(map);
+    const adj = buildAdjacency(map);
+    const layer = document.createElement("div");
+    layer.className = "mm-node-layer";
+    // 和 #renderNodes 同一个量尺：层不够宽会把不限宽的卡挤成竖条
+    layer.style.width = `${MEASURE_W}px`;
+    layer.style.visibility = "hidden";
+    const els: HTMLElement[] = [];
+    for (const n of map.nodes) {
+      if (!want.has(n.id)) continue;
+      const el = this.#createNodeEl(n, lv.get(n.id) ?? 0, (adj.children.get(n.id) ?? []).length);
+      layer.append(el);
+      els.push(el);
+    }
+    // 必须挂进文档里才量得到；wrap 带着画布那套 CSS 变量，挂别处量出来的是另一套尺寸
+    this.wrap.append(layer);
+    for (const el of els) {
+      this.#knownSizes.set(el.dataset.id!, {
+        w: el.offsetWidth || NODE_MIN_W,
+        h: el.offsetHeight || NODE_MIN_H,
+      });
+    }
+    layer.remove();
+    return this.cardSizes();
+  }
+
   #fitTo(readable: boolean): void {
     this.#finishEdit("done");
     this.#cancelWheelZoom();
@@ -1026,6 +1065,27 @@ export class CanvasView {
         });
       });
       el.append(badge);
+    }
+
+    // 挂了子图：左上角长一截「子图」角签，点它直接进去（旧版 ▸ 角标的手感）
+    const childId = n.child;
+    if (childId) {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "mm-node-submap";
+      tab.textContent = "子图";
+      tab.title = "打开这节点的子图";
+      tab.setAttribute("aria-label", tab.title);
+      tab.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      tab.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.#finishEdit("done");
+        this.#callbacks.onOpenNodeSubmap?.(n.id, childId);
+      });
+      el.append(tab);
     }
 
     // 连线圆点：拖到空白长一张子卡，拖到别的卡上把它收编为子卡（按住 Ctrl 拖 = 关系线）
@@ -1823,6 +1883,19 @@ export class CanvasView {
       return;
     }
 
+    // 子图角签：一点就进子图，别让它变成拖卡
+    const subTab = target.closest(".mm-node-submap") as HTMLElement | null;
+    if (subTab) {
+      const nodeEl = subTab.closest(".mm-node") as HTMLElement | null;
+      const id = nodeEl?.dataset.id;
+      const childId = id ? this.#map.nodes.find((x) => x.id === id)?.child : undefined;
+      if (!id || !childId) return;
+      e.preventDefault();
+      if (this.#edit) this.#finishEdit("done");
+      this.#callbacks.onOpenNodeSubmap?.(id, childId);
+      return;
+    }
+
     const nodeEl = target.closest(".mm-node") as HTMLElement | null;
     if (nodeEl && !nodeEl.classList.contains("ghost")) {
       if (nodeEl.classList.contains("editing")) {
@@ -2153,7 +2226,7 @@ export class CanvasView {
       const target = e.target as HTMLElement;
       if (
         target.closest(
-          ".mm-node-editor, .mm-node-detail-toggle, .mm-fold-btn, .mm-link-handle",
+          ".mm-node-editor, .mm-node-detail-toggle, .mm-fold-btn, .mm-link-handle, .mm-node-submap",
         )
       ) {
         return;

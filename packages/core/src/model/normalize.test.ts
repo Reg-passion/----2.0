@@ -410,6 +410,74 @@ describe("normalizeMap 引用清洗", () => {
     expect(twice).toEqual(once);
   });
 
+  it("笔记章节：归属保真，悬空归属随章节表一起清", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          notes: {
+            nt1: {
+              title: "随身记",
+              createdAt: 1,
+              updatedAt: 1,
+              cards: [
+                { id: "b1", question: "一", answer: "x", chapterId: "nc_1" },
+                { id: "b2", question: "二", answer: "x", chapterId: "nc_ghost" },
+                { id: "b3", question: "三", answer: "x" },
+              ],
+              chapters: [
+                { id: "nc_1", name: "第一章" },
+                { id: "nc_1", name: "重号只留第一份" },
+                { name: "" },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const book = db.subjects["s1"]!.notes["nt1"]!;
+    expect(book.chapters).toHaveLength(2);
+    expect(book.chapters![0]!.name).toBe("第一章");
+    expect(book.chapters![1]!.name).toBe("未命名章节");
+    expect(book.chapters![1]!.id).not.toBe("nc_1");
+    expect(book.cards[0]!.chapterId).toBe("nc_1");
+    expect(book.cards[1]!.chapterId).toBeUndefined();
+    expect(book.cards[2]!.chapterId).toBeUndefined();
+  });
+
+  it("并本时章节一起并：id 撞车换号，卡上的归属跟着重指", () => {
+    const db = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          notes: {
+            oldBook: {
+              title: "早",
+              createdAt: 1,
+              updatedAt: 1,
+              chapters: [{ id: "nc_a", name: "甲的章" }],
+              cards: [{ id: "b1", question: "一", answer: "x", chapterId: "nc_a" }],
+            },
+            newBook: {
+              title: "晚",
+              createdAt: 2,
+              updatedAt: 2,
+              chapters: [{ id: "nc_a", name: "乙的章" }],
+              cards: [{ id: "b2", question: "二", answer: "x", chapterId: "nc_a" }],
+            },
+          },
+        },
+      },
+    });
+    const book = db.subjects["s1"]!.notes["oldBook"]!;
+    expect(book.cards.map((c) => c.question)).toEqual(["一", "二"]);
+    expect(book.chapters!.map((c) => c.name)).toEqual(["甲的章", "乙的章"]);
+    const ids = book.chapters!.map((c) => c.id);
+    expect(new Set(ids).size).toBe(2);
+    expect(book.cards[0]!.chapterId).toBe(ids[0]);
+    expect(book.cards[1]!.chapterId).toBe(ids[1]);
+  });
+
   it("悬空的 child（子图引用）被清洗", () => {
     const db = normalizeDB({
       subjects: {

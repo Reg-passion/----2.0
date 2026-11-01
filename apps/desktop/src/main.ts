@@ -76,7 +76,6 @@ import {
   detachToRelation,
 } from "../../../packages/core/src/graph/parentage.ts";
 import {
-  compactSiblingsAfterFold,
   placeRevealedBranch,
   suggestChildPosition,
   suggestSiblingPosition,
@@ -102,14 +101,19 @@ import {
 } from "../../../packages/core/src/mask/mask.ts";
 import {
   addCard,
+  assignToChapter,
   cardFromText,
   createCard,
+  createChapter,
   createNote,
+  // boot() 里已有删「导图章」的 deleteChapter，这是删「笔记章」的，别名分开
+  deleteChapter as deleteNoteChapter,
   ensureNotebook,
   moveCard,
   moveCardTo,
   notebookOf,
   removeCard,
+  renameChapter,
   setCardType,
   toggleCardStar,
   updateCardAnswer,
@@ -980,6 +984,9 @@ function boot(): void {
       },
       onNodeContextMenu: (id, clientX, clientY) => openNodeMenu(id, clientX, clientY),
       onOpenNodeCards: (id, anchor) => openNodeCards(id, anchor),
+      onOpenNodeSubmap: (_id, childId) => {
+        if (chapterNow()?.subMaps[childId]) openSubMap(childId);
+      },
       onCreateLinks: (from, targets) => createRelationLinks(from, targets),
       onCreateChildAt: (parentId, x, y) => {
         if (!mapNow()) return;
@@ -1055,20 +1062,25 @@ function boot(): void {
           book.updatedAt = Date.now();
         }, false);
       },
-      onQuickAdd: (text) => {
+      onQuickAdd: (text, chapterId) => {
         mutateDB((db) => {
           const subject = subjectNow(db);
           if (!subject) return;
           const book = ensureNotebook(subject);
-          book.cards.push(cardFromText(text));
+          // 章节视图里补的卡直接归这一章；「全部」里仍是未分章
+          const card = cardFromText(text);
+          book.cards.push(card);
+          if (chapterId) assignToChapter(book, [card.id], chapterId);
           book.updatedAt = Date.now();
         }, false);
       },
-      onAddCard: (type) => {
+      onAddCard: (type, chapterId) => {
         mutateDB((db) => {
           const subject = subjectNow(db);
           if (!subject) return;
-          addCard(ensureNotebook(subject), "", "", type);
+          const book = ensureNotebook(subject);
+          const card = addCard(book, "", "", type);
+          if (chapterId) assignToChapter(book, [card.id], chapterId);
         }, false);
       },
       onRemoveCard: (cardId, subjectId) => {
@@ -1114,7 +1126,35 @@ function boot(): void {
           if (note) moveCardTo(note, cardId, toIndex);
         }, false);
       },
-      onImport: () => importIntoNote(),
+      onCreateChapter: (name, cardIds, subjectId) => {
+        let id = "";
+        mutateDB((db) => {
+          const subject = subjectOf(subjectId, db);
+          const note = subject ? notebookOf(subject) : null;
+          if (!note) return;
+          id = createChapter(note, name, cardIds).id;
+        }, false);
+        return id;
+      },
+      onRenameChapter: (chapterId, name, subjectId) => {
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (note) renameChapter(note, chapterId, name);
+        }, false);
+      },
+      onDeleteChapter: (chapterId, subjectId) => {
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (note) deleteNoteChapter(note, chapterId);
+        }, false);
+      },
+      onAssignChapter: (cardIds, chapterId, subjectId) => {
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (note) assignToChapter(note, cardIds, chapterId);
+        }, false);
+      },
+      onImport: (chapterId) => importIntoNote(chapterId),
     },
   });
 
@@ -1376,9 +1416,11 @@ function boot(): void {
     const map = mapNow();
     const collapsedBefore = map ? { ...viewStore.get().collapsed } : {};
     const expanding = Boolean(map && collapsedBefore[id]);
-    const hiddenBefore = map
-      ? hiddenByCollapse(withCollapsedView(map, collapsedBefore))
-      : new Set<string>();
+    // 只有展开要算「这一趟露出哪些卡」；收起一张不牵动别的位置，什么都不用准备
+    const hiddenBefore =
+      map && expanding
+        ? hiddenByCollapse(withCollapsedView(map, collapsedBefore))
+        : new Set<string>();
     // 折叠字典和这一支让出来的坐标是同一次动作：分两趟渲会先闪一帧卡叠卡
     batchRender(() => {
       viewStore.update((v) => {
@@ -1387,29 +1429,14 @@ function boot(): void {
         else v.collapsed[id] = true;
       });
       saver.schedule();
-      if (map) {
+      if (map && expanding) {
         const hiddenAfter = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
         const revealed = [...hiddenBefore].filter((hid) => !hiddenAfter.has(hid));
-        // 纵向那一档整张重排；横排两档：收起只合拢同侧兄弟，展开只安顿刚露出来的这支
-        if (viewStore.get().layoutMode === "down") reflowAfterFold(map);
-        else if (expanding) tidyAfterExpand(id, revealed);
-        else compactAfterFold(map, id);
+        // 只有展开才自动排序：收起就是把这一支藏起来，别的卡留在原地
+        if (viewStore.get().layoutMode === "down") reflowAfterFold(map, revealed);
+        else tidyAfterExpand(id, revealed);
       }
     });
-  }
-
-  /**
-   * 收起后把同一侧、下面的兄弟往上收，贴到折叠卡下沿
-   *
-   * 折叠是「看的样子」，不收进撤销栈；横向位置和缩放都不碰。
-   */
-  function compactAfterFold(map: MapDoc, id: string): void {
-    const moved = compactSiblingsAfterFold(map, id, {
-      after: viewStore.get().collapsed,
-      sizes: canvas.cardSizes(),
-    });
-    // 折叠是顺手整理的排布，不该占掉一格撤销
-    writePositions(moved, true, false);
   }
 
   /**
@@ -1430,24 +1457,25 @@ function boot(): void {
       expandId,
       new Set(revealed),
       stillHidden,
-      canvas.cardSizes(),
+      // 这批卡此刻还没进 DOM，直接 cardSizes() 会退回按文字估的块头，缝就忽大忽小
+      canvas.measureNodes(map, revealed),
     );
     writePositions(positions, true, false);
   }
 
   /**
-   * 纵向那一档：收起 / 展开都整张图重排一遍
+   * 纵向那一档：展开时整张图重排一遍
    *
    * 这一档每张卡的 x 就是「第几层 × 缩进」，没有手工摆的横向位置要护着；
-   * 局部补位那套（只往上收同侧兄弟 / 只把露出来的一支下移）是为横排设计的，
-   * 换成大纲反而收不干净。整张重排在这里不会推平任何东西，因为位置本来就是算出来的。
+   * 局部补位那套（只把露出来的一支往下挪）是为横排设计的，
+   * 换成大纲会留下大段虚位。整张重排在这里不会推平任何东西，因为位置本来就是算出来的。
    */
-  function reflowAfterFold(map: MapDoc): void {
+  function reflowAfterFold(map: MapDoc, revealed: string[]): void {
     writePositions(
       tidyLayout(map, {
         mode: "down",
         collapsed: viewStore.get().collapsed,
-        sizes: canvas.cardSizes(),
+        sizes: canvas.measureNodes(map, revealed),
       }),
       true,
       false,
@@ -2373,7 +2401,7 @@ function boot(): void {
     return blocks.map((block) => cardFromText(block.text, block.isHeading));
   }
 
-  function importIntoNote(): void {
+  function importIntoNote(chapterId?: string | null): void {
     const subject = subjectNow();
     if (!subject) return;
 
@@ -2393,6 +2421,8 @@ function boot(): void {
           if (!s) return;
           const book = ensureNotebook(s);
           book.cards.push(...cards);
+          // 从章节视图导入的，整批直接归进这一章
+          if (chapterId) assignToChapter(book, cards.map((card) => card.id), chapterId);
           book.updatedAt = Date.now();
         });
       },

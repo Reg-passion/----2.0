@@ -17,18 +17,26 @@
  * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住关键词 / 打乱 / 只看星标。
  */
 
-import type { Card, CardType, Note, Subject } from "../../../core/src/model/db.ts";
+import type { Card, CardType, Note, NoteChapter, Subject } from "../../../core/src/model/db.ts";
 import {
   cardHaystack,
   cardType,
+  cardsInChapter,
+  chaptersOf,
   notebookOf,
   normalizeQuery,
   noteStats,
   studyCards,
 } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles, maskHole } from "../../../core/src/cloze/parse.ts";
+import { countHoles, findHoles, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
-import { alertDialog, confirmDialog } from "../ui/dialogs.ts";
+import {
+  alertDialog,
+  askText,
+  choiceDialog,
+  confirmDialog,
+  panelDialog,
+} from "../ui/dialogs.ts";
 
 const PHONE_MEDIA = "(max-width: 760px)";
 
@@ -38,6 +46,14 @@ function isPhone(): boolean {
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
+}
+
+/** 多选行上的一行预览：扒掉（）【】标记、压成一行，太长留给 CSS 截断 */
+function plainPreview(text: string): string {
+  return toPlainText(text)
+    .replace(/[【】]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /**
@@ -137,9 +153,10 @@ export interface NoteViewCallbacks {
   onOpenCards?: () => void;
   /** 造卡台存一张：subjectId 是「按下保存那一刻」的科目，动画这 200ms 里换了科也不会串到别科 */
   onSaveCard?: (question: string, answer: string, type: CardType, subjectId: string) => void;
-  /** 快捷输入条回车：main 用 cardFromText 成卡 */
-  onQuickAdd?: (text: string) => void;
-  onAddCard?: (type: CardType) => void;
+  /** 快捷输入条回车：main 用 cardFromText 成卡；正看着某一章时 chapterId 非空，新卡直接归进去 */
+  onQuickAdd?: (text: string, chapterId?: string | null) => void;
+  /** ＋问答卡 / ＋挖空卡；同上，章节视图里建的卡直接归进这一章 */
+  onAddCard?: (type: CardType, chapterId?: string | null) => void;
   /**
    * 下面这一组都要带 subjectId：卡片改动有 220ms 防抖，落笔时用户可能已经切了科、
    * 甚至那一科已经没了。让 main 在写库那一刻才去问「当下是哪科」就会把字塞进别的本子里，
@@ -156,7 +173,22 @@ export interface NoteViewCallbacks {
   onMoveCard?: (cardId: string, direction: -1 | 1, subjectId: string) => void;
   /** 拖拽排序落点：toIndex 是「抽出来之后」的目标下标 */
   onReorderCard?: (cardId: string, toIndex: number, subjectId: string) => void;
-  onImport?: () => void;
+  /**
+   * 章节：从总卡库挑几张卡 → 新建章节 / 归入已有章。
+   * 建章要回传新章 id，视图好把筛选落在这章上（main 同步建完就能拿到）。
+   */
+  onCreateChapter?: (
+    name: string,
+    cardIds: string[],
+    subjectId: string,
+  ) => string | undefined;
+  onRenameChapter?: (chapterId: string, name: string, subjectId: string) => void;
+  /** 删章只摘卡的归属，卡一张不删（core deleteChapter 保证） */
+  onDeleteChapter?: (chapterId: string, subjectId: string) => void;
+  /** chapterId = null 表示移出章节 */
+  onAssignChapter?: (cardIds: string[], chapterId: string | null, subjectId: string) => void;
+  /** 粘贴导入；正看着某一章时 chapterId 非空，导进来的卡直接归进这一章 */
+  onImport?: (chapterId?: string | null) => void;
 }
 
 export interface NoteViewOptions {
@@ -197,6 +229,8 @@ interface StudySession {
   kwRevealed: Set<string>;
   starOnly: boolean;
   shuffle: boolean;
+  /** 背哪一章；null = 整库（开始背诵那一刻定下，中途不变） */
+  chapterId: string | null;
 }
 
 /** 一次进行中的卡片拖拽 */
@@ -259,6 +293,14 @@ export class NoteView {
   #libInput: HTMLInputElement | null = null;
   #libCount: HTMLElement | null = null;
   #libTimer: number | null = null;
+  // 章节筛选：null = 全部；章节是总库之上的分组，筛选同样只看视图
+  #libChapter: string | null = null;
+  // 多选：挑总库里的卡建章 / 归章
+  #selecting = false;
+  #selected = new Set<string>();
+  #pickCountEl: HTMLElement | null = null;
+  #pickCreateBtn: HTMLButtonElement | null = null;
+  #pickAssignBtn: HTMLButtonElement | null = null;
 
   constructor(opts: NoteViewOptions) {
     this.#cb = opts.callbacks ?? {};
@@ -448,11 +490,19 @@ export class NoteView {
       if (this.#libTimer !== null) clearTimeout(this.#libTimer);
       this.#libTimer = null;
       this.#libQuery = "";
+      this.#libChapter = null;
+      this.#selecting = false;
+      this.#selected.clear();
     }
 
     if (flags.home !== this.#home) {
       this.#home = flags.home;
       this.#structureKey = null;
+      // 回造卡台就收掉多选：再回来时不该还挂着一排勾
+      if (this.#home) {
+        this.#selecting = false;
+        this.#selected.clear();
+      }
     }
     this.pane.classList.toggle("home", this.#home);
 
@@ -469,6 +519,11 @@ export class NoteView {
     }
 
     const book = this.#notebook();
+    // 章被删了（本页删的、撤销的、别处改的）：筛选落空就当「全部」，别让列表看着像整库空了
+    if (book && this.#libChapter && !chaptersOf(book).some((ch) => ch.id === this.#libChapter)) {
+      this.#libChapter = null;
+      this.#structureKey = null;
+    }
 
     // 背诵中不要被每次文本保存打断
     if (!changed && this.#study && book) return;
@@ -500,14 +555,27 @@ export class NoteView {
     return subject ? notebookOf(subject) : null;
   }
 
+  /** 当前筛选落到的那一章；「全部」或章节已被删 → null */
+  #activeChapter(book: Note): NoteChapter | null {
+    if (!this.#libChapter) return null;
+    return chaptersOf(book).find((ch) => ch.id === this.#libChapter) ?? null;
+  }
+
   /**
    * 卡库列表的「结构指纹」：只有真需要重排列表的变化才算变了——
    * 卡的顺序（id 序列）和类型（决定行里有哪些输入框）。
    * 星标不进这里：它为一张钮拆掉整个列表不值得（滚动位置、光标全丢），
    * 点星时自己改按钮，页头统计走 #updateHead()。
+   * 章节名和卡上的归属要进：芯片、分组和按章背诵都靠它们。
    */
   #signature(note: Note): string {
-    return note.cards.map((card) => `${card.id}:${cardType(card)}`).join("|");
+    const chapters = chaptersOf(note)
+      .map((ch) => `${ch.id}:${ch.name}`)
+      .join(",");
+    const cards = note.cards
+      .map((card) => `${card.id}:${cardType(card)}:${card.chapterId ?? ""}`)
+      .join("|");
+    return `${chapters}#${cards}`;
   }
 
   #metaText(note: Note): string {
@@ -518,6 +586,8 @@ export class NoteView {
     if (s.cloze > 0) bits.push(`${s.cloze} 挖空`);
     if (s.holes > 0) bits.push(`${s.holes} 处挖空`);
     if (s.starred > 0) bits.push(`${s.starred} 星标`);
+    const chapters = chaptersOf(note).length;
+    if (chapters > 0) bits.push(`${chapters} 章`);
     return bits.join(" · ");
   }
 
@@ -948,6 +1018,10 @@ export class NoteView {
     this.#libList = null;
     this.#libInput = null;
     this.#libCount = null;
+    // 章节条每次整条重画，旧的勾选计数 / 按钮引用一律作废
+    this.#pickCountEl = null;
+    this.#pickCreateBtn = null;
+    this.#pickAssignBtn = null;
 
     const subject = this.#currentSubject();
     const book = this.#notebook();
@@ -1135,22 +1209,32 @@ export class NoteView {
     const actions = document.createElement("div");
     actions.className = "mm-note-head-actions";
 
+    const chapter = book ? this.#activeChapter(book) : null;
+
     const importBtn = document.createElement("button");
     importBtn.className = "mm-btn";
     importBtn.textContent = "⇪ 粘贴导入";
     importBtn.title = "把讲义原文切成卡片";
     importBtn.addEventListener("click", () => {
       this.flush();
-      this.#cb.onImport?.();
+      // 章节视图里导入的卡直接归这一章，免得导完还得回总库再勾
+      this.#cb.onImport?.(chapter?.id ?? null);
     });
+
+    const scopeCount = !book
+      ? 0
+      : chapter
+        ? cardsInChapter(book, chapter.id).length
+        : book.cards.length;
 
     const studyBtn = document.createElement("button");
     studyBtn.className = "mm-btn primary";
-    studyBtn.textContent = "▶ 开始背诵";
-    studyBtn.disabled = !book || book.cards.length === 0;
+    studyBtn.textContent = chapter ? "▶ 背这一章" : "▶ 开始背诵";
+    studyBtn.disabled = scopeCount === 0;
+    studyBtn.title = chapter ? `只背「${chapter.name}」里的 ${scopeCount} 张卡` : "";
     studyBtn.addEventListener("click", () => {
       const target = this.#notebook();
-      if (target) void this.#startStudy(target);
+      if (target) void this.#startStudy(target, chapter?.id ?? null);
     });
 
     actions.append(importBtn, studyBtn);
@@ -1160,6 +1244,16 @@ export class NoteView {
 
   #renderEditor(subject: Subject, book: Note): void {
     const head = this.#bookHead(subject, book);
+
+    // 勾选表里只留还存在的卡：删卡 / 并本之后不能让幽灵 id 混进章节
+    if (this.#selecting) {
+      const ids = new Set(book.cards.map((c) => c.id));
+      for (const id of [...this.#selected]) {
+        if (!ids.has(id)) this.#selected.delete(id);
+      }
+    } else {
+      this.#selected.clear();
+    }
 
     const toolbar = document.createElement("div");
     toolbar.className = "mm-note-toolbar";
@@ -1185,7 +1279,14 @@ export class NoteView {
     this.#libList = list;
 
     // 快捷输入条：手机端常驻（桌面 CSS 藏掉），回车成卡
-    this.#content.append(head, toolbar, this.#libSearchRow(), list, this.#quickAddBar());
+    this.#content.append(
+      head,
+      toolbar,
+      this.#libSearchRow(),
+      this.#chapterBar(book),
+      list,
+      this.#quickAddBar(),
+    );
     this.#renderList(book);
     // 卡片刚插进文档才有布局；第一帧补一次同步，显示层才能让出滚动条的宽度
     this.#syncKeywordOverlays();
@@ -1235,9 +1336,313 @@ export class NoteView {
     if (book) this.#renderList(book);
   }
 
+  // ─────────────────────────── 章节条 + 多选 ───────────────────────────
+
+  /**
+   * 卡库上方的章节条：`选择` + 芯片（全部 / 各章 N 张）。
+   *
+   * 用户定的模型：总卡库不变，需要细分时从总库挑几张卡、再命名章节。
+   * 多选时整条换成操作行 —— 挑卡 →「新建章节…」或「归入…」。
+   */
+  #chapterBar(book: Note): HTMLElement {
+    const bar = document.createElement("div");
+    bar.className = "mm-chapter-bar" + (this.#selecting ? " picking" : "");
+    if (this.#selecting) {
+      this.#fillPickBar(bar, book);
+      return bar;
+    }
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "mm-chapter-select";
+    selectBtn.textContent = "☑ 选择";
+    selectBtn.title = "勾几张卡，给它们起个章节名";
+    selectBtn.addEventListener("click", () => this.#enterSelection());
+
+    const scroll = document.createElement("div");
+    scroll.className = "mm-chapter-scroll";
+    scroll.append(this.#chapterChip(null, "全部", book.cards.length));
+
+    const chapters = chaptersOf(book);
+    for (const chapter of chapters) {
+      scroll.append(
+        this.#chapterChip(chapter, chapter.name, cardsInChapter(book, chapter.id).length),
+      );
+    }
+
+    if (chapters.length === 0) {
+      const hint = document.createElement("span");
+      hint.className = "mm-chapter-hint";
+      hint.textContent = "选几张卡，给它们起个章节名";
+      scroll.append(hint);
+    }
+
+    bar.append(selectBtn, scroll);
+    return bar;
+  }
+
+  /** 一颗章节芯片；章节那颗带 ⋯（重命名 / 删章），「全部」那颗没有 */
+  #chapterChip(chapter: NoteChapter | null, name: string, count: number): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "mm-chapter-chip";
+
+    const active = this.#libChapter === (chapter ? chapter.id : null);
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "mm-chapter-pick" + (active ? " on" : "");
+    pick.textContent = `${name} ${count}`;
+    pick.title = chapter ? `只看「${name}」里的卡` : "看整库";
+    if (active) pick.setAttribute("aria-current", "true");
+    pick.addEventListener("click", () => this.#setChapterFilter(chapter ? chapter.id : null));
+    wrap.append(pick);
+
+    if (chapter) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "mm-chapter-more";
+      more.textContent = "⋯";
+      more.title = `重命名 / 删除「${name}」`;
+      more.setAttribute("aria-label", `管理章节「${name}」`);
+      more.addEventListener("click", () => void this.#chapterMenu(chapter));
+      wrap.append(more);
+    }
+    return wrap;
+  }
+
+  #setChapterFilter(id: string | null): void {
+    if (id === this.#libChapter) return;
+    this.flush();
+    this.#libChapter = id;
+    this.#renderContent();
+  }
+
+  /** 多选时那条操作行：已选几张 / 全选 / 新建章节 / 归入 / 取消 */
+  #fillPickBar(bar: HTMLElement, book: Note): void {
+    const count = document.createElement("span");
+    count.className = "mm-pick-count";
+    this.#pickCountEl = count;
+
+    const makeBtn = (label: string, primary = false): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mm-btn mm-btn-sm" + (primary ? " primary" : "");
+      btn.textContent = label;
+      return btn;
+    };
+
+    const all = makeBtn("全选");
+    all.title = "勾上当前筛出来的全部卡";
+    all.addEventListener("click", () => this.#pickAll(book));
+
+    const create = makeBtn("新建章节…", true);
+    create.addEventListener("click", () => void this.#createChapterFromSelection());
+    this.#pickCreateBtn = create;
+
+    let assign: HTMLButtonElement | null = null;
+    if (chaptersOf(book).length > 0) {
+      assign = makeBtn("归入…");
+      assign.title = "把勾中的卡归进已有章节，或移出章节";
+      assign.addEventListener("click", () => void this.#assignSelection());
+      this.#pickAssignBtn = assign;
+    } else {
+      this.#pickAssignBtn = null;
+    }
+
+    const cancel = makeBtn("取消");
+    cancel.addEventListener("click", () => this.#exitSelection());
+
+    bar.append(count, all, create, ...(assign ? [assign] : []), cancel);
+    this.#syncPickBar();
+  }
+
+  #syncPickBar(): void {
+    const n = this.#selected.size;
+    if (this.#pickCountEl) this.#pickCountEl.textContent = `已选 ${n} 张`;
+    if (this.#pickCreateBtn) this.#pickCreateBtn.disabled = n === 0;
+    if (this.#pickAssignBtn) this.#pickAssignBtn.disabled = n === 0;
+  }
+
+  #enterSelection(): void {
+    this.flush();
+    this.#selecting = true;
+    this.#selected.clear();
+    this.#renderContent();
+  }
+
+  #exitSelection(): void {
+    this.#selecting = false;
+    this.#selected.clear();
+    this.#renderContent();
+  }
+
+  /** 全选 / 取消全选：只作用于当前屏上筛出来的卡 */
+  #pickAll(book: Note): void {
+    const shown = this.#shownEntries(book);
+    const allPicked = shown.length > 0 && shown.every((entry) => this.#selected.has(entry.card.id));
+    for (const entry of shown) {
+      if (allPicked) this.#selected.delete(entry.card.id);
+      else this.#selected.add(entry.card.id);
+    }
+    this.#renderList(book);
+    this.#syncPickBar();
+  }
+
+  #togglePicked(cardId: string, row: HTMLElement): void {
+    const on = !this.#selected.has(cardId);
+    if (on) this.#selected.add(cardId);
+    else this.#selected.delete(cardId);
+    row.classList.toggle("selected", on);
+    row.setAttribute("aria-checked", on ? "true" : "false");
+    const box = row.querySelector(".mm-select-box");
+    if (box) box.textContent = on ? "✓" : "";
+    this.#syncPickBar();
+  }
+
+  async #createChapterFromSelection(): Promise<void> {
+    const book = this.#notebook();
+    if (!book || this.#selected.size === 0) return;
+    const name = await askText({
+      title: "新建章节",
+      value: `第 ${chaptersOf(book).length + 1} 章`,
+      placeholder: "例如：第一章 马克思主义",
+      hint: `已选 ${this.#selected.size} 张卡`,
+    });
+    if (name === null) return;
+    if (!name.trim()) {
+      await alertDialog("先给章节起个名字。", "没建成");
+      return;
+    }
+    // 弹框期间数据可能被撤销 / 别处改过：只拿此刻还存在的卡去建章
+    const latest = this.#notebook();
+    if (!latest) return;
+    for (const id of [...this.#selected]) {
+      if (!latest.cards.some((card) => card.id === id)) this.#selected.delete(id);
+    }
+    if (this.#selected.size === 0) return;
+
+    this.flush();
+    const id = this.#cb.onCreateChapter?.(name.trim(), [...this.#selected], this.#owningSid());
+    this.#selecting = false;
+    this.#selected.clear();
+    // 建完直接停在这章上看结果；main 没接回调就退回全部
+    this.#libChapter = id ?? null;
+    this.#renderContent();
+  }
+
+  async #assignSelection(): Promise<void> {
+    const book = this.#notebook();
+    if (!book || this.#selected.size === 0) return;
+    const chapters = chaptersOf(book);
+    if (chapters.length === 0) return;
+
+    const target = await this.#askChapterTarget(chapters, this.#selected.size);
+    if (target === undefined) return;
+
+    const latest = this.#notebook();
+    if (!latest) return;
+    const ids = [...this.#selected].filter((id) => latest.cards.some((card) => card.id === id));
+    if (ids.length === 0) return;
+
+    this.flush();
+    this.#cb.onAssignChapter?.(ids, target, this.#owningSid());
+    this.#selecting = false;
+    this.#selected.clear();
+    // 归进哪章就停在哪章看结果；移出则留在原视图，卡从当前筛选里消失是预期
+    if (target) this.#libChapter = target;
+    this.#renderContent();
+  }
+
+  /** 归入哪一章：单选列表（章节 + 「移出章节」）；取消返回 undefined */
+  async #askChapterTarget(
+    chapters: NoteChapter[],
+    count: number,
+  ): Promise<string | null | undefined> {
+    const body = document.createElement("div");
+    body.className = "mm-chapter-target";
+    const group = `mm-chapter-target-${Math.random().toString(36).slice(2, 8)}`;
+    const options: Array<{ id: string | null; label: string }> = [
+      ...chapters.map((ch) => ({ id: ch.id, label: ch.name })),
+      { id: null, label: "不归入任何章节（移出）" },
+    ];
+    options.forEach((opt, i) => {
+      const row = document.createElement("label");
+      row.className = "mm-chapter-target-row";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = group;
+      radio.value = opt.id ?? "";
+      radio.checked = i === 0;
+      const text = document.createElement("span");
+      text.textContent = opt.label;
+      row.append(radio, text);
+      body.append(row);
+    });
+
+    const ok = await panelDialog({
+      title: `归入章节 · 已选 ${count} 张`,
+      body,
+      okText: "确定",
+      focus: "cancel",
+    });
+    if (!ok) return undefined;
+    const checked = body.querySelector<HTMLInputElement>(`input[name="${group}"]:checked`);
+    if (!checked) return undefined;
+    return checked.value === "" ? null : checked.value;
+  }
+
+  async #chapterMenu(chapter: NoteChapter): Promise<void> {
+    const action = await choiceDialog({
+      title: `章节「${chapter.name}」`,
+      message: "要重命名，还是删掉这个章节？\n删掉章节不会删卡，卡都留在总卡库里。",
+      okText: "重命名…",
+      altText: "删除章节",
+    });
+    if (action === "ok") await this.#renameChapterFlow(chapter);
+    else if (action === "alt") await this.#deleteChapterFlow(chapter);
+  }
+
+  async #renameChapterFlow(chapter: NoteChapter): Promise<void> {
+    const name = await askText({ title: "重命名章节", value: chapter.name });
+    if (name === null) return;
+    if (!name.trim()) {
+      await alertDialog("章节名不能为空。", "没改成");
+      return;
+    }
+    this.flush();
+    this.#cb.onRenameChapter?.(chapter.id, name.trim(), this.#owningSid());
+    this.#renderContent();
+  }
+
+  async #deleteChapterFlow(chapter: NoteChapter): Promise<void> {
+    const book = this.#notebook();
+    const count = book ? cardsInChapter(book, chapter.id).length : 0;
+    const ok = await confirmDialog({
+      title: "删除章节",
+      message: `删除「${chapter.name}」？\n章节里的 ${count} 张卡会回到总卡库（未分章），一张不删。`,
+      okText: "删除章节",
+      danger: true,
+    });
+    if (!ok) return;
+    this.flush();
+    this.#cb.onDeleteChapter?.(chapter.id, this.#owningSid());
+    if (this.#libChapter === chapter.id) this.#libChapter = null;
+    this.#renderContent();
+  }
+
   #matchesQuery(card: Card): boolean {
     if (!this.#libQuery) return true;
     return cardHaystack(card).includes(this.#libQuery);
+  }
+
+  /** 当前屏上应该出现的卡（章节筛选 + 页内搜索），带库里的真下标 */
+  #shownEntries(book: Note): Array<{ card: Card; index: number }> {
+    const chapter = this.#activeChapter(book);
+    return book.cards
+      .map((card, index) => ({ card, index }))
+      .filter(
+        (entry) =>
+          (!chapter || entry.card.chapterId === chapter.id) && this.#matchesQuery(entry.card),
+      );
   }
 
   /** 只换列表容器里的行：搜索行不动，敲到一半的字和光标才不会被吞掉 */
@@ -1248,12 +1653,12 @@ export class NoteView {
     this.#abortDrag();
     this.#hideMarkFloat();
     const total = book.cards.length;
-    const shown = book.cards
-      .map((card, index) => ({ card, index }))
-      .filter((entry) => this.#matchesQuery(entry.card));
+    const chapter = this.#activeChapter(book);
+    const shown = this.#shownEntries(book);
+    const filtered = Boolean(this.#libQuery || chapter);
 
     if (this.#libCount) {
-      this.#libCount.textContent = this.#libQuery
+      this.#libCount.textContent = filtered
         ? `${shown.length} / ${total} 张`
         : total > 0
           ? `${total} 张`
@@ -1281,8 +1686,17 @@ export class NoteView {
           this.#cb.onImport?.();
         });
         actions.append(b1, b2, b3);
+      } else if (chapter && !this.#libQuery) {
+        text.textContent = `「${chapter.name}」里还没有卡。\n回到「全部」勾几张进来。`;
+        const all = document.createElement("button");
+        all.className = "mm-btn primary";
+        all.textContent = "看全部";
+        all.addEventListener("click", () => this.#setChapterFilter(null));
+        actions.append(all);
       } else {
-        text.textContent = `这一科里没有含「${this.#libQuery}」的卡。`;
+        text.textContent = chapter
+          ? `「${chapter.name}」里没有含「${this.#libQuery}」的卡。`
+          : `这一科里没有含「${this.#libQuery}」的卡。`;
         const clear = document.createElement("button");
         clear.className = "mm-btn primary";
         clear.textContent = "清掉筛选";
@@ -1292,6 +1706,17 @@ export class NoteView {
           this.#libInput?.focus();
         });
         actions.append(clear);
+        if (chapter) {
+          const all = document.createElement("button");
+          all.className = "mm-btn";
+          all.textContent = "看全部";
+          all.addEventListener("click", () => {
+            if (this.#libInput) this.#libInput.value = "";
+            this.#libQuery = "";
+            this.#setChapterFilter(null);
+          });
+          actions.append(all);
+        }
       }
       empty.append(text, actions);
       list.replaceChildren(empty);
@@ -1322,7 +1747,16 @@ export class NoteView {
       const value = input.value.trim();
       if (!value) return;
       input.value = "";
-      this.#cb.onQuickAdd?.(value);
+      // 正筛着某一章时，随手记的卡也直接归进这一章；
+      // 搜索词一并清掉，否则新卡不命中就看不见，滚动到底也是白滚
+      const chapterId = this.#libChapter;
+      if (this.#libQuery) {
+        this.#libQuery = "";
+        if (this.#libInput) this.#libInput.value = "";
+      }
+      this.#selecting = false;
+      this.#selected.clear();
+      this.#cb.onQuickAdd?.(value, chapterId);
       // 重绘会换掉这一条、滚动也会归零：滚到底露出刚记的卡，焦点送回新输入框方便连续记
       setTimeout(() => {
         this.#content.scrollTop = this.#content.scrollHeight;
@@ -1353,7 +1787,12 @@ export class NoteView {
       this.#libQuery = "";
       if (this.#libInput) this.#libInput.value = "";
     }
-    this.#cb.onAddCard?.(type);
+    // 正看着某一章：补的卡直接落进这一章，不用再回「全部」勾一次；
+    // 在「全部」里建的卡仍然是未分章
+    const chapterId = this.#libChapter;
+    this.#selecting = false;
+    this.#selected.clear();
+    this.#cb.onAddCard?.(type, chapterId);
     // 等主应用同步、重渲染后，把光标放到新卡第一个输入框
     setTimeout(() => {
       const rows = this.#content.querySelectorAll<HTMLElement>(".mm-note-card");
@@ -1363,6 +1802,8 @@ export class NoteView {
   }
 
   #renderCardRow(card: Card, index: number, total: number): HTMLElement {
+    if (this.#selecting) return this.#renderPickRow(card, index);
+
     const row = document.createElement("article");
     row.className = "mm-note-card";
     row.dataset.cardId = card.id;
@@ -1587,6 +2028,61 @@ export class NoteView {
 
     row.addEventListener("focusout", () => this.#flushCard(card.id));
 
+    return row;
+  }
+
+  /** 多选模式下的一行：不摆输入框，只留勾选、类型、现属章节和一行预览 */
+  #renderPickRow(card: Card, index: number): HTMLElement {
+    const row = document.createElement("article");
+    const on = this.#selected.has(card.id);
+    row.className = "mm-note-card mm-pick-card" + (on ? " selected" : "");
+    row.dataset.cardId = card.id;
+    row.setAttribute("role", "checkbox");
+    row.setAttribute("aria-checked", on ? "true" : "false");
+    row.tabIndex = 0;
+
+    const head = document.createElement("div");
+    head.className = "mm-pick-head";
+
+    const box = document.createElement("span");
+    box.className = "mm-select-box";
+    box.textContent = on ? "✓" : "";
+
+    const num = document.createElement("span");
+    num.className = "mm-pick-num";
+    num.textContent = `第 ${index + 1} 张`;
+
+    const type = cardType(card);
+    const badge = document.createElement("span");
+    badge.className = "mm-type-badge" + (type === "cloze" ? " cloze" : "");
+    badge.textContent = type === "cloze" ? "挖空" : "问答";
+
+    head.append(box, num, badge);
+
+    // 已经在别的章里：挑卡时先看见，免得建章后才发现卡被挪走了
+    const book = this.#notebook();
+    const chapter = book && card.chapterId
+      ? chaptersOf(book).find((ch) => ch.id === card.chapterId)
+      : undefined;
+    if (chapter) {
+      const tag = document.createElement("span");
+      tag.className = "mm-pick-chapter";
+      tag.textContent = chapter.name;
+      head.append(tag);
+    }
+
+    const text = document.createElement("div");
+    text.className = "mm-pick-text";
+    text.textContent = plainPreview(card.question || card.answer) || "（空卡）";
+
+    row.append(head, text);
+    const toggle = (): void => this.#togglePicked(card.id, row);
+    row.addEventListener("click", toggle);
+    row.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      toggle();
+    });
     return row;
   }
 
@@ -1989,11 +2485,16 @@ export class NoteView {
 
   // ─────────────────────────── 背诵视图 ───────────────────────────
 
-  async #startStudy(note: Note): Promise<void> {
+  async #startStudy(note: Note, chapterId: string | null = null): Promise<void> {
     this.flush();
-    const cards = studyCards(note);
+    const cards = studyCards(note, { chapterId });
     if (cards.length === 0) {
-      await alertDialog("这个卡库还没有卡片。回造卡台做几张再来背。", "没法开始背诵");
+      await alertDialog(
+        chapterId
+          ? "这一章还没有卡片。回卡库勾几张进来，再来背。"
+          : "这个卡库还没有卡片。回造卡台做几张再来背。",
+        "没法开始背诵",
+      );
       return;
     }
     this.#study = {
@@ -2006,6 +2507,7 @@ export class NoteView {
       kwRevealed: new Set(),
       starOnly: false,
       shuffle: false,
+      chapterId,
     };
     this.#renderContent();
   }
@@ -2046,6 +2548,10 @@ export class NoteView {
     const title = document.createElement("div");
     title.className = "mm-study-title";
     title.textContent = subject ? subject.name : "卡库";
+    if (s.chapterId) {
+      const chapterName = chaptersOf(note).find((ch) => ch.id === s.chapterId)?.name;
+      if (chapterName) title.textContent += ` · ${chapterName}`;
+    }
 
     const filters = document.createElement("div");
     filters.className = "mm-study-filters";
@@ -2543,10 +3049,17 @@ export class NoteView {
   }
 
   async #rebuildStudy(note: Note, starOnly: boolean, shuffle: boolean): Promise<void> {
-    const cards = studyCards(note, { starOnly, shuffle });
+    const chapterId = this.#study?.chapterId ?? null;
+    const cards = studyCards(note, { starOnly, shuffle, chapterId });
     if (cards.length === 0) {
       await alertDialog(
-        starOnly ? "这个卡库还没有星标卡。" : "这个卡库还没有卡片。",
+        starOnly
+          ? chapterId
+            ? "这一章还没有星标卡。"
+            : "这个卡库还没有星标卡。"
+          : chapterId
+            ? "这一章还没有卡片。"
+            : "这个卡库还没有卡片。",
         "没得背",
       );
       return;
@@ -2561,6 +3074,7 @@ export class NoteView {
       kwRevealed: new Set(),
       starOnly,
       shuffle,
+      chapterId,
     };
     this.#renderStudy(note);
   }
