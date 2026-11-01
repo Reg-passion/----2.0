@@ -1349,9 +1349,11 @@
   cursor: pointer;
 }
 
+/* 1 0 auto：短答案时长大填满卡面好居中，长答案时绝不许缩到内容之下。
+   一旦 flex-shrink 生效，正文会溢出自己的盒子画到外面，把排在后面的
+   「翻回正面」压在答案中间（手机上一长段答案基本必现）。 */
 .mm-flip-body {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   gap: var(--s-4);
