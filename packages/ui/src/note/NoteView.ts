@@ -241,12 +241,14 @@ interface CardDrag {
   /** 拖动开始时 row 的后一个兄弟：Esc 取消时插回原位用 */
   originalNext: Element | null;
   startIndex: number;
+  /** 发起这次拖动的指针：window 上的兜底监听只认它，第二根手指不算 */
+  pointerId: number;
   /** 最近一次指针 Y（视口坐标）：自动滚动时落点要跟着重算 */
   lastY: number;
   /** 每帧滚动的像素数，0 = 不在边缘 */
   edge: number;
   frame: number;
-  /** 摘掉挂在手柄与 document 上的监听、取消逐帧滚动：正常松手和被列表打断都走这一段 */
+  /** 摘掉挂在 window 与 document 上的监听、取消逐帧滚动：正常松手和被列表打断都走这一段 */
   cleanup: () => void;
 }
 
@@ -471,6 +473,29 @@ export class NoteView {
         this.#syncKeywordOverlays();
       });
     });
+    this.#bindKeyboardReveal();
+  }
+
+  /**
+   * 手机键盘一弹，可视区矮掉一大截，正在编辑的输入框会被留在键盘和底栏后面，
+   * 而 WebView 不会自己把内层滚动容器滚回来。聚焦和视口变化时补滚一次：
+   * 只滚到「刚好看见」，已经在视野里就不动，免得打字时页面乱跳。
+   */
+  #bindKeyboardReveal(): void {
+    const reveal = (): void => {
+      if (!isPhone()) return;
+      const el = document.activeElement;
+      if (!(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) return;
+      if (!this.pane.contains(el)) return;
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    this.pane.addEventListener("focusin", (e) => {
+      if (!isPhone()) return;
+      if (!(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) return;
+      // 键盘要过一两帧才把布局压下去，等压完再滚；之后 visualViewport 的 resize 再兜一次
+      requestAnimationFrame(() => requestAnimationFrame(reveal));
+    });
+    window.visualViewport?.addEventListener("resize", reveal);
   }
 
   // ─────────────────────────── 公开 API ───────────────────────────
@@ -830,12 +855,12 @@ export class NoteView {
    * 存一张：dir = -1 左划 / 1 右划 / 0 点保存（往上收）。
    * 先让这张卡飞出去，动画完再落库——落库会整卡重渲染，先飞才能看见。
    */
-  #commitDeck(dir: -1 | 0 | 1): void {
-    if (this.#deckBusy) return;
+  #commitDeck(dir: -1 | 0 | 1): boolean {
+    if (this.#deckBusy) return false;
     const sid = this.#currentSid;
-    if (!sid) return;
+    if (!sid) return false;
     const { question, answer } = this.#readDeckFields();
-    if (!question && !answer) return;
+    if (!question && !answer) return false;
     this.#deckBusy = true;
     this.#deckSaveBtn.disabled = true;
 
@@ -857,60 +882,97 @@ export class NoteView {
         this.#renderDeck();
       }
     }, 200);
+    return true;
   }
 
   /** 划卡手势：从卡的空白处（非输入框 / 按钮）横向拖，过线或快甩就存 */
   #bindDeckSwipe(card: HTMLElement): void {
+    let pointerId = -1;
     let startX = 0;
+    let startY = 0;
     let startT = 0;
     let tracking = false;
-
-    card.addEventListener("pointerdown", (e) => {
-      if (this.#deckBusy || !e.isPrimary) return;
-      // 输入框 / 按钮上的按下是打字和点击，不是划卡
-      if ((e.target as HTMLElement).closest("textarea, input, button, select")) return;
-      tracking = true;
-      startX = e.clientX;
-      startT = performance.now();
-      try {
-        card.setPointerCapture(e.pointerId);
-      } catch {
-        // 合成事件没有活跃 pointer：move / up 直接落在卡上也能收到
-      }
-      card.style.transition = "none";
-    });
-
-    card.addEventListener("pointermove", (e) => {
-      if (!tracking) return;
-      const dx = e.clientX - startX;
-      card.style.transform = `translateX(${dx}px) rotate(${dx * 0.04}deg)`;
-    });
+    // 手势意图：竖向交给原生滚动，横向才转卡片。斜着划时先定轴，别让滚动带出歪斜
+    let axis: "x" | "y" | null = null;
 
     const springBack = (): void => {
       card.style.transform = "";
       card.style.transition = "";
     };
 
-    card.addEventListener("pointerup", (e) => {
-      if (!tracking) return;
+    const detach = (): void => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+
+    const stop = (): void => {
       tracking = false;
+      detach();
+    };
+
+    const onMove = (e: PointerEvent): void => {
+      if (!tracking || e.pointerId !== pointerId) return;
+      // 列表重画把这张卡换掉了：收摊，别攥着旧卡继续算
+      if (!card.isConnected) {
+        stop();
+        return;
+      }
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!axis) {
+        if (Math.hypot(dx, dy) < 8) return;
+        axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+      }
+      if (axis !== "x") return;
+      card.style.transform = `translateX(${dx}px) rotate(${dx * 0.04}deg)`;
+    };
+
+    const onUp = (e: PointerEvent): void => {
+      if (!tracking || e.pointerId !== pointerId) return;
+      stop();
       const dx = e.clientX - startX;
       const dt = performance.now() - startT;
       const width = card.offsetWidth || 320;
       const far = Math.abs(dx) > Math.min(110, width * 0.28);
       const flick = Math.abs(dx) > 44 && dt < 220;
-      if (far || flick) {
-        // 不清 inline transform：飞出动画从当前位置接着走，不会跳
-        this.#commitDeck(dx < 0 ? -1 : 1);
+      if (axis !== "x" || !card.isConnected || (!far && !flick)) {
+        springBack();
         return;
       }
-      springBack();
-    });
+      // 空白卡存不进去：commit 会原地返回，卡还歪在半路，这里必须扶正
+      if (!this.#commitDeck(dx < 0 ? -1 : 1)) springBack();
+    };
 
-    card.addEventListener("pointercancel", () => {
-      if (!tracking) return;
-      tracking = false;
+    // 系统把手势抢走（来电、通知）等价于松手前被打断：扶正
+    const onCancel = (e: PointerEvent): void => {
+      if (!tracking || e.pointerId !== pointerId) return;
+      stop();
       springBack();
+    };
+
+    card.addEventListener("pointerdown", (e) => {
+      if (this.#deckBusy || !e.isPrimary) return;
+      // 输入框 / 按钮上的按下是打字和点击，不是划卡
+      if ((e.target as HTMLElement).closest("textarea, input, button, select")) return;
+      // 上一次手势没收到 up（合成事件 / 系统打断）时卡可能还歪着：新的一按先复位
+      springBack();
+      tracking = true;
+      axis = null;
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      startT = performance.now();
+      try {
+        card.setPointerCapture(e.pointerId);
+      } catch {
+        // 合成事件没有活跃 pointer：move / up 由下面挂在 window 上的监听兜住
+      }
+      card.style.transition = "none";
+      // 挂在 window 上而不是卡上：指针挪出卡（甚至划到操作条上）也不会丢 up
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
     });
   }
 
@@ -2110,15 +2172,30 @@ export class NoteView {
    * 直接给 0 会把卡插到整库顶上，越过背后没露面那几张。
    * 没筛选时两种算法都和原来的 DOM 行号逐字相等。
    */
+  /**
+   * 落点换算成「挪走自己之后」的插入位
+   *
+   * moveCardTo 先摘下这张卡再往目标位插，所以下标要按摘掉之后的数组算：
+   * 往下拖时参照物在模型里的位置比原位置靠后，摘卡会让它前移一格，直接 +1 就会多落一位。
+   */
   #dropIndexOf(list: HTMLElement, row: HTMLElement): number {
     const cards = this.#notebook()?.cards ?? [];
     const rows = this.#cardRows(list);
     const pos = rows.indexOf(row);
-    const anchorRow = pos <= 0 ? rows[1] : rows[pos - 1];
-    const anchor = cards.findIndex((c) => c.id === anchorRow?.dataset.cardId);
-    // 只剩这一行可见：没有参照物，原地不动
-    if (anchor < 0) return this.#realIndexOf(row.dataset.cardId ?? "");
-    return pos <= 0 ? anchor : anchor + 1;
+    const from = cards.findIndex((c) => c.id === row.dataset.cardId);
+    if (pos < 0 || from < 0) return from;
+
+    const next = rows[pos + 1];
+    if (next) {
+      const to = cards.findIndex((c) => c.id === next.dataset.cardId);
+      if (to >= 0) return to > from ? to - 1 : to;
+    }
+
+    // 拖到可见末尾：落在前一行之后（只剩这一行时原地不动）
+    const prev = rows[pos - 1];
+    const prevIdx = prev ? cards.findIndex((c) => c.id === prev.dataset.cardId) : -1;
+    if (prevIdx < 0) return from;
+    return prevIdx > from ? prevIdx : prevIdx + 1;
   }
 
   #startCardDrag(e: PointerEvent, cardId: string, row: HTMLElement): void {
@@ -2131,12 +2208,12 @@ export class NoteView {
     // 拖动会换位置，先把压着的改动落库；文本改动不进结构签名，这里不会触发重绘
     this.flush();
 
-    // 真指针必有活跃 pointer，capture 不会失败；合成事件（自动化走查）没有，失败就
-    // 退回「事件直接落在手柄上」的模式，功能不受影响
+    // 真指针必有活跃 pointer，capture 不会失败；合成事件（自动化走查）没有。
+    // 下面的 move / up 都挂在 window 上，capture 成不成功都不影响收尾
     try {
       handle.setPointerCapture(e.pointerId);
     } catch {
-      // 没有 capture 时 move / up 必须仍派发在手柄上才能收到
+      // 没有 capture 也能收到：window 上的监听不依赖事件落在手柄上
     }
 
     const drag: CardDrag = {
@@ -2145,13 +2222,15 @@ export class NoteView {
       list,
       originalNext: row.nextElementSibling,
       startIndex: this.#realIndexOf(cardId),
+      pointerId: e.pointerId,
       lastY: e.clientY,
       edge: 0,
       frame: 0,
       cleanup: () => {
-        handle.removeEventListener("pointermove", onMove);
-        handle.removeEventListener("pointerup", onUp);
-        handle.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onBlur);
         document.removeEventListener("keydown", onKey, true);
         if (drag.frame) cancelAnimationFrame(drag.frame);
         drag.frame = 0;
@@ -2170,13 +2249,22 @@ export class NoteView {
       finish(false);
     };
     const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== drag.pointerId) return;
       drag.lastY = ev.clientY;
       this.#updateDragEdge();
       this.#placeDraggedCard();
     };
-    const onUp = (): void => finish(true);
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== drag.pointerId) return;
+      finish(true);
+    };
     // 系统把手势抢走（来电、通知）等价于松手前被打断：当作取消
-    const onCancel = (): void => finish(false);
+    const onCancel = (ev: PointerEvent): void => {
+      if (ev.pointerId !== drag.pointerId) return;
+      finish(false);
+    };
+    // 切走应用 / 弹系统框时 up 不会再来：不复位的话这张列表就一直卡在拖动态
+    const onBlur = (): void => finish(false);
 
     const finish = (commit: boolean): void => {
       drag.cleanup();
@@ -2192,9 +2280,12 @@ export class NoteView {
       if (index !== drag.startIndex) this.#cb.onReorderCard?.(drag.cardId, index, this.#owningSid());
     };
 
-    handle.addEventListener("pointermove", onMove);
-    handle.addEventListener("pointerup", onUp);
-    handle.addEventListener("pointercancel", onCancel);
+    // 只留手柄上的 pointerdown；move / up / cancel 全挂 window：
+    // 指针划出列表、划出屏幕、合成事件没有 pointer capture 时都不会把拖动永远挂住
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
     document.addEventListener("keydown", onKey, true);
   }
 
@@ -2235,7 +2326,14 @@ export class NoteView {
         this.#abortDrag();
         return;
       }
+      const before = this.#content.scrollTop;
       this.#content.scrollTop += d.edge;
+      // 已经滚到顶 / 底：停掉这一轮。指针再挪一下会重新起帧；
+      // 万一 up 彻底丢了，也不会留下一个永远空转的逐帧循环
+      if (this.#content.scrollTop === before) {
+        d.frame = 0;
+        return;
+      }
       // 滚完各卡的屏幕位置都变了，落点要重算
       this.#placeDraggedCard();
       d.frame = requestAnimationFrame(step);

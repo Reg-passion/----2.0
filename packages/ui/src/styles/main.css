@@ -2142,8 +2142,9 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 
   /* 背诵整屏给卡片：这一条在背诵屏里一个都用不上（目录开的是导图的抽屉，
-     撤销/重做也是导图的历史），留着只是把卡片压矮 64px。 */
-  body:has(.mm-notes-pane.studying) .mm-mobile-bar {
+     撤销/重做也是导图的历史），留着只是把卡片压矮 64px。
+     背诵只发生在笔记页；切到导图时笔记页只是藏起来，底栏必须回来。 */
+  body[data-pane="note"]:has(.mm-notes-pane.studying) .mm-mobile-bar {
     display: none;
   }
 

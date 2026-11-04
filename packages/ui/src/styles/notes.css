@@ -922,6 +922,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
+  /* 拖动靠 DOM 换位来落位；浏览器默认的滚动锚定会为了「盯住参照卡」把列表整段跳一行。
+     行是被重排走的，不是内容变高，这里不需要锚定。 */
+  overflow-anchor: none;
 }
 
 /* 卡片编辑行 */
@@ -1817,6 +1820,15 @@
   /* 输入条自己就是底部留白；内容区的底部内边距会把 sticky 顶离底边 */
   .mm-note-content:has(> .mm-quick-add) {
     padding-bottom: 0;
+  }
+
+  /* 键盘弹起后自动滚回输入框时（NoteView #bindKeyboardReveal），
+     上下各留一点缝：别贴着键盘/底栏上沿，也别贴着屏幕顶 */
+  .mm-note-content textarea,
+  .mm-note-content input,
+  .mm-deck-page textarea,
+  .mm-deck-page input {
+    scroll-margin-block: 12px 20px;
   }
 
   .mm-note-back {
