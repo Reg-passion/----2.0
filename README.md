@@ -192,8 +192,10 @@ npm run serve
 ├── scripts/
 │   ├── build-assets.mjs       # 拷贝 CSS/HTML（tsc 只管 .ts）
 │   ├── sync-android.mjs       # dist/web → 安卓两处镜像（剔掉 *.test.js）
-│   ├── make-icons.mjs         # 程序化画安卓启动图标（紫粉渐变软枕头），npm run icons
+│   ├── make-icons.py          # 画墨底节点星图（纸白节点 + 紫罗兰重点，含自适应/单色/启动图标），npm run icons
+│   ├── make-splash.py         # 合成居中启动字标（纸底铺满，不随屏比拉伸），npm run splash
 │   └── serve.mjs              # 零依赖静态服务器
+│                              # 两者一起（需 Pillow）：npm run app-images
 │
 ├── packages/
 │   ├── core/                  # 纯逻辑，零 DOM，Node 里可测

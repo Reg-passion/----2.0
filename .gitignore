@@ -9,6 +9,9 @@ coverage
 .npm-cache/
 _*.png
 
+# 图标生成器给启动图合成用的中间母版
+scripts/.out/
+
 # 打 APK 时从 dist/web 手工拷出来的两份镜像，可再生
 /android-app/app/
 # capacitor-cordova-android-plugins/ 与 assets 里两个手工 JSON 的「反忽略」
