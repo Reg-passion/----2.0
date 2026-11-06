@@ -44,6 +44,12 @@ describe("按编号切块", () => {
     expect(parsePastedText(text)).toHaveLength(2);
   });
 
+  it("中文括号编号不再算挖空", () => {
+    const text = `（1）第一项内容。
+（2）第二项内容。`;
+    expect(parsePastedText(text).map((b) => b.holeCount)).toEqual([0, 0]);
+  });
+
   it("圈码编号 ①②③", () => {
     const text = `①第一项。
 ②第二项。
@@ -80,6 +86,28 @@ describe("标题识别", () => {
   it("带逗号的不算标题", () => {
     const blocks = parsePastedText("时代不同，国情不同");
     expect(blocks[0]!.isHeading).toBe(false);
+  });
+
+  it("段落首行标题独立成块，不被无编号正文吞掉", () => {
+    const blocks = parsePastedText(
+      "资本主义工商业的社会主义改造\n用赎买的方法改造资本主义工商业。",
+    );
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.isHeading).toBe(true);
+    expect(blocks[0]!.text).toBe("资本主义工商业的社会主义改造");
+    expect(blocks[1]!.isHeading).toBe(false);
+    expect(blocks[1]!.text).toBe("用赎买的方法改造资本主义工商业。");
+  });
+
+  it("编号标题 + 无编号正文：标题仍独立成块", () => {
+    const blocks = parsePastedText(
+      "2. 资本主义工商业的社会主义改造\n用（赎买）的方法改造资本主义工商业。",
+    );
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.isHeading).toBe(true);
+    expect(blocks[0]!.text).toBe("2. 资本主义工商业的社会主义改造");
+    expect(blocks[1]!.isHeading).toBe(false);
+    expect(blocks[1]!.holeCount).toBe(1);
   });
 });
 
@@ -154,6 +182,28 @@ describe("超长段落", () => {
   it("短段落不切", () => {
     const blocks = parsePastedText("短句子。");
     expect(blocks).toHaveLength(1);
+  });
+
+  it("没有句末标点的长段落也会硬切", () => {
+    const blocks = parsePastedText("甲".repeat(500));
+    expect(blocks).toHaveLength(2);
+    for (const b of blocks) expect(b.text.length <= 300).toBe(true);
+    expect(blocks[0]!.text.length + blocks[1]!.text.length).toBe(500);
+  });
+
+  it("单句超长时，后面的句子仍按句号切", () => {
+    const tail = "乙".repeat(50) + "。";
+    const blocks = parsePastedText("甲".repeat(350) + "。" + tail);
+    expect(blocks[0]!.text.length).toBeLessThanOrEqual(300);
+    expect(blocks[blocks.length - 1]!.text).toBe(tail);
+  });
+
+  it("硬切不会从代理对中间切开", () => {
+    const blocks = parsePastedText("甲".repeat(299) + "😀" + "乙".repeat(100));
+    for (const b of blocks) {
+      expect(/^[\uD800-\uDBFF]$/.test(b.text.slice(-1))).toBe(false);
+      expect(/^[\uDC00-\uDFFF]$/.test(b.text[0] ?? "")).toBe(false);
+    }
   });
 });
 

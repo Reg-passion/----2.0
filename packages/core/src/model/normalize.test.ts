@@ -1,16 +1,23 @@
 ﻿import {
+  defaultViewState,
+  emptyChapter,
   emptyDB,
+  emptySubject,
   type Chapter,
+  type DB,
   type MapDoc,
   type Node,
 } from "./db.ts";
 import {
+  collectExportCollapsed,
   collectLegacyCollapsed,
   isDBLike,
   isFutureVersion,
   normalizeCards,
   normalizeDB,
   normalizeSettings,
+  normalizeViewState,
+  pruneViewCollapsed,
 } from "./normalize.ts";
 
 function makeMap(): MapDoc {
@@ -883,6 +890,216 @@ describe("normalizeSettings", () => {
       theme: "light",
       fontSize: "md",
     });
+  });
+});
+
+describe("normalizeViewState", () => {
+  it("合法视图态原样保留", () => {
+    const view = {
+      current: { subjectId: "s1", chapterId: "c1", subMapId: "f1" },
+      collapsed: { n1: true },
+      selectedNodeId: "n1",
+      notesView: "book",
+      mode: "review",
+      pane: "note",
+      railOpen: false,
+      layoutMode: "down",
+    };
+    expect(normalizeViewState(view)).toEqual(view);
+  });
+
+  it("非对象 / 数组回默认", () => {
+    const d = defaultViewState();
+    for (const junk of [null, undefined, "x", 42, [], true]) {
+      expect(normalizeViewState(junk)).toEqual(d);
+    }
+  });
+
+  it("current 坏掉时三格全 null，不把 null / 数组当对象往下读", () => {
+    const none = { subjectId: null, chapterId: null, subMapId: null };
+    expect(normalizeViewState({ current: null }).current).toEqual(none);
+    expect(normalizeViewState({ current: ["s1"] }).current).toEqual(none);
+    expect(normalizeViewState({ current: { subjectId: 42, chapterId: {}, subMapId: "" } }).current).toEqual(none);
+  });
+
+  it("collapsed 只认 true：false / 数字 / 字符串全丢，别的字段不受牵连", () => {
+    const view = normalizeViewState({
+      collapsed: { a: true, b: false, c: 1, d: "true", e: null },
+      mode: "review",
+    });
+    expect(view.collapsed).toEqual({ a: true });
+    expect(view.mode).toBe("review");
+    expect(normalizeViewState({ collapsed: null }).collapsed).toEqual({});
+    expect(normalizeViewState({ collapsed: ["a"] }).collapsed).toEqual({});
+  });
+
+  it("collapsed 里的 __proto__ 键不会换掉原型", () => {
+    const view = normalizeViewState(JSON.parse('{"collapsed":{"__proto__":{"polluted":true}}}'));
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(view.collapsed["polluted"]).toBeUndefined();
+  });
+
+  it("枚举认不出回默认，railOpen / selectedNodeId 只认本类型", () => {
+    const d = defaultViewState();
+    const view = normalizeViewState({
+      notesView: "x",
+      mode: "复习",
+      pane: "split",
+      railOpen: "false",
+      layoutMode: "spiral",
+      selectedNodeId: 42,
+    });
+    expect(view.notesView).toBe(d.notesView);
+    expect(view.mode).toBe(d.mode);
+    expect(view.pane).toBe(d.pane);
+    expect(view.railOpen).toBe(d.railOpen);
+    expect(view.layoutMode).toBe(d.layoutMode);
+    expect(view.selectedNodeId).toBe(null);
+    expect(normalizeViewState({ railOpen: 0 }).railOpen).toBe(true);
+  });
+});
+
+describe("pruneViewCollapsed", () => {
+  function dbWithNodes(): DB {
+    const db = emptyDB();
+    const subject = emptySubject("s1", "政治");
+    const chapter = emptyChapter("c1", "导论");
+    chapter.map.nodes = [{ id: "n1", text: "主图", x: 0, y: 0 }];
+    chapter.subMaps["f1"] = {
+      id: "f1",
+      name: "子图",
+      owner: null,
+      nodes: [{ id: "n2", text: "子图", x: 0, y: 0 }],
+      links: [],
+    };
+    chapter.subMapOrder = ["f1"];
+    subject.chapters["c1"] = chapter;
+    subject.order = ["c1"];
+    db.subjects["s1"] = subject;
+    db.subjectOrder = ["s1"];
+    return db;
+  }
+
+  it("主图、子图里还活着的折叠键保留，删掉的 / 从没有过的清掉", () => {
+    const collapsed: Record<string, boolean> = {
+      n1: true,
+      n2: true,
+      deleted: true,
+      n3: false,
+    };
+    pruneViewCollapsed(dbWithNodes(), collapsed);
+    expect(collapsed).toEqual({ n1: true, n2: true });
+  });
+
+  it("库全删光后折叠字典也清空", () => {
+    const collapsed: Record<string, boolean> = { n1: true, n2: true };
+    pruneViewCollapsed(emptyDB(), collapsed);
+    expect(collapsed).toEqual({});
+  });
+
+  it("本来就空 / 库里没有节点时不炸", () => {
+    const collapsed: Record<string, boolean> = {};
+    pruneViewCollapsed(emptyDB(), collapsed);
+    expect(collapsed).toEqual({});
+    pruneViewCollapsed(dbWithNodes(), collapsed);
+    expect(collapsed).toEqual({});
+  });
+});
+
+describe("normalizeDB 抗原型污染", () => {
+  const json = (text: string): unknown => JSON.parse(text);
+
+  it("学科表的 \"__proto__\" 键被丢掉，别的学科照常进来", () => {
+    const out = normalizeDB(
+      json(
+        '{"subjects":{"__proto__":{"name":"evil"},"s1":{"name":"政治"}},' +
+          '"subjectOrder":["__proto__","s1"]}',
+      ),
+    );
+    expect(Object.keys(out.subjects)).toEqual(["s1"]);
+    expect(out.subjectOrder).toEqual(["s1"]);
+    expect(Object.getPrototypeOf(out.subjects)).toBe(Object.prototype);
+  });
+
+  it("章 / 子图 / 笔记 / 阅读页表里的 \"__proto__\" 键一律跳过", () => {
+    const out = normalizeDB(
+      json(
+        '{"subjects":{"s1":{"name":"政治",' +
+          '"chapters":{"__proto__":{"name":"evil"},"c1":{"name":"章",' +
+          '"subMaps":{"__proto__":{"name":"evil"},' +
+          '"f1":{"name":"子图","owner":"__proto__"}},' +
+          '"subMapOrder":["__proto__","f1"]}},' +
+          '"order":["__proto__","c1"],' +
+          '"notes":{"__proto__":{"title":"evil"},"n1":{"title":"笔记"}},' +
+          '"readerPages":{"__proto__":{"title":"evil","text":"一句。"},' +
+          '"r1":{"title":"页","text":"一句。"}}}}}',
+      ),
+    );
+    const subject = out.subjects["s1"]!;
+    expect(Object.keys(subject.chapters)).toEqual(["c1"]);
+    expect(subject.order).toEqual(["c1"]);
+    const chapter = subject.chapters["c1"]!;
+    expect(Object.keys(chapter.subMaps)).toEqual(["f1"]);
+    expect(chapter.subMapOrder).toEqual(["f1"]);
+    expect(chapter.subMaps["f1"]!.owner).toBe(null);
+    expect(Object.keys(subject.notes)).toEqual(["n1"]);
+    expect(Object.keys(subject.readerPages)).toEqual(["r1"]);
+    for (const table of [
+      subject.chapters,
+      chapter.subMaps,
+      subject.notes,
+      subject.readerPages,
+    ]) {
+      expect(Object.getPrototypeOf(table)).toBe(Object.prototype);
+    }
+  });
+
+  it("节点上指向 \"__proto__\" 的 note 引用被清掉", () => {
+    const out = normalizeDB(
+      json(
+        '{"subjects":{"s1":{"chapters":{"c1":{"name":"章","map":' +
+          '{"nodes":[{"id":"n1","text":"卡","x":0,"y":0,"note":"__proto__"}],"links":[]}}}}}}',
+      ),
+    );
+    expect(out.subjects["s1"]!.chapters["c1"]!.map.nodes[0]!.note).toBeUndefined();
+  });
+
+  it("旧版文件的 files 表同样挡 \"__proto__\"", () => {
+    const out = normalizeDB(
+      json(
+        '{"subjects":{"s1":{"_meta":{},"c1":{"canvas":{"nodes":[],"links":[]},' +
+          '"files":{"__proto__":{"name":"evil","canvas":{"nodes":[],"links":[]}},' +
+          '"f1":{"name":"子图","canvas":{"nodes":[],"links":[]}}}}}}}',
+      ),
+    );
+    const chapter = out.subjects["s1"]!.chapters["c1"]!;
+    expect(Object.keys(chapter.subMaps)).toEqual(["f1"]);
+    expect(Object.getPrototypeOf(chapter.subMaps)).toBe(Object.prototype);
+  });
+
+  it("视图态里的 \"__proto__\" id 当没选，折叠键也丢掉", () => {
+    const view = normalizeViewState(
+      json(
+        '{"current":{"subjectId":"__proto__","chapterId":"c1"},' +
+          '"selectedNodeId":"__proto__","collapsed":{"__proto__":true,"n1":true}}',
+      ),
+    );
+    expect(view.current.subjectId).toBe(null);
+    expect(view.current.chapterId).toBe("c1");
+    expect(view.selectedNodeId).toBe(null);
+    expect(Object.keys(view.collapsed)).toEqual(["n1"]);
+  });
+
+  it("从旧数据 / 导出文件捞折叠态时也挡 \"__proto__\"", () => {
+    const legacy = collectLegacyCollapsed(
+      json(
+        '{"subjects":{"s1":{"chapters":{"c1":{"map":' +
+          '{"nodes":[{"id":"__proto__","foldable":1,"isCollapsed":1}]}}}}}}',
+      ),
+    );
+    expect(legacy).toEqual({});
+    const exported = collectExportCollapsed(json('{"collapsed":{"__proto__":true,"n1":true}}'));
+    expect(exported).toEqual({ n1: true });
   });
 });
 

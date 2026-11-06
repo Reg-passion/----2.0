@@ -10,8 +10,7 @@
  */
 
 import type { MapDoc, Node } from "../model/db.ts";
-import type { Adjacency } from "./adjacency.ts";
-import { buildAdjacency } from "./adjacency.ts";
+import { buildAdjacency, type Adjacency } from "./adjacency.ts";
 import { findRootId } from "./levels.ts";
 
 export interface NodePosition {
@@ -152,20 +151,6 @@ function makeYOrder(map: MapDoc): (ids: string[]) => string[] {
       .sort((a, b) => (y.get(a) ?? 0) - (y.get(b) ?? 0) || (x.get(a) ?? 0) - (x.get(b) ?? 0));
 }
 
-/** 从某张卡出发沿父子连线能走到的全部节点（含自己） */
-function reachableFrom(adj: Adjacency, id: string): Set<string> {
-  const seen = new Set<string>([id]);
-  const queue = [id];
-  for (let cursor = 0; cursor < queue.length; cursor++) {
-    for (const kid of adj.children.get(queue[cursor]!) ?? []) {
-      if (seen.has(kid)) continue;
-      seen.add(kid);
-      queue.push(kid);
-    }
-  }
-  return seen;
-}
-
 /** 卡与下一列之间至少留的缝：columnGap 是「典型卡宽 + 这条缝」兜出来的下限 */
 const MIN_COL_GAP = 70;
 
@@ -221,20 +206,8 @@ export function tidyLayout(map: MapDoc, opts: TidyOptions = {}): Map<string, Nod
     return node ? sizeOf(node, sizes) : { w: 150, h: 32 };
   };
 
-  // 主图的根：中心卡优先；没有中心卡就挑子孙最多的那一支（旧版口径）
-  const centerId = findRootId(map, adj.hasParent, byId);
-  let mainRoot: string | null = centerId;
-  if (mainRoot == null) {
-    let best = 0;
-    for (const n of yOrder(allIds)) {
-      if (adj.hasParent.has(n)) continue;
-      const size = reachableFrom(adj, n).size;
-      if (size > best) {
-        best = size;
-        mainRoot = n;
-      }
-    }
-  }
+  // 主图的根：与 levelsOf 同一套判定（中心卡优先，没有就挑子孙最多的那棵）
+  const mainRoot = findRootId(map, adj);
   if (mainRoot != null) claim(mainRoot);
 
   const heights = new Map<string, number>();
@@ -566,9 +539,35 @@ export interface SuggestOptions {
   columnGap?: number;
   /** 画布实测出来的卡尺寸：有就按真尺寸避让 */
   sizes?: NodeSizes;
+  /**
+   * 当前排版档位，默认从左到右
+   *
+   * down 档新卡落到父卡下方缩进一列；radial 档左侧分支继续往左长。
+   * 不带档位时保持旧行为（一律放右边）。
+   */
+  mode?: TidyMode;
 }
 
-/** 新子节点：放在父卡右边，垂直方向排在该父卡所有子节点的下面 */
+/**
+ * 这张卡在中心卡的哪一侧（与 tidyLayout 的放射分侧同一套判定）
+ *
+ * 返回 1 表示右侧（或正压在中心线上），-1 表示左侧。
+ */
+function sideOf(
+  map: MapDoc,
+  adj: Adjacency,
+  node: Node,
+  sizes?: NodeSizes,
+): 1 | -1 {
+  const centerId = findRootId(map, adj);
+  const center = centerId ? adj.byId.get(centerId) : undefined;
+  if (!center || center.id === node.id) return 1;
+  const centerMid = center.x + sizeOf(center, sizes).w / 2;
+  const nodeMid = node.x + sizeOf(node, sizes).w / 2;
+  return nodeMid < centerMid - 1 ? -1 : 1;
+}
+
+/** 新子节点：按当前排版档位找位置 */
 export function suggestChildPosition(
   map: MapDoc,
   parentId: string,
@@ -580,18 +579,34 @@ export function suggestChildPosition(
   const width = opts.width ?? 120;
   const height = opts.height ?? 36;
   const gap = opts.columnGap ?? DEFAULTS.columnGap;
+  const mode = opts.mode ?? "right";
 
   const adj = buildAdjacency(map);
   const kids = (adj.children.get(parentId) ?? [])
     .map((id) => map.nodes.find((n) => n.id === id))
     .filter((n): n is Node => Boolean(n));
 
+  // 纵向档：子卡缩进排在父卡下面，不往右加列
+  if (mode === "down") {
+    const x = parent.x + DEFAULTS.indent;
+    const startY = parent.y + sizeOf(parent, opts.sizes).h + DEFAULTS.downGap;
+    const y = findFreeY(
+      map,
+      { x, y: startY, w: width, h: height },
+      startY,
+      opts.sizes,
+    );
+    return { x, y };
+  }
+
   let startY = parent.y;
   if (kids.length > 0) {
     startY = Math.max(...kids.map((kid) => kid.y + sizeOf(kid, opts.sizes).h + 24));
   }
 
-  const x = parent.x + gap;
+  // 放射档：挂在左支下面的新卡继续往左，别落回中心那一列
+  const dir = mode === "radial" && sideOf(map, adj, parent, opts.sizes) < 0 ? -1 : 1;
+  const x = dir > 0 ? parent.x + gap : parent.x - gap;
   const y = findFreeY(map, { x, y: startY, w: width, h: height }, startY, opts.sizes);
   return { x, y };
 }
@@ -607,7 +622,25 @@ export function suggestSiblingPosition(
 
   const adj = buildAdjacency(map);
   const parentId = adj.parents.get(nodeId)?.[0];
-  if (parentId) return suggestChildPosition(map, parentId, opts);
+  if (parentId) {
+    // 放射档左支：同列往下加一张，别把兄弟甩到右边那一列
+    if (
+      (opts.mode ?? "right") === "radial" &&
+      sideOf(map, adj, node, opts.sizes) < 0
+    ) {
+      const width = opts.width ?? 120;
+      const height = opts.height ?? 36;
+      const startY = node.y + sizeOf(node, opts.sizes).h + 24;
+      const y = findFreeY(
+        map,
+        { x: node.x, y: startY, w: width, h: height },
+        startY,
+        opts.sizes,
+      );
+      return { x: node.x, y };
+    }
+    return suggestChildPosition(map, parentId, opts);
+  }
 
   const width = opts.width ?? 120;
   const height = opts.height ?? 36;
@@ -629,8 +662,9 @@ const PARK_COL_STEP = 170; // 这一列放不下时，往右换列的列宽
  * 展开时给刚露出来的这一支找空位（旧版 expandAutoLayout 的口径）
  *
  * root（点开的那张卡）不动；这一支排成一棵紧树：子级按存档 y 的上下顺序排，
- * 每深一层往右一列，父卡在自己的子树块里垂直居中。整块先贴 root 正右侧居中，
- * 和看得见的卡重叠就上下双向就近挪（先到先用），这一列实在放不下才往右换一列。
+ * 每深一层往外一列，父卡在自己的子树块里垂直居中。整块先贴 root 外侧居中
+ * （放射档左支往左，其余往右），和看得见的卡重叠就上下双向就近挪（先到先用），
+ * 这一列实在放不下才往外换一列。
  * 只动这一支，别的卡一个不碰；仍然藏着的卡不算障碍——它们的折叠点将来展开时
  * 会自己重找空位，不会一直留在旧坐标上（旧版 2026-10-12 修的「明明有空位却
  * 滑到最下面」就是障碍算成了全量数据）。
@@ -647,10 +681,23 @@ export function placeRevealedBranch(
   revealedIds: Set<string>,
   hiddenIds: Set<string>,
   sizes?: NodeSizes,
+  mode: TidyMode = "right",
 ): Map<string, NodePosition> {
   const adj = buildAdjacency(map);
   const root = adj.byId.get(rootId);
   if (!root) return new Map();
+
+  // 放射档的左支往左排，别翻到中心右边；其它档位一律往右
+  let dir: 1 | -1 = 1;
+  if (mode === "radial") {
+    const centerId = findRootId(map, adj);
+    const center = centerId ? adj.byId.get(centerId) : undefined;
+    if (center && center.id !== rootId) {
+      const centerBox = nodeBox(center, sizes);
+      const rootBox = nodeBox(root, sizes);
+      if (root.x + rootBox.w / 2 < center.x + centerBox.w / 2 - 1) dir = -1;
+    }
+  }
 
   // 这一支现在真正看得见的形状：顺连线走，仍然藏着的（嵌套折叠点还收着的）当叶子停下
   const treeKids = new Map<string, string[]>();
@@ -695,6 +742,7 @@ export function placeRevealedBranch(
   calc(rootId);
 
   // 给定块顶 y、块左 x 生成一套位置；父卡在自己的块里垂直居中
+  // dir < 0 时 x0 是子列的右沿，子卡整列右对齐着往左排
   const genPos = (top: number, x0: number): Map<string, NodePosition> => {
     const pos = new Map<string, NodePosition>();
     const place = (id: string, t: number, x: number): void => {
@@ -704,9 +752,17 @@ export function placeRevealedBranch(
           y: Math.round(t + (blockH.get(id)! - boxOf.get(id)!.h) / 2),
         });
       }
-      const childX = id === rootId ? x0 : x + boxOf.get(id)!.w + PARK_COL;
       let y = t;
       for (const kid of treeKids.get(id) ?? []) {
+        const kidW = boxOf.get(kid)!.w;
+        const childX =
+          id === rootId
+            ? dir > 0
+              ? x0
+              : x0 - kidW
+            : dir > 0
+              ? x + boxOf.get(id)!.w + PARK_COL
+              : x - PARK_COL - kidW;
         place(kid, y, childX);
         y += blockH.get(kid)! + PARK_ROW;
       }
@@ -739,7 +795,7 @@ export function placeRevealedBranch(
 
   const rootBox = boxOf.get(rootId)!;
   const totalH = blockH.get(rootId)!;
-  const ox = root.x + rootBox.w + PARK_COL;
+  const ox = dir > 0 ? root.x + rootBox.w + PARK_COL : root.x - PARK_COL;
   const idealY = root.y + rootBox.h / 2 - totalH / 2;
 
   // 画布是无限的，不做上下界钳制；就近优先，绝不为省事多滑几百像素
@@ -747,7 +803,7 @@ export function placeRevealedBranch(
   let x0 = ox;
   let found = false;
   for (let col = 0; col <= 8 && !found; col++) {
-    x0 = ox + col * PARK_COL_STEP;
+    x0 = ox + dir * col * PARK_COL_STEP;
     for (let i = 0; i <= Math.max(PARK_MAX_UP, PARK_MAX_DOWN) && !found; i++) {
       const cands: number[] = [];
       if (i === 0) cands.push(idealY);

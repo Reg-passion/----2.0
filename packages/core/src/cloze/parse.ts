@@ -52,6 +52,21 @@ function isHoleContent(content: string): boolean {
 }
 
 /**
+ * 行首的纯编号括号是讲义序号，不是答案
+ *
+ * `（1）第一项` / `（一）总论` 这类行首编号在导入时会被当成分块标记，
+ * 如果又当挖空，整张卡会变成挖空卡、复习时遮住编号本身。
+ * 只认行首，正文中间的 `（1）` 仍按挖空处理；四位数按年份/数字答案保留。
+ */
+const LINE_NUMBERING_RX = /^(?:[0-9０-９]{1,2}|[一二三四五六七八九十百]+)$/;
+
+function isLineStartNumbering(text: string, start: number, content: string): boolean {
+  if (!LINE_NUMBERING_RX.test(content.replace(/[\s\u3000]/g, ""))) return false;
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  return /^[\s\u3000]*$/.test(text.slice(lineStart, start));
+}
+
+/**
  * 解析文本，返回片段序列
  *
  * 例：
@@ -67,6 +82,7 @@ export function parse(text: string): Segment[] {
   while ((m = HOLE_RX.exec(text)) !== null) {
     const content = m[1] ?? "";
     if (!isHoleContent(content)) continue;
+    if (isLineStartNumbering(text, m.index, content)) continue;
 
     // 括号前的普通文本
     if (m.index > lastIndex) {
@@ -93,6 +109,7 @@ export function findHoles(text: string): Hole[] {
   while ((m = HOLE_RX.exec(text)) !== null) {
     const content = m[1] ?? "";
     if (!isHoleContent(content)) continue;
+    if (isLineStartNumbering(text, m.index, content)) continue;
     holes.push({
       start: m.index,
       end: m.index + m[0].length,
@@ -125,8 +142,12 @@ export function toPlainText(text: string): string {
  * 三处渲染（导出文本、卡库翻卡、背诵浮层）都走这里，别各写一遍。
  */
 export function maskHole(answer: string): string {
-  const len = Math.min(Math.max(answer.length, 2), 8);
-  return "（" + "▢".repeat(len) + "）";
+  return "（" + maskBlocks(answer.length) + "）";
+}
+
+/** 遮罩方框：至少 2 格、最多 8 格；关键词和挖空共用这一套口径 */
+export function maskBlocks(length: number): string {
+  return "▢".repeat(Math.min(Math.max(length, 2), 8));
 }
 
 /**

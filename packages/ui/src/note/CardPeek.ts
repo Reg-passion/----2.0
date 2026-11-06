@@ -7,7 +7,7 @@
 
 import type { Card } from "../../../core/src/model/db.ts";
 import { cardType } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
+import { countHoles, findHoles, maskBlocks, maskHole } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
 import type { NodeCardsAnchor } from "../canvas/CanvasView.ts";
 
@@ -178,9 +178,7 @@ export class CardPeek {
         const shown = !masked || kwRevealed.has(key);
         const span = document.createElement("span");
         span.className = "mm-kw" + (shown ? "" : " masked");
-        span.textContent = shown
-          ? m.text
-          : "▢".repeat(Math.min(Math.max(m.text.length, 2), 8));
+        span.textContent = shown ? m.text : maskBlocks(m.text.length);
         if (masked) {
           span.classList.add("can-click");
           span.title = shown ? "点击遮住" : "点击揭示";
@@ -212,9 +210,7 @@ export class CardPeek {
         const span = document.createElement("span");
         span.className =
           "mm-cloze can-click" + (revealed ? " revealed" : "") + (!hole.answer ? " blank" : "");
-        span.textContent = revealed
-          ? hole.raw
-          : "（" + "▢".repeat(Math.min(Math.max(hole.answer.length, 2), 8)) + "）";
+        span.textContent = revealed ? hole.raw : maskHole(hole.answer);
         span.title = revealed ? "点击遮住" : "点击揭示";
         span.addEventListener("click", (e) => {
           e.stopPropagation();

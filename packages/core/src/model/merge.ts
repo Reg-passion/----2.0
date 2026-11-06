@@ -3,7 +3,7 @@
  *
  * 整库覆盖解决「把这台设备的库搬到那台」，合并解决「两边都有内容，别丢」：
  * 备份里多出来的学科 / 章加到现有内容后面，同 ID 的一律保持现状；
- * 随身记更进一步——卡按 ID 去重后并进同一本，不分家。
+ * 随身记更进一步——卡按内容去重后并进同一本，不分家。
  *
  * 为什么不做「新的赢」：学科、章、导图节点都没有改动时间，唯一有时间戳的
  * 只有随身记的 updatedAt，规则一深就要猜，猜错是静默丢内容。加法是唯一
@@ -11,8 +11,9 @@
  * 而不会把两边都改过的内容悄悄顶掉一半。
  */
 
-import type { DB, Node, Subject } from "./db.ts";
-import { makeNoteId } from "./ids.ts";
+import type { Card, DB, Node, Subject } from "./db.ts";
+import { makeBlockId, makeNoteId } from "./ids.ts";
+import { sameCard } from "./normalize.ts";
 
 export interface MergeResult {
   /** 新增学科 */
@@ -21,8 +22,13 @@ export interface MergeResult {
   chapters: number;
   /** 并进随身记的卡（新增学科整本带来的 + 同科去重后并进来的） */
   cards: number;
-  /** 两边同 ID、保持现状没动的章 + 卡数 */
+  /** 两边重复、保持现状没动的章 + 卡数（章按同 ID，卡按内容一字不差） */
   same: number;
+}
+
+/** 卡内容指纹：与 sameCard 同一套字段，用来快速找「只是 id 不同」的同一张卡 */
+function cardFingerprint(card: Card): string {
+  return JSON.stringify([card.question, card.answer, card.type ?? "", card.star ?? 0]);
 }
 
 /** 学科的随身记（normalize 保证最多一本） */
@@ -128,19 +134,61 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
         target.notes[book.id] = book;
         result.cards += book.cards.length;
       } else {
-        const known = new Set(targetBook.cards.map((c) => c.id));
-        let added = 0;
-        for (const card of book.cards) {
-          if (known.has(card.id)) {
+        // 章节先并：同 id 保持现状，新 id 追加。不并的话，下面并进来的卡
+        // 会带着 target 里找不到的 chapterId，只剩「全部」能筛出来。
+        const knownChapters = new Set((targetBook.chapters ?? []).map((ch) => ch.id));
+        let chaptersAdded = 0;
+        for (const chapter of book.chapters ?? []) {
+          if (knownChapters.has(chapter.id)) {
             result.same++;
             continue;
           }
-          known.add(card.id);
+          knownChapters.add(chapter.id);
+          (targetBook.chapters ??= []).push(chapter);
+          chaptersAdded++;
+        }
+
+        const knownCards = new Map(targetBook.cards.map((c) => [c.id, c] as const));
+        const byContent = new Map(targetBook.cards.map((c) => [cardFingerprint(c), c] as const));
+        /** incoming 卡 id → 并进来后实际用的 id；节点上的引用要跟着改 */
+        const remap = new Map<string, string>();
+        let added = 0;
+        for (const card of book.cards) {
+          const sameId = knownCards.get(card.id);
+          if (sameId && sameCard(sameId, card)) {
+            result.same++;
+            continue;
+          }
+          const twin = byContent.get(cardFingerprint(card));
+          if (twin) {
+            // 内容一字不差、只是 id 不同（同两张卡从两台设备各存了一份）：并成一张
+            remap.set(card.id, twin.id);
+            result.same++;
+            continue;
+          }
+          if (sameId) {
+            // id 撞车但内容不同：normalize 的规则是重发 id 都留下，别静默丢一张
+            const oldId = card.id;
+            card.id = makeBlockId();
+            remap.set(oldId, card.id);
+          }
+          knownCards.set(card.id, card);
+          byContent.set(cardFingerprint(card), card);
           targetBook.cards.push(card);
           added++;
         }
+
+        // 备份章节里挂在这张卡上的节点，引用跟着换到并进来的那张
+        if (remap.size > 0) {
+          walkSubjectNodes(sub, (n) => {
+            if (!n.cards) return;
+            const mapped = [...new Set(n.cards.map((id) => remap.get(id) ?? id))];
+            n.cards = mapped as Node["cards"];
+          });
+        }
+
         result.cards += added;
-        if (added > 0) {
+        if (added > 0 || chaptersAdded > 0) {
           targetBook.updatedAt = Math.max(targetBook.updatedAt, book.updatedAt);
         }
       }

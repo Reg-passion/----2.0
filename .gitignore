@@ -9,6 +9,10 @@ coverage
 .npm-cache/
 _*.png
 
+# 只读本机浏览器存档的调试探针，别跟着 git add -A 进公开仓库
+scripts/probe-ldb.py
+scripts/read-edge-ls.py
+
 # 图标生成器给启动图合成用的中间母版
 scripts/.out/
 

@@ -108,17 +108,81 @@ export function countRevealable(map: MapDoc, nodeId: string): number {
 /**
  * 一次算出所有「收起中」折叠点的 [+N]
  *
- * 渲染循环逐张卡调 countRevealable 的话，每张卡都重建一次邻接表 + 拷一遍节点
- * （#collapseInput 那份），几十张收起的卡就把一趟重绘变成 O(N²)。这里建一次表算完。
+ * 常见情况是一棵单父森林：先从上往下数「头顶有几个折叠点」（cover），
+ * 再从下往上数「后代里 cover 恰好是 1 的有几个」——展开 x 能露出的正是这一批，
+ * 一遍 O(N) 算完整张图，不再逐张折叠卡重扫全图（旧实现是 O(折叠数 × N)）。
+ *
+ * 多父 / 成环时子树会被多个父节点共用，cover 这套推导不成立，
+ * 退回逐点计算，口径与 countRevealable 完全一致（只有罕见结构才走）。
  */
 export function revealCounts(map: MapDoc): Map<string, number> {
   const out = new Map<string, number>();
-  let adj: Adjacency | null = null;
+  const folded: string[] = [];
   for (const n of map.nodes) {
-    if (!(n.foldable && isCollapsed(n))) continue;
-    if (!adj) adj = buildAdjacency(map);
-    out.set(n.id, revealCountFor(map, adj, n.id));
+    if (n.foldable && isCollapsed(n)) folded.push(n.id);
   }
+  if (folded.length === 0) return out;
+
+  const adj = buildAdjacency(map);
+  const fast = forestRevealCounts(map, adj, folded);
+  if (fast) return fast;
+
+  for (const id of folded) out.set(id, revealCountFor(map, adj, id));
+  return out;
+}
+
+/**
+ * 单父森林的 O(N) 算法；结构不是森林（多父 / 成环 / 有走不到的节点）时返回 null
+ *
+ * cover(u) = u 的祖先里有几个折叠点。折叠卡 x 的孩子及更深节点只要 cover 还是 1，
+ * 就只被 x 自己藏着；再多一个折叠点（cover ≥ 2）就会被别人藏住。
+ */
+function forestRevealCounts(
+  map: MapDoc,
+  adj: Adjacency,
+  foldedIds: string[],
+): Map<string, number> | null {
+  for (const ps of adj.parents.values()) {
+    if (ps.length > 1) return null;
+  }
+
+  const folded = new Set(foldedIds);
+  const cover = new Map<string, number>();
+  const order: string[] = [];
+  const stack: string[] = [];
+  for (const n of map.nodes) {
+    if (adj.hasParent.has(n.id)) continue;
+    cover.set(n.id, 0);
+    stack.push(n.id);
+  }
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    order.push(cur);
+    const next = cover.get(cur)! + (folded.has(cur) ? 1 : 0);
+    for (const kid of adj.children.get(cur) ?? []) {
+      // 已经走过还再走到 = 环或多父，这套推导不成立
+      if (cover.has(kid)) return null;
+      cover.set(kid, next);
+      stack.push(kid);
+    }
+  }
+  // 有父节点但走不到：纯环那一堆，同样交给兜底
+  if (order.length !== map.nodes.length) return null;
+
+  // 从下往上：below(u) = u 的后代里 cover 恰好为 1 的个数（不含 u 自己）
+  const below = new Map<string, number>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const id = order[i]!;
+    let sum = 0;
+    for (const kid of adj.children.get(id) ?? []) {
+      sum += below.get(kid)!;
+      if (cover.get(kid) === 1) sum += 1;
+    }
+    below.set(id, sum);
+  }
+
+  const out = new Map<string, number>();
+  for (const id of foldedIds) out.set(id, below.get(id) ?? 0);
   return out;
 }
 
@@ -150,7 +214,8 @@ function revealCountFor(map: MapDoc, adj: Adjacency, nodeId: string): number {
   while (stack.length > 0) {
     const cur = stack.pop()!;
     for (const kid of adj.children.get(cur) ?? []) {
-      if (otherHidden.has(kid)) continue;
+      // 环会绕回起点：展开的是自己，不把自己算进 [+N]
+      if (kid === nodeId || otherHidden.has(kid)) continue;
       count.add(kid);
       if (!seen.has(kid)) {
         seen.add(kid);

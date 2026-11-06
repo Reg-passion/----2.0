@@ -7,7 +7,7 @@
  */
 
 import type { DB } from "./db.ts";
-import { collectExportCollapsed, normalizeDB } from "./normalize.ts";
+import { collectExportCollapsed, isDBLike, normalizeDB } from "./normalize.ts";
 
 export interface ContentCounts {
   subjects: number;
@@ -143,7 +143,9 @@ export function pushPreImportSnapshot(
 export function parsePreImportSnapshot(raw: unknown): PreImportSnapshot | null {
   if (raw == null || typeof raw !== "object") return null;
   const v = raw as Record<string, unknown>;
-  if (v.db == null || typeof v.db !== "object") return null;
+  // 光看「是个对象」不够：{} / [] 会被 normalizeDB 补成空库，
+  // 在管理菜单里显示成一份 0 内容的假底，恢复它等于清库
+  if (!isDBLike(v.db)) return null;
   const folded = v.collapsed;
   return {
     at: typeof v.at === "number" ? v.at : 0,

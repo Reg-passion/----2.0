@@ -6,7 +6,6 @@ import {
   clampZoom,
   computeContentBox,
   computeSpace,
-  fitToView,
   screenToContent,
   scrollToAnchor,
   scrollToCenter,
@@ -182,29 +181,6 @@ describe("scrollToAnchor", () => {
 
     expect(Math.round(after.x)).toBe(Math.round(content.x));
     expect(Math.round(after.y)).toBe(Math.round(content.y));
-  });
-});
-
-describe("fitToView", () => {
-  it("空内容返回 zoom=1", () => {
-    const r = fitToView(null, { width: 800, height: 600 });
-    expect(r.zoom).toBe(1);
-  });
-
-  it("大内容缩到装得下", () => {
-    const r = fitToView({ minX: 0, minY: 0, maxX: 2000, maxY: 1000 }, { width: 800, height: 600 });
-    expect(r.zoom < 1).toBeTruthy();
-    expect(r.zoom >= ZOOM_MIN).toBeTruthy();
-  });
-
-  it("小内容不放大（原版规则：min(...,1)）", () => {
-    const r = fitToView({ minX: 0, minY: 0, maxX: 100, maxY: 50 }, { width: 800, height: 600 });
-    expect(r.zoom).toBe(1);
-  });
-
-  it("零尺寸内容不崩", () => {
-    const r = fitToView({ minX: 0, minY: 0, maxX: 0, maxY: 0 }, { width: 800, height: 600 });
-    expect(r.zoom).toBe(1);
   });
 });
 

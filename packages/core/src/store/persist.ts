@@ -42,6 +42,28 @@ export interface LoadResult<T> {
 }
 
 /**
+ * 把坏档的原始字节留成 `<key>.broken-<时间戳>`，再清掉旧的坏档底
+ *
+ * ★ 顺序必须先写后清：反过来的话，新底写不进去（配额满）时旧底已经被删了，
+ *   两头落空；写完再清，最坏是这次没多留一份，上一次的底还在。
+ *
+ * @returns 新底所在的键
+ */
+export function stashBrokenRaw(storage: StorageLike, key: string, raw: string): string {
+  const backupKey = `${key}.broken-${Date.now()}`;
+  storage.setItem(backupKey, raw);
+  try {
+    // 只留最近一份：同一份坏档每次启动都复制一遍，键会一直堆到配额见底
+    for (const k of storage.keys?.() ?? []) {
+      if (k.startsWith(`${key}.broken-`) && k !== backupKey) storage.removeItem(k);
+    }
+  } catch {
+    // 清旧底失败只是多占点空间，这次留好的底不受影响
+  }
+  return backupKey;
+}
+
+/**
  * 读取并解析
  *
  * 失败时把原始串存到 `<key>.broken-<时间戳>`，返回失败原因。
@@ -59,15 +81,9 @@ export function loadJSON<T>(storage: StorageLike, key: string): LoadResult<T> {
   try {
     return { ok: true, value: JSON.parse(raw) as T };
   } catch (e) {
-    // 留底：把也许还能救的原始字节挪到备份键
-    const backupKey = `${key}.broken-${Date.now()}`;
+    let backupKey: string;
     try {
-      // 只留最近一份：同一份坏档每次启动都复制一遍，键会一直堆到配额见底，
-      // 到那时连留底都写不进去，真档就彻底救不回了
-      for (const k of storage.keys?.() ?? []) {
-        if (k.startsWith(`${key}.broken-`)) storage.removeItem(k);
-      }
-      storage.setItem(backupKey, raw);
+      backupKey = stashBrokenRaw(storage, key, raw);
     } catch {
       return {
         ok: false,

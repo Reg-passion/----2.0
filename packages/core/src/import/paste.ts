@@ -25,7 +25,7 @@ import { countHoles } from "../cloze/parse.ts";
 /** 一段原文切出来的一个块 */
 export interface ParsedBlock {
   text: string;
-  /** 是否是标题行（短、无句号、不以编号结尾） */
+  /** 是否是标题行（短、无句末标点、不含逗号） */
   isHeading: boolean;
   /** 这一块有几个挖空 */
   holeCount: number;
@@ -65,16 +65,26 @@ function splitLongParagraph(text: string): string[] {
   const out: string[] = [];
   let buf = "";
 
+  // 单句本身超过上限（OCR 丢标点）时也要硬切，不能整段留成一张巨卡
+  const flush = (): void => {
+    let rest = buf;
+    while (rest.length > MAX_BLOCK_LEN) {
+      let cut = MAX_BLOCK_LEN;
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) cut--; // 不切在代理对中间
+      out.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    if (rest.trim()) out.push(rest);
+    buf = "";
+  };
+
   for (const p of parts) {
     if (!p.trim()) continue;
-    if (buf.length + p.length > MAX_BLOCK_LEN && buf) {
-      out.push(buf);
-      buf = p;
-    } else {
-      buf += p;
-    }
+    if (buf.length + p.length > MAX_BLOCK_LEN && buf) flush();
+    buf += p;
   }
-  if (buf.trim()) out.push(buf);
+  if (buf) flush();
 
   return out.length ? out : [text];
 }
@@ -105,14 +115,16 @@ export function parsePastedText(raw: string): ParsedBlock[] {
       continue;
     }
 
-    // 多行段落：逐行看，编号开头的另起一块
+    // 多行段落：逐行看，标题与编号开头的另起一块
     let buf: string[] = [];
     for (const line of lines) {
-      const startsNew = NUMBERING_RX.test(line);
-      // 标题行前面如果有内容，先收掉
-      if (isHeadingLine(line) && buf.length > 0) {
-        blocks.push(...makeBlocksFromText(buf.join("\n")));
-        buf = [];
+      // 标题行前面如果有内容，先收掉；标题本身永远单独成块，
+      // 哪怕它是段落第一行 —— 否则后面没有编号的正文会把它一起吞进卡片
+      if (isHeadingLine(line)) {
+        if (buf.length > 0) {
+          blocks.push(...makeBlocksFromText(buf.join("\n")));
+          buf = [];
+        }
         blocks.push({
           text: line,
           isHeading: true,
@@ -120,6 +132,7 @@ export function parsePastedText(raw: string): ParsedBlock[] {
         });
         continue;
       }
+      const startsNew = NUMBERING_RX.test(line);
       if (startsNew && buf.length > 0) {
         blocks.push(...makeBlocksFromText(buf.join("\n")));
         buf = [];

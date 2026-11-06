@@ -140,6 +140,8 @@ function mount(spec: MountSpec): void {
     // 只认栈顶那一层：叠了框时，底下那层的监听器先注册、会先跑，
     // 不加这道判据，按一次 Esc 关掉的是压在下面的框。
     if (openDialogs[openDialogs.length - 1] !== dismiss) return;
+    // 回车落在按钮上时交给按钮自己的默认动作：否则 Tab 到「取消」再回车会被当成确认
+    if (e.key === "Enter" && e.target instanceof HTMLElement && e.target.closest("button")) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();

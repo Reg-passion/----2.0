@@ -10,7 +10,7 @@
 
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 
 const ROOT = resolve(process.cwd(), "dist/web");
 const PORT = Number(process.env.PORT ?? 5273);
@@ -34,9 +34,9 @@ const server = createServer(async (req, res) => {
     let pathname = decodeURIComponent(url.pathname);
     if (pathname === "/") pathname = "/index.html";
 
-    // 防路径穿越
+    // 防路径穿越：前缀比较必须带分隔符，否则 dist/webx 也会被当成 web 里面
     const filePath = normalize(join(ROOT, pathname));
-    if (!filePath.startsWith(ROOT)) {
+    if (filePath !== ROOT && !filePath.startsWith(ROOT + sep)) {
       res.writeHead(403).end("Forbidden");
       return;
     }

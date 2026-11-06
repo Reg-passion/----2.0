@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -21,15 +21,26 @@ function copy(src, dest) {
   console.log(`[build] ${src} -> ${dest}`);
 }
 
-// CSS（每个样式文件都要拷）
-for (const css of ["main.css", "overlay.css", "notes.css"]) {
-  copy(
-    join(ROOT, `packages/ui/src/styles/${css}`),
-    join(ROOT, `dist/web/packages/ui/src/styles/${css}`),
-  );
+// CSS（每个样式文件都要拷，入口链接也从同一份清单生成）
+// 前三份的先后是层叠顺序，不能动；之后新增的按文件名排在后面，漏登记也不会悄悄丢样式。
+const STYLE_DIR = "packages/ui/src/styles";
+const CSS_ORDER = ["main.css", "overlay.css", "notes.css"];
+const presentCss = readdirSync(join(ROOT, STYLE_DIR)).filter((f) => f.endsWith(".css"));
+const missingCss = CSS_ORDER.filter((f) => !presentCss.includes(f));
+if (missingCss.length > 0) {
+  console.error(`[build] 样式清单里的文件不见了：${missingCss.join("、")}`);
+  process.exit(1);
+}
+const cssFiles = [...CSS_ORDER, ...presentCss.filter((f) => !CSS_ORDER.includes(f)).sort()];
+
+for (const css of cssFiles) {
+  copy(join(ROOT, `${STYLE_DIR}/${css}`), join(ROOT, `dist/web/${STYLE_DIR}/${css}`));
 }
 
 // HTML 入口
+const styleLinks = cssFiles
+  .map((f) => `    <link rel="stylesheet" href="./${STYLE_DIR}/${f}" />`)
+  .join("\n");
 const html = `<!doctype html>
 <html lang="zh-CN">
   <head>
@@ -41,9 +52,7 @@ const html = `<!doctype html>
       content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, maximum-scale=1"
     />
     <title>思维导图 2.0</title>
-    <link rel="stylesheet" href="./packages/ui/src/styles/main.css" />
-    <link rel="stylesheet" href="./packages/ui/src/styles/overlay.css" />
-    <link rel="stylesheet" href="./packages/ui/src/styles/notes.css" />
+${styleLinks}
   </head>
   <body>
     <script type="module" src="./apps/desktop/src/main.js"><\/script>

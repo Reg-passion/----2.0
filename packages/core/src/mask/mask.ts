@@ -16,6 +16,7 @@
 import type { MapDoc, Node } from "../model/db.ts";
 import { buildAdjacency } from "../graph/adjacency.ts";
 import { findAllDescendants } from "../graph/descendants.ts";
+import { findRootId } from "../graph/levels.ts";
 
 /** 遮字状态 */
 export interface MaskState {
@@ -139,14 +140,13 @@ export function maskProgress(
   return { revealed, total };
 }
 
-/** 找中心卡 id（raw 标记优先） */
+/**
+ * 找中心卡 id
+ *
+ * 与画布、整理排版共用同一套判定（findRootId）：raw 标记优先，
+ * 多棵独立树没有中心卡时取子孙最多的那棵树。
+ * 复习时露出的「题干」必须和画布认定的中心卡是同一张。
+ */
 export function findCenterId(map: MapDoc): string | null {
-  const adj = buildAdjacency(map);
-  for (const n of map.nodes) {
-    if (n.raw) return n.id;
-  }
-  for (const n of map.nodes) {
-    if (!adj.hasParent.has(n.id)) return n.id;
-  }
-  return map.nodes[0]?.id ?? null;
+  return findRootId(map, buildAdjacency(map));
 }

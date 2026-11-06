@@ -18,6 +18,7 @@
 import { isCardType } from "../notes/notes.ts";
 import {
   defaultSettings,
+  defaultViewState,
   emptyDB,
   SCHEMA_VERSION,
   type Card,
@@ -31,6 +32,7 @@ import {
   type Settings,
   type SubMap,
   type Subject,
+  type ViewState,
 } from "./db.ts";
 import { createTextBlock, splitBlocks } from "../reader/blocks.ts";
 import { sanitizeClozes } from "../reader/cloze.ts";
@@ -54,6 +56,21 @@ function toFiniteNumber(v: unknown): number {
 
 function toStringValue(v: unknown): string {
   return typeof v === "string" ? v : v == null ? "" : String(v);
+}
+
+/**
+ * 外部 JSON 带进来的 "__proto__" 键
+ *
+ * 直接写进普通对象会换掉整张记录表的原型：键值成了新原型，Object.keys / JSON
+ * 都看不到它，界面上就像这个学科 / 章凭空消失了。程序生成的 id 永远不会是它。
+ */
+function isUnsafeKey(key: string): boolean {
+  return key === "__proto__";
+}
+
+/** 记录表查活只看自有键，别让继承来的 "__proto__" 被当成已有记录 */
+function hasRecord<T>(record: Record<string, T>, key: string): boolean {
+  return Object.hasOwn(record, key);
 }
 
 // ─────────────────────────── 节点 / 图 ───────────────────────────
@@ -197,8 +214,11 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
   return null;
 }
 
-/** 两张卡是不是同一张（id 相同且内容一字不差），用来区分「真重复」和「id 撞车的两张卡」 */
-function sameCard(a: Card, b: Card): boolean {
+/**
+ * 两张卡内容是不是一字不差 —— 用来区分「真重复」和「id 撞车的两张卡」。
+ * id 与章节归属不参与：调用方先按 id 找到候选，再看内容。
+ */
+export function sameCard(a: Card, b: Card): boolean {
   return (
     a.question === b.question &&
     a.answer === b.answer &&
@@ -465,6 +485,7 @@ function normalizeChapter(id: string, input: unknown): Chapter | null {
   const subMaps: Record<string, SubMap> = {};
   if (c.subMaps != null && typeof c.subMaps === "object") {
     for (const [fid, val] of Object.entries(c.subMaps)) {
+      if (isUnsafeKey(fid)) continue;
       const sub = normalizeSubMap(fid, val);
       if (sub) subMaps[fid] = sub;
     }
@@ -472,13 +493,13 @@ function normalizeChapter(id: string, input: unknown): Chapter | null {
 
   // 子图的 owner 悬空 → 清空（挂回章上）
   for (const sub of Object.values(subMaps)) {
-    if (sub.owner != null && !(sub.owner in subMaps)) {
+    if (sub.owner != null && !hasRecord(subMaps, sub.owner)) {
       sub.owner = null;
     }
   }
 
   let subMapOrder = Array.isArray(c.subMapOrder)
-    ? c.subMapOrder.filter((f) => typeof f === "string" && f in subMaps)
+    ? c.subMapOrder.filter((f) => typeof f === "string" && hasRecord(subMaps, f))
     : [];
   // 补齐漏登记的子图
   for (const fid of Object.keys(subMaps)) {
@@ -532,10 +553,11 @@ function normalizeLegacySubject(id: string, input: object): Subject {
 
     const subMaps: Record<string, SubMap> = {};
     for (const [fid, fileValue] of Object.entries(files)) {
+      if (isUnsafeKey(fid)) continue;
       if (fileValue == null || typeof fileValue !== "object") continue;
       const file = fileValue as Record<string, unknown>;
       const owner =
-        typeof file.owner === "string" && file.owner !== fid && file.owner in files
+        typeof file.owner === "string" && file.owner !== fid && hasRecord(files, file.owner)
           ? file.owner
           : null;
       subMaps[fid] = {
@@ -560,7 +582,7 @@ function normalizeLegacySubject(id: string, input: object): Subject {
   const order: ChapterId[] = [];
   if (Array.isArray(raw._order)) {
     for (const cid of raw._order) {
-      if (typeof cid === "string" && cid in chapters && !order.includes(cid)) {
+      if (typeof cid === "string" && hasRecord(chapters, cid) && !order.includes(cid)) {
         order.push(cid);
       }
     }
@@ -587,6 +609,7 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
   const chapters: Record<string, Chapter> = {};
   if (s.chapters != null && typeof s.chapters === "object") {
     for (const [cid, val] of Object.entries(s.chapters)) {
+      if (isUnsafeKey(cid)) continue;
       const ch = normalizeChapter(cid, val);
       if (ch) chapters[cid] = ch;
     }
@@ -595,6 +618,7 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
   const notes: Record<string, Note> = {};
   if (s.notes != null && typeof s.notes === "object") {
     for (const [nid, val] of Object.entries(s.notes)) {
+      if (isUnsafeKey(nid)) continue;
       const note = normalizeNote(nid, val);
       if (note) notes[nid] = note;
     }
@@ -604,6 +628,7 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
   const readerPages: Record<string, ReaderPage> = {};
   if (s.readerPages != null && typeof s.readerPages === "object") {
     for (const [rid, val] of Object.entries(s.readerPages)) {
+      if (isUnsafeKey(rid)) continue;
       const page = normalizeReaderPage(rid, val);
       if (page) readerPages[rid] = page;
     }
@@ -616,7 +641,7 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
   }
 
   let order = Array.isArray(s.order)
-    ? s.order.filter((cid) => typeof cid === "string" && cid in chapters)
+    ? s.order.filter((cid) => typeof cid === "string" && hasRecord(chapters, cid))
     : [];
   for (const cid of Object.keys(chapters)) {
     if (!order.includes(cid)) order.push(cid);
@@ -642,7 +667,7 @@ function sweepChapter(chapter: Chapter, notes: Record<string, Note>): void {
 
   const sweep = (map: MapDoc): void => {
     for (const n of map.nodes) {
-      if (n.note != null && !(n.note in notes)) delete n.note;
+      if (n.note != null && !hasRecord(notes, n.note)) delete n.note;
       if (n.child != null && !aliveFiles.has(n.child)) delete n.child;
       if (n.cards) {
         const kept = n.cards.filter((id) => aliveCards.has(id));
@@ -698,13 +723,14 @@ export function normalizeDB(input: unknown): DB {
 
   if (raw.subjects != null && typeof raw.subjects === "object") {
     for (const [sid, val] of Object.entries(raw.subjects)) {
+      if (isUnsafeKey(sid)) continue;
       const subject = normalizeSubject(sid, val);
       if (subject) db.subjects[sid] = subject;
     }
   }
 
   let subjectOrder: string[] = Array.isArray(raw.subjectOrder)
-    ? raw.subjectOrder.filter((sid) => typeof sid === "string" && sid in db.subjects)
+    ? raw.subjectOrder.filter((sid) => typeof sid === "string" && hasRecord(db.subjects, sid))
     : [];
   for (const sid of Object.keys(db.subjects)) {
     if (!subjectOrder.includes(sid)) subjectOrder.push(sid);
@@ -736,7 +762,9 @@ export function collectLegacyCollapsed(input: unknown): Record<string, true> {
     for (const item of nodes) {
       if (item == null || typeof item !== "object") continue;
       const n = item as Record<string, unknown>;
-      if (n.foldable && n.isCollapsed && typeof n.id === "string") out[n.id] = true;
+      if (n.foldable && n.isCollapsed && typeof n.id === "string" && !isUnsafeKey(n.id)) {
+        out[n.id] = true;
+      }
     }
   };
 
@@ -791,7 +819,7 @@ export function collectExportCollapsed(input: unknown): Record<string, true> {
   if (raw == null || typeof raw !== "object") return out;
 
   for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (value) out[id] = true;
+    if (value && !isUnsafeKey(id)) out[id] = true;
   }
   return out;
 }
@@ -815,6 +843,82 @@ export function normalizeSettings(input: unknown): Settings {
     theme: pickEnum<Settings["theme"]>(raw.theme, ["light", "dark"], d.theme),
     fontSize: pickEnum<Settings["fontSize"]>(raw.fontSize, ["sm", "md", "lg"], d.fontSize),
   };
+}
+
+// ─────────────────────────── 视图态 ───────────────────────────
+
+/**
+ * 规范化视图态
+ *
+ * 视图态也是独立存档，坏值不该拖住启动。它和设置不同：current / collapsed 是
+ * 嵌套结构，浅合并会把 null、数组、错类型的整块原样留下，后面 `collapsed[id]`、
+ * `current.subjectId` 一读就崩。所以这里逐个字段认，认不出的回默认。
+ */
+export function normalizeViewState(input: unknown): ViewState {
+  const d = defaultViewState();
+  if (input == null || typeof input !== "object" || Array.isArray(input)) return d;
+  const raw = input as Record<string, unknown>;
+
+  const idOrNull = (v: unknown): string | null =>
+    typeof v === "string" && v !== "" && !isUnsafeKey(v) ? v : null;
+  const rawCurrent =
+    raw.current != null && typeof raw.current === "object" && !Array.isArray(raw.current)
+      ? (raw.current as Record<string, unknown>)
+      : {};
+
+  // 节点 id 都是程序生成的，true 之外的值（含旧版误存的 false）一律当展开。
+  // 用无原型对象接 + 挡掉 "__proto__"，折叠态转成普通对象后也不会被动原型
+  const collapsed: Record<string, boolean> = Object.create(null);
+  if (
+    raw.collapsed != null &&
+    typeof raw.collapsed === "object" &&
+    !Array.isArray(raw.collapsed)
+  ) {
+    for (const [id, value] of Object.entries(raw.collapsed as Record<string, unknown>)) {
+      if (value === true && !isUnsafeKey(id)) collapsed[id] = true;
+    }
+  }
+
+  return {
+    current: {
+      subjectId: idOrNull(rawCurrent.subjectId),
+      chapterId: idOrNull(rawCurrent.chapterId),
+      subMapId: idOrNull(rawCurrent.subMapId),
+    },
+    collapsed,
+    selectedNodeId: idOrNull(raw.selectedNodeId),
+    notesView: pickEnum<ViewState["notesView"]>(raw.notesView, ["home", "book"], d.notesView),
+    mode: pickEnum<ViewState["mode"]>(raw.mode, ["edit", "review"], d.mode),
+    pane: pickEnum<ViewState["pane"]>(raw.pane, ["map", "note"], d.pane),
+    railOpen: typeof raw.railOpen === "boolean" ? raw.railOpen : d.railOpen,
+    layoutMode: pickEnum<ViewState["layoutMode"]>(
+      raw.layoutMode,
+      ["radial", "right", "down"],
+      d.layoutMode,
+    ),
+  };
+}
+
+/**
+ * 清掉折叠字典里指向已删节点的死键
+ *
+ * 折叠态是视图态，但会跟着每次存盘写进视图键；删节点 / 章 / 子图时不清，
+ * 死键只会越积越多。按整库的存活节点扫一遍，顺手把历史遗留的也带掉。
+ */
+export function pruneViewCollapsed(db: DB, collapsed: Record<string, boolean>): void {
+  const alive = new Set<string>();
+  const walk = (nodes: { id: string }[]): void => {
+    for (const n of nodes) alive.add(n.id);
+  };
+  for (const subject of Object.values(db.subjects)) {
+    for (const chapter of Object.values(subject.chapters)) {
+      walk(chapter.map.nodes);
+      for (const sub of Object.values(chapter.subMaps)) walk(sub.nodes);
+    }
+  }
+  for (const id of Object.keys(collapsed)) {
+    if (!alive.has(id)) delete collapsed[id];
+  }
 }
 
 

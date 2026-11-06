@@ -23,7 +23,6 @@ import type {
   ViewState,
 } from "../../../packages/core/src/model/db.ts";
 import {
-  defaultViewState,
   emptyChapter,
   emptyDB,
   emptyMapDoc,
@@ -42,6 +41,8 @@ import {
   isFutureVersion,
   normalizeDB,
   normalizeSettings,
+  normalizeViewState,
+  pruneViewCollapsed,
 } from "../../../packages/core/src/model/normalize.ts";
 import {
   countContent,
@@ -56,12 +57,14 @@ import {
 } from "../../../packages/core/src/model/export.ts";
 import { mergeIntoDB, type MergeResult } from "../../../packages/core/src/model/merge.ts";
 import { createStore } from "../../../packages/core/src/store/createStore.ts";
+import { trimUndoStack } from "../../../packages/core/src/store/undo.ts";
 import {
   KEYS,
   createDebouncedSaver,
   loadJSON,
   saveJSON,
   saveJSONMeasured,
+  stashBrokenRaw,
   type StorageLike,
 } from "../../../packages/core/src/store/persist.ts";
 import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
@@ -346,13 +349,6 @@ function demoDB(): DB {
   return db;
 }
 
-// ─────────────────────────── 撤销栈上限 ───────────────────────────
-
-/** 最多记几步（一步 = 一份整库快照） */
-const UNDO_STEPS = 80;
-/** 快照合计的字节预算：库大到一定程度就先到预算，宁可少退几步也别把内存吃满 */
-const UNDO_BUDGET_BYTES = 24 * 1024 * 1024;
-
 // ─────────────────────────── 导入上限 ───────────────────────────
 
 /**
@@ -385,16 +381,13 @@ function boot(): void {
 
   /** 认不出的存档：先留底、再提示，最后才退回示例库（当空库直接落盘会把原字节覆盖掉） */
   const stashUnreadable = (why: string): DB => {
-    const backupKey = `${KEYS.db}.broken-${Date.now()}`;
     try {
       const raw = storage.getItem(KEYS.db);
-      // 留底只留最近一份：同一份坏档每次启动复制一遍，堆到配额见底就真救不回了
-      for (const k of storage.keys?.() ?? []) {
-        if (k.startsWith(`${KEYS.db}.broken-`)) storage.removeItem(k);
-      }
-      if (raw != null) storage.setItem(backupKey, raw);
+      const backupKey = raw == null ? null : stashBrokenRaw(storage, KEYS.db, raw);
       queueAlert(
-        `${why}，原始数据已留底到 ${backupKey}。先别导入新数据，回电脑端重新导出一份备份。`,
+        backupKey
+          ? `${why}，原始数据已留底到 ${backupKey}。先别导入新数据，回电脑端重新导出一份备份。`
+          : `${why}。先别导入新数据。`,
         "存档读不出来",
       );
     } catch {
@@ -416,21 +409,12 @@ function boot(): void {
     initialDB = stashUnreadable("存档结构认不出来");
   }
 
-  const loadedView = loadJSON<Partial<ViewState>>(storage, KEYS.view);
-  const initialView: ViewState = {
-    ...defaultViewState(),
-    ...(loadedView.ok && loadedView.value ? loadedView.value : {}),
-  };
+  const loadedView = loadJSON<unknown>(storage, KEYS.view);
+  const initialView = normalizeViewState(loadedView.ok ? loadedView.value : null);
   // 旧档把折叠写在节点上，而 normalizeDB 的白名单里没有 isCollapsed（剥掉了就不再落盘）。
   // 导入那条路早就捞了一次，boot 没捞：view 键里没记到的节点会全展开，第一次存盘把底抹平。
   if (loaded.ok && isDBLike(loaded.value)) {
     initialView.collapsed = { ...collectLegacyCollapsed(loaded.value), ...initialView.collapsed };
-  }
-  // 旧存档可能带着已经移除的阅读器页；统一拉回两个模块
-  initialView.pane = initialView.pane === "note" ? "note" : "map";
-  initialView.railOpen = initialView.railOpen !== false;
-  if (!LAYOUT_MODES.some((m) => m.value === initialView.layoutMode)) {
-    initialView.layoutMode = "right";
   }
 
   const mask = createMaskState();
@@ -448,8 +432,11 @@ function boot(): void {
   let lastError: string | null = null;
   /** 最近一次没被接住的异常原文，点开徽标才看 */
   let lastErrorDetail = "";
-  /** 最近一次落盘量到的整库字节数：撤销栈的内存预算按它估 */
-  let dbBytes = 0;
+  /**
+   * 最近一次量到的整库 JSON 字符数：撤销栈的内存预算按它乘系数估。
+   * 启动时先量一次，不用等首次存盘 —— 否则大库启动后那 400ms 里只受 80 步硬上限约束。
+   */
+  let dbBytes = JSON.stringify(initialDB).length;
   const saver = createDebouncedSaver(() => {
     try {
       dbBytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
@@ -1188,15 +1175,14 @@ function boot(): void {
   }
 
   function trimUndo(): void {
-    // 步与步之间不共享结构（每次 update 整库克隆），所以「80 步」= 80 份整库：
-    // 除了步数再按字节收口，大库在手机上先撞到预算就丢最老的几步。至少留一步，
-    // 不能让「撤销」在库一大之后就变成死的按钮。
-    while (
-      undoStack.length > 1 &&
-      (undoStack.length > UNDO_STEPS || undoStack.length * dbBytes > UNDO_BUDGET_BYTES)
-    ) {
-      undoStack.shift();
-    }
+    // 一步是一份整库对象图，预算按堆内存折算（见 core/store/undo.ts）；至少留一步
+    trimUndoStack(undoStack, dbBytes);
+  }
+
+  /** 导入 / 整库替换后立即重新量一次，让撤销预算按新库收紧，不等 400ms 存盘 */
+  function refreshDbBytes(): void {
+    dbBytes = JSON.stringify(dbStore.get()).length;
+    trimUndo();
   }
 
   function pushHistory(step: HistoryStep): void {
@@ -1258,7 +1244,10 @@ function boot(): void {
   function beginChildEditor(parentId: string): void {
     const map = mapNow();
     if (!map || !map.nodes.some((n) => n.id === parentId)) return;
-    const pos = suggestChildPosition(map, parentId, { sizes: canvas.cardSizes() });
+    const pos = suggestChildPosition(map, parentId, {
+      sizes: canvas.cardSizes(),
+      mode: viewStore.get().layoutMode,
+    });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
 
@@ -1266,7 +1255,10 @@ function boot(): void {
     const map = mapNow();
     if (!map || !map.nodes.some((n) => n.id === siblingId)) return;
     const parentId = buildAdjacency(map).parents.get(siblingId)?.[0] ?? null;
-    const pos = suggestSiblingPosition(map, siblingId, { sizes: canvas.cardSizes() });
+    const pos = suggestSiblingPosition(map, siblingId, {
+      sizes: canvas.cardSizes(),
+      mode: viewStore.get().layoutMode,
+    });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
 
@@ -1318,12 +1310,18 @@ function boot(): void {
     if (!map) return null;
 
     if (edit.action === "child") {
-      const pos = suggestChildPosition(map, nodeId, { sizes: canvas.cardSizes() });
+      const pos = suggestChildPosition(map, nodeId, {
+        sizes: canvas.cardSizes(),
+        mode: viewStore.get().layoutMode,
+      });
       return { x: pos.x, y: pos.y, parentId: nodeId };
     }
 
     const parentId = buildAdjacency(map).parents.get(nodeId)?.[0] ?? null;
-    const pos = suggestSiblingPosition(map, nodeId, { sizes: canvas.cardSizes() });
+    const pos = suggestSiblingPosition(map, nodeId, {
+      sizes: canvas.cardSizes(),
+      mode: viewStore.get().layoutMode,
+    });
     return { x: pos.x, y: pos.y, parentId };
   }
 
@@ -1345,7 +1343,10 @@ function boot(): void {
       m.links = m.links.filter((l) => !(l.from === parentId && l.to === id));
       if (grandId) m.links.push({ from: grandId, to: id });
 
-      const pos = suggestSiblingPosition(m, parentId, { sizes: canvas.cardSizes() });
+      const pos = suggestSiblingPosition(m, parentId, {
+        sizes: canvas.cardSizes(),
+        mode: viewStore.get().layoutMode,
+      });
       const n = m.nodes.find((item) => item.id === id);
       if (n) {
         n.x = Math.round(pos.x);
@@ -1376,6 +1377,13 @@ function boot(): void {
     });
   }
 
+  /** 删完节点 / 章 / 子图后，清掉折叠字典里指向已删节点的死键 */
+  function pruneCollapsed(): void {
+    if (Object.keys(viewStore.get().collapsed).length === 0) return;
+    const db = dbStore.get();
+    viewStore.update((v) => pruneViewCollapsed(db, v.collapsed));
+  }
+
   async function deleteNode(id: string): Promise<void> {
     const node = mapNow()?.nodes.find((n) => n.id === id);
     if (!node) return;
@@ -1395,6 +1403,7 @@ function boot(): void {
       m.links = m.links.filter((l) => l.from !== id && l.to !== id);
     });
     if (selected === id) selectNode(null);
+    pruneCollapsed();
   }
 
   function toggleCenter(id: string): void {
@@ -1459,6 +1468,7 @@ function boot(): void {
       stillHidden,
       // 这批卡此刻还没进 DOM，直接 cardSizes() 会退回按文字估的块头，缝就忽大忽小
       canvas.measureNodes(map, revealed),
+      viewStore.get().layoutMode,
     );
     writePositions(positions, true, false);
   }
@@ -2018,9 +2028,10 @@ function boot(): void {
     mutateDB((db) => {
       Object.assign(result, mergeIntoDB(db, next));
     });
+    refreshDbBytes();
     await alertDialog(
       `已并入：新增 ${result.subjects} 个学科、${result.chapters} 章、${result.cards} 张卡` +
-        (result.same > 0 ? `；${result.same} 处两边同 ID，保持现状。` : "。") +
+        (result.same > 0 ? `；${result.same} 处两边重复，保持现状。` : "。") +
         (stashed
           ? "\n并错了可到「学科 / 章管理」撤回，或按 Ctrl+Z。"
           : noBackupMerge),
@@ -2035,6 +2046,7 @@ function boot(): void {
         db.subjects = next.subjects;
         db.subjectOrder = next.subjectOrder;
       });
+      refreshDbBytes();
       viewStore.update((v) => {
         v.current.subjectId = null;
         v.current.chapterId = null;
@@ -2045,6 +2057,8 @@ function boot(): void {
         v.pane = "map";
         v.mode = "edit";
       });
+      // 换进来的折叠快照可能带着旧库里已删节点的死键，按新库清一遍
+      pruneCollapsed();
       ensureSelection();
       saver.schedule();
     });
@@ -2197,6 +2211,7 @@ function boot(): void {
           v.selectedNodeId = null;
         }
       });
+      pruneCollapsed();
       ensureSelection();
       saver.schedule();
     });
@@ -2277,6 +2292,7 @@ function boot(): void {
           v.selectedNodeId = null;
         }
       });
+      pruneCollapsed();
       ensureSelection();
       saver.schedule();
     });
@@ -2391,6 +2407,7 @@ function boot(): void {
         });
         requestAnimationFrame(() => canvas.fit());
       }
+      pruneCollapsed();
       saver.schedule();
     });
   }
@@ -2937,19 +2954,24 @@ function boot(): void {
     };
 
     if (st.pane === "note") {
+      // 卡库页正筛着某一章时，弹层里补的卡和导入都直接归这一章；
+      // 和页头「＋」、快捷输入条同一口径（「全部」里仍是未分章）
+      const chapterId = noteView.activeChapterId();
       // 卡库还没有建（一科一卡都没记过）时，瓷砖先惰性建本再落卡
       const addCardTile = (type: CardType, label: string): void =>
         tile("＋", label, () => {
           mutateDB((db) => {
             const subject = subjectNow(db);
             if (!subject) return;
-            addCard(ensureNotebook(subject), "", "", type);
+            const book = ensureNotebook(subject);
+            const card = addCard(book, "", "", type);
+            if (chapterId) assignToChapter(book, [card.id], chapterId);
           }, false);
           focusLastCard();
         });
       addCardTile("basic", "问答卡");
       addCardTile("cloze", "挖空卡");
-      tile("⇪", "粘贴导入", () => importIntoNote());
+      tile("⇪", "粘贴导入", () => importIntoNote(chapterId));
     } else {
       if (st.selectedNodeId) {
         tile("＋", "新建子节点", () => beginChildEditor(st.selectedNodeId!));
@@ -2967,12 +2989,8 @@ function boot(): void {
       row(entry.label, () => void revertImportFlow(entry.snap), true);
     }
     row(
-      settingsStore.get().theme === "dark" ? "切换到浅色" : "切换到深色",
-      () => {
-        settingsStore.update((s) => {
-          s.theme = s.theme === "dark" ? "light" : "dark";
-        });
-      },
+      themeActionLabel(),
+      toggleTheme,
     );
 
     sheet.append(grip, tiles, rows);
@@ -3012,13 +3030,9 @@ function boot(): void {
       );
     }
     items.push({
-      label: settings.theme === "dark" ? "切换到浅色" : "切换到深色",
+      label: themeActionLabel(settings),
       divider: st.pane === "map",
-      onClick: () => {
-        settingsStore.update((s) => {
-          s.theme = s.theme === "dark" ? "light" : "dark";
-        });
-      },
+      onClick: toggleTheme,
     });
     for (const [value, label] of [
       ["sm", "小"],
@@ -3076,16 +3090,23 @@ function boot(): void {
     // 图标画的是「现在是哪一种」，动作交给 title
     themeBtn.innerHTML = "";
     themeBtn.append(icon(s.theme === "dark" ? "moon" : "sun"));
-    themeBtn.title = s.theme === "dark" ? "切换到浅色" : "切换到深色";
+    themeBtn.title = themeActionLabel(s);
     themeBtn.setAttribute("aria-pressed", String(s.theme === "dark"));
     fontSelect.value = s.fontSize;
   }
 
-  themeBtn.addEventListener("click", () => {
+  /** 深浅色只有这一处口径：顶栏、手机「＋」弹层、更多菜单都调它 */
+  function toggleTheme(): void {
     settingsStore.update((s) => {
       s.theme = s.theme === "dark" ? "light" : "dark";
     });
-  });
+  }
+
+  function themeActionLabel(s: Settings = settingsStore.get()): string {
+    return s.theme === "dark" ? "切换到浅色" : "切换到深色";
+  }
+
+  themeBtn.addEventListener("click", toggleTheme);
 
   fontSelect.addEventListener("change", () => {
     const next = fontSelect.value as Settings["fontSize"];
@@ -3261,7 +3282,8 @@ function boot(): void {
   };
   dbStore.subscribe(onStoreChange);
   viewStore.subscribe(onStoreChange);
-  syncFromView();
+  // 首屏也走同一条兜底：坏档把渲染顶穿时至少徽标立起来，后面的存盘/退出钩子照样挂得上
+  onStoreChange();
 
   /**
    * 开场那几下「适应画布」只在没人动过视野时才补。

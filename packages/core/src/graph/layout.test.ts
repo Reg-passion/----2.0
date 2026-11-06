@@ -117,6 +117,28 @@ describe("tidyLayout 整图排版（放射）", () => {
     expect(pos.get("b1")!.x).toBeLessThan(pos.get("b")!.x);
   });
 
+  it("没有中心卡时，最大的一棵留在原地，小树搬到下面", () => {
+    const map: MapDoc = {
+      nodes: [
+        // 小树排在数组前面：旧逻辑会把它当主图，反倒把大树搬下去
+        { id: "small", text: "小树根", x: 1000, y: 1000 },
+        { id: "s1", text: "小树子", x: 1300, y: 1000 },
+        { id: "big", text: "大树根", x: 0, y: 0 },
+        { id: "b1", text: "大树子", x: 300, y: 0 },
+        { id: "b1a", text: "大树孙", x: 600, y: 0 },
+      ],
+      links: [
+        { from: "small", to: "s1" },
+        { from: "big", to: "b1" },
+        { from: "b1", to: "b1a" },
+      ],
+    };
+    const pos = tidyLayout(map);
+    expect(pos.get("big")).toEqual({ x: 0, y: 0 });
+    expect(pos.get("small")!.x).toBe(60);
+    expect(pos.get("small")!.y).toBeGreaterThan(pos.get("big")!.y);
+  });
+
   it("成环图也能结束，且每张卡都有位置", () => {
     const map: MapDoc = {
       nodes: [
@@ -622,6 +644,36 @@ describe("placeRevealedBranch 展开找空位", () => {
     expect(pos.get("k2")!.y).toBe(303); // 257 + 实测 20 + 行缝 26
     expect(pos.get("k2")!.y - (pos.get("k1")!.y + sizes.k1.h)).toBe(26);
   });
+
+  it("放射档：左侧分支展开往左排，不再翻到中心右边", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "l", text: "左支", x: -400, y: 0 },
+        { id: "k1", text: "藏一", x: -700, y: 0 },
+        { id: "k2", text: "藏二", x: -700, y: 100 },
+      ],
+      links: [
+        { from: "root", to: "l" },
+        { from: "l", to: "k1" },
+        { from: "l", to: "k2" },
+      ],
+    };
+    const pos = placeRevealedBranch(
+      map,
+      "l",
+      new Set(["k1", "k2"]),
+      new Set(),
+      undefined,
+      "radial",
+    );
+    // 子列整列右对齐着往左排：右沿贴父卡左侧 48 像素缝
+    const w1 = estimateNodeWidth(map.nodes[2]!);
+    const w2 = estimateNodeWidth(map.nodes[3]!);
+    expect(pos.get("k1")!.x).toBe(-400 - 48 - w1);
+    expect(pos.get("k2")!.x).toBe(-400 - 48 - w2);
+    expect(pos.get("k2")!.y).toBeGreaterThan(pos.get("k1")!.y);
+  });
 });
 
 describe("suggestChildPosition 新卡落位", () => {
@@ -678,6 +730,34 @@ describe("suggestChildPosition 新卡落位", () => {
     expect(measured.y).toBeGreaterThanOrEqual(260 + 24);
     expect(measured.y - estimated.y).toBeGreaterThan(100);
   });
+
+  it("纵向档：新子卡落在父卡下方、缩进一列", () => {
+    const map: MapDoc = {
+      nodes: [{ id: "p", text: "父卡", x: 60, y: 100 }],
+      links: [],
+    };
+    const pos = suggestChildPosition(map, "p", { mode: "down" });
+    expect(pos.x).toBe(116); // 60 + 缩进 56
+    expect(pos.y).toBe(100 + estimateNodeHeight(map.nodes[0]!) + 52); // 父卡下沿 + 下缝
+  });
+
+  it("放射档：左支的新子卡继续往左，右支仍在右边", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "l", text: "左支", x: -400, y: 0 },
+        { id: "r", text: "右支", x: 400, y: 0 },
+      ],
+      links: [
+        { from: "root", to: "l" },
+        { from: "root", to: "r" },
+      ],
+    };
+    expect(suggestChildPosition(map, "l", { mode: "radial" }).x).toBe(-720);
+    expect(suggestChildPosition(map, "r", { mode: "radial" }).x).toBe(720);
+    // 默认（从左到右）保持旧行为：左支的子卡也放右边
+    expect(suggestChildPosition(map, "l").x).toBe(-80);
+  });
 });
 
 describe("suggestSiblingPosition 同级落位", () => {
@@ -702,5 +782,18 @@ describe("suggestSiblingPosition 同级落位", () => {
     const pos = suggestSiblingPosition(map, "r");
     expect(pos.x).toBe(60);
     expect(pos.y > 100 + estimateNodeHeight(map.nodes[0]!)).toBe(true);
+  });
+
+  it("放射档：左支加兄弟卡留在左列，不甩到右边", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "l", text: "左支", x: -400, y: 0 },
+      ],
+      links: [{ from: "root", to: "l" }],
+    };
+    const pos = suggestSiblingPosition(map, "l", { mode: "radial" });
+    expect(pos.x).toBe(-400);
+    expect(pos.y).toBeGreaterThan(0 + estimateNodeHeight(map.nodes[1]!));
   });
 });

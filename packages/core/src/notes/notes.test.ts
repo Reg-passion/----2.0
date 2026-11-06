@@ -204,6 +204,19 @@ describe("cardFromText 快捷成卡", () => {
     expect(card.question).toBe("第一节 概述");
     expect(card.answer).toBe("正文一句");
   });
+
+  it("行首编号不算挖空，导入成问答卡", () => {
+    const card = cardFromText("（1）第一项内容。");
+    expect(cardType(card)).toBe("basic");
+    expect(card.answer).toBe("（1）第一项内容。");
+  });
+
+  it("带行首编号的标题块仍走问答题", () => {
+    const card = cardFromText("（一）马克思主义中国化时代化的内涵", true);
+    expect(cardType(card)).toBe("basic");
+    expect(card.question).toBe("（一）马克思主义中国化时代化的内涵");
+    expect(card.answer).toBe("");
+  });
 });
 
 describe("卡片类型", () => {
@@ -353,6 +366,15 @@ describe("章节细分", () => {
     const ch = createChapter(note, "甲", [ids[0]!]);
     expect(assignToChapter(note, [ids[0]!], ch.id)).toBe(0);
     expect(assignToChapter(note, [ids[0]!], "ghost")).toBe(0);
+  });
+
+  it("归入不存在的章：不写悬空归属，原有归属不动", () => {
+    const { note, ids } = book();
+    const ch = createChapter(note, "甲", [ids[0]!]);
+    expect(assignToChapter(note, [ids[1]!], "ghost")).toBe(0);
+    expect(note.cards[1]!.chapterId).toBeUndefined();
+    expect(assignToChapter(note, [ids[0]!], "ghost")).toBe(0);
+    expect(note.cards[0]!.chapterId).toBe(ch.id);
   });
 
   it("renameChapter 改名，空名不改", () => {

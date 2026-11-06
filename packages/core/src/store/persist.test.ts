@@ -60,6 +60,61 @@ describe("loadJSON", () => {
     expect(s.dump()[KEYS.view]).toBeUndefined();
   });
 
+  it("留底先写新底再清旧底：旧底删除发生在新底写入之后", () => {
+    const ops: string[] = [];
+    const data: Record<string, string> = {
+      [KEYS.db]: "坏数据",
+      [`${KEYS.db}.broken-111`]: "旧底",
+    };
+    const s: StorageLike = {
+      getItem: (k) => data[k] ?? null,
+      setItem: (k, v) => {
+        ops.push(`set:${k}`);
+        data[k] = v;
+      },
+      removeItem: (k) => {
+        ops.push(`remove:${k}`);
+        delete data[k];
+      },
+      keys: () => Object.keys(data),
+    };
+
+    const r = loadJSON(s, KEYS.db);
+
+    expect(ops[0]).toContain("set:");
+    expect(ops[0]).toContain(".broken-");
+    // 新底落盘之后才轮到清旧底
+    expect(ops.findIndex((op) => op.includes(".broken-") && op.startsWith("set:"))).toBe(0);
+    expect(ops.findIndex((op) => op.startsWith("remove:"))).toBeGreaterThan(0);
+    expect(data[`${KEYS.db}.broken-111`]).toBeUndefined();
+    expect(data[r.backupKey!]).toBe("坏数据");
+  });
+
+  it("新底写不进去时旧底还在（配额满也不能两头落空）", () => {
+    const data: Record<string, string> = {
+      [KEYS.db]: "坏数据",
+      [`${KEYS.db}.broken-111`]: "上一次的底",
+    };
+    const s: StorageLike = {
+      getItem: (k) => data[k] ?? null,
+      setItem: (k, v) => {
+        if (k.startsWith(`${KEYS.db}.broken-`)) throw new Error("QuotaExceededError");
+        data[k] = v;
+      },
+      removeItem: (k) => {
+        delete data[k];
+      },
+      keys: () => Object.keys(data),
+    };
+
+    const r = loadJSON(s, KEYS.db);
+
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("留底也写不进去");
+    // ★ 关键：不能先把唯一一份旧底删了再发现写不进去
+    expect(data[`${KEYS.db}.broken-111`]).toBe("上一次的底");
+  });
+
   it("留底不清别的键（只扫这一个键的 broken 前缀）", () => {
     const s = memStorage({
       [KEYS.db]: "坏数据",

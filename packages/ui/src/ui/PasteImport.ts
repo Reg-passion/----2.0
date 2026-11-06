@@ -23,9 +23,12 @@ export interface PasteImportOptions {
 
 export class PasteImport {
   #el: HTMLElement | null = null;
+  #onKey: ((e: KeyboardEvent) => void) | null = null;
+  #opener: HTMLElement | null = null;
 
   open(opts: PasteImportOptions): void {
     this.close();
+    this.#opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const mask = document.createElement("div");
     mask.className = "mm-modal-mask";
@@ -172,6 +175,18 @@ export class PasteImport {
     document.body.append(mask);
     this.#el = mask;
 
+    // Esc 只退最上面这层：叠了对话框时让对话框先关
+    this.#onKey = (e) => {
+      if (e.key !== "Escape") return;
+      const masks = document.querySelectorAll(".mm-modal-mask");
+      if (masks[masks.length - 1] !== mask) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.close();
+      opts.onCancel();
+    };
+    document.addEventListener("keydown", this.#onKey);
+
     updatePreview();
     setTimeout(() => ta.focus(), 0);
   }
@@ -182,10 +197,16 @@ export class PasteImport {
   }
 
   close(): void {
+    if (this.#onKey) {
+      document.removeEventListener("keydown", this.#onKey);
+      this.#onKey = null;
+    }
     if (this.#el) {
       this.#el.remove();
       this.#el = null;
     }
+    if (this.#opener?.isConnected) this.#opener.focus();
+    this.#opener = null;
   }
 }
 

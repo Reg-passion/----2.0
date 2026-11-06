@@ -14,8 +14,8 @@
  *   这样它们只会在「显示全部」时出现，不会被层级过滤误放行。
  */
 
-import type { MapDoc, Node } from "../model/db.ts";
-import { buildAdjacency } from "./adjacency.ts";
+import type { MapDoc } from "../model/db.ts";
+import { buildAdjacency, type Adjacency } from "./adjacency.ts";
 
 /** 走不到的节点使用的层号 */
 export const UNREACHABLE_LEVEL = 999;
@@ -29,8 +29,8 @@ export function levelsOf(map: MapDoc): Map<string, number> {
   const adj = buildAdjacency(map);
   const levels = new Map<string, number>();
 
-  // 找根节点：优先 raw 标记，其次没有父节点的第一个
-  const rootId = findRootId(map, adj.hasParent, adj.byId);
+  // 找根节点：优先 raw 标记，其次没有父节点的节点
+  const rootId = findRootId(map, adj);
 
   if (rootId == null) {
     // 空图或没有节点：返回空
@@ -66,25 +66,50 @@ export function levelsOf(map: MapDoc): Map<string, number> {
  *
  * 优先级：
  *  1. 带 raw 标记的节点
- *  2. 没有任何父节点的节点
- *  3. 第一个节点
+ *  2. 没有任何父节点的节点里，子孙最多的那一棵（同样多取靠前的）
+ *  3. 第一个节点（整张图都是环、没有无父节点时兜底）
+ *
+ * 第 2 条与整理排版共用：多棵独立树没有中心卡时，主图是最大的那棵，
+ * 它留在原地、小树搬到下面，而不是拿数组里恰好靠前的小树当中心。
  */
-export function findRootId(
-  map: MapDoc,
-  hasParent: Set<string>,
-  byId: Map<string, Node>,
-): string | null {
+export function findRootId(map: MapDoc, adj: Adjacency): string | null {
   // 1. raw 标记
   for (const n of map.nodes) {
     if (n.raw) return n.id;
   }
-  // 2. 无父节点
+  // 2. 无父节点里挑最大的一棵
+  const roots: string[] = [];
   for (const n of map.nodes) {
-    if (!hasParent.has(n.id)) return n.id;
+    if (!adj.hasParent.has(n.id)) roots.push(n.id);
   }
+  if (roots.length === 1) return roots[0]!;
+  let best: string | null = null;
+  let bestSize = -1;
+  for (const id of roots) {
+    const size = reachableCount(adj, id);
+    if (size > bestSize) {
+      bestSize = size;
+      best = id;
+    }
+  }
+  if (best != null) return best;
   // 3. 第一个
   const first = map.nodes[0];
   return first ? first.id : null;
+}
+
+/** 沿父子连线能走到的节点数（含自己，按 visited 去重，环安全） */
+function reachableCount(adj: Adjacency, id: string): number {
+  const seen = new Set<string>([id]);
+  const queue = [id];
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    for (const kid of adj.children.get(queue[cursor]!) ?? []) {
+      if (seen.has(kid)) continue;
+      seen.add(kid);
+      queue.push(kid);
+    }
+  }
+  return seen.size;
 }
 
 /**
@@ -92,7 +117,7 @@ export function findRootId(
  */
 export function rootIdOf(map: MapDoc): string | null {
   const adj = buildAdjacency(map);
-  return findRootId(map, adj.hasParent, adj.byId);
+  return findRootId(map, adj);
 }
 
 /**

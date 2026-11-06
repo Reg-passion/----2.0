@@ -28,7 +28,7 @@ import {
   noteStats,
   studyCards,
 } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
+import { countHoles, findHoles, maskBlocks, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
 import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
 import {
   alertDialog,
@@ -37,6 +37,7 @@ import {
   confirmDialog,
   panelDialog,
 } from "../ui/dialogs.ts";
+import { dropIndexForFilteredRow } from "./dragOrder.ts";
 
 const PHONE_MEDIA = "(max-width: 760px)";
 
@@ -215,6 +216,8 @@ interface KeywordArea {
   field: "question" | "answer";
   refresh: () => void;
   sync: () => void;
+  /** 只重算滚动条让位（resize / 刚插进文档时用，不重建高亮内容） */
+  syncGeometry: () => void;
 }
 
 interface StudySession {
@@ -241,6 +244,8 @@ interface CardDrag {
   /** 拖动开始时 row 的后一个兄弟：Esc 取消时插回原位用 */
   originalNext: Element | null;
   startIndex: number;
+  /** 拖动开始时这张卡在可见行里的位置：没挪动过就按原位落 */
+  startPos: number;
   /** 发起这次拖动的指针：window 上的兜底监听只认它，第二根手指不算 */
   pointerId: number;
   /** 最近一次指针 Y（视口坐标）：自动滚动时落点要跟着重算 */
@@ -470,7 +475,7 @@ export class NoteView {
       if (this.#kwSyncFrame) cancelAnimationFrame(this.#kwSyncFrame);
       this.#kwSyncFrame = requestAnimationFrame(() => {
         this.#kwSyncFrame = 0;
-        this.#syncKeywordOverlays();
+        this.#syncKeywordGeometry();
       });
     });
     this.#bindKeyboardReveal();
@@ -503,12 +508,15 @@ export class NoteView {
   /** 主应用每次数据变化都会调这个 */
   setSubjects(subjects: Subject[], currentSubjectId: string | null, flags: NotesViewFlags): void {
     const changed = currentSubjectId !== this.#currentSid;
+    // 换科和造卡台 / 卡库互换都是整屏换内容，滚动该回顶部；
+    // 其余结构重绘（改类型、删卡、撤销）不归零，别把正在看的那一行甩走
+    let resetScroll = changed;
 
     if (changed) {
       this.#flushAll();
       this.#study = null;
-      // 哨兵必须是 null 而不是 ""：0 张卡的卡库 signature() 就是 ""，
-      // 两边相等会跳过重绘，屏上留下上一科的卡，打字全丢进不存在的卡 id 里
+      // 哨兵必须是 null 而不是空库指纹 "#"：两边相等会跳过重绘，
+      // 屏上留下上一科的卡，打字全丢进不存在的卡 id 里
       this.#structureKey = null;
       // 筛选是「这一科里」的事：换科还留着旧关键词，手机上又只有一个被 CSS 藏掉的
       // 清筛按钮，看起来就像卡库被清空了
@@ -523,6 +531,7 @@ export class NoteView {
     if (flags.home !== this.#home) {
       this.#home = flags.home;
       this.#structureKey = null;
+      resetScroll = true;
       // 回造卡台就收掉多选：再回来时不该还挂着一排勾
       if (this.#home) {
         this.#selecting = false;
@@ -550,12 +559,12 @@ export class NoteView {
       this.#structureKey = null;
     }
 
-    // 背诵中不要被每次文本保存打断
-    if (!changed && this.#study && book) return;
-
     const key = book ? this.#signature(book) : "empty";
+    // 背诵中不要被文本 / 星标保存打断；但结构真的变了（撤销删卡、建章、导入）要跟上
+    if (!changed && this.#study && book && key === this.#structureKey) return;
+
     if (key !== this.#structureKey) {
-      this.#renderContent();
+      this.#renderContent(resetScroll);
     } else {
       this.#updateHead();
       // 列表不重建的那条路：文本还是要跟着库走，否则撤销之后屏上留着旧字
@@ -566,6 +575,12 @@ export class NoteView {
   /** 把还没写回输入框的改动立刻提交（切科目 / 保存前调用） */
   flush(): void {
     this.#flushAll();
+  }
+
+  /** 卡库当前筛在哪一章（只读）；「全部」或这一章已经不在了 → null */
+  activeChapterId(): string | null {
+    const book = this.#notebook();
+    return book ? this.#activeChapter(book)?.id ?? null : null;
   }
 
   // ─────────────────────────── 数据定位 ───────────────────────────
@@ -876,11 +891,8 @@ export class NoteView {
       this.#deckSaved = true;
       this.#cb.onSaveCard?.(question, answer, this.#deckMode, sid);
       // onSaveCard 会触发主应用同步 → setSubjects → 重建造卡台。
-      // 万一调用方没刷，这里兜底清场，别让旧内容赖在屏上
-      if (this.#deckSaved) {
-        this.#deckSaved = false;
-        this.#renderDeck();
-      }
+      // 万一调用方没刷，这里兜底清场；保持 deckSaved，让 renderDeck 走存卡后路径（不捡旧草稿）
+      if (this.#deckSaved) this.#renderDeck();
     }, 200);
     return true;
   }
@@ -1066,8 +1078,10 @@ export class NoteView {
 
   // ─────────────────────────── 内容路由 ───────────────────────────
 
-  #renderContent(): void {
+  #renderContent(resetScroll = false): void {
     this.#hideMarkFloat();
+    // 换科 / 换章是整屏换内容，滚动从头开始；改卡、删卡这类列表重建留在原位
+    if (resetScroll) this.#content.scrollTop = 0;
     // 整块内容要换成新的：手上那场拖拽的监听和自动滚动先收掉，别留下挂死的 #cardDrag
     this.#abortDrag();
     this.#content.innerHTML = "";
@@ -1350,8 +1364,8 @@ export class NoteView {
       this.#quickAddBar(),
     );
     this.#renderList(book);
-    // 卡片刚插进文档才有布局；第一帧补一次同步，显示层才能让出滚动条的宽度
-    this.#syncKeywordOverlays();
+    // 卡片刚插进文档才有布局；补一次让位同步，显示层才能让出滚动条的宽度
+    this.#syncKeywordGeometry();
   }
 
   /**
@@ -1475,7 +1489,7 @@ export class NoteView {
     if (id === this.#libChapter) return;
     this.flush();
     this.#libChapter = id;
-    this.#renderContent();
+    this.#renderContent(true);
   }
 
   /** 多选时那条操作行：已选几张 / 全选 / 新建章节 / 归入 / 取消 */
@@ -1745,7 +1759,8 @@ export class NoteView {
         b3.textContent = "⇪ 粘贴导入";
         b3.addEventListener("click", () => {
           this.flush();
-          this.#cb.onImport?.();
+          // 正看着某一章时导进来的卡直接归这一章，和页头导入同一口径
+          this.#cb.onImport?.(chapter?.id ?? null);
         });
         actions.append(b1, b2, b3);
       } else if (chapter && !this.#libQuery) {
@@ -1808,6 +1823,8 @@ export class NoteView {
     const submit = (): void => {
       const value = input.value.trim();
       if (!value) return;
+      // 重绘会换掉正在编辑的行，先把手头没落盘的字冲掉，别丢 220ms 窗口里的输入
+      this.flush();
       input.value = "";
       // 正筛着某一章时，随手记的卡也直接归进这一章；
       // 搜索词一并清掉，否则新卡不命中就看不见，滚动到底也是白滚
@@ -2167,35 +2184,20 @@ export class NoteView {
   }
 
   /**
-   * 拖完之后的落位下标：屏上的行号不是库里的行号。
-   * 排在最前就抢「下面那张」的位置，否则接在「上面那张」后面——
-   * 直接给 0 会把卡插到整库顶上，越过背后没露面那几张。
-   * 没筛选时两种算法都和原来的 DOM 行号逐字相等。
-   */
-  /**
-   * 落点换算成「挪走自己之后」的插入位
+   * 拖完之后的落位下标：屏上的行号不是库里的行号
    *
-   * moveCardTo 先摘下这张卡再往目标位插，所以下标要按摘掉之后的数组算：
-   * 往下拖时参照物在模型里的位置比原位置靠后，摘卡会让它前移一格，直接 +1 就会多落一位。
+   * 换算细节见 dropIndexForFilteredRow —— 可见位置没动就直接回原位。
    */
-  #dropIndexOf(list: HTMLElement, row: HTMLElement): number {
+  #dropIndexOf(list: HTMLElement, row: HTMLElement, startPos: number): number {
     const cards = this.#notebook()?.cards ?? [];
     const rows = this.#cardRows(list);
-    const pos = rows.indexOf(row);
-    const from = cards.findIndex((c) => c.id === row.dataset.cardId);
-    if (pos < 0 || from < 0) return from;
-
-    const next = rows[pos + 1];
-    if (next) {
-      const to = cards.findIndex((c) => c.id === next.dataset.cardId);
-      if (to >= 0) return to > from ? to - 1 : to;
-    }
-
-    // 拖到可见末尾：落在前一行之后（只剩这一行时原地不动）
-    const prev = rows[pos - 1];
-    const prevIdx = prev ? cards.findIndex((c) => c.id === prev.dataset.cardId) : -1;
-    if (prevIdx < 0) return from;
-    return prevIdx > from ? prevIdx : prevIdx + 1;
+    return dropIndexForFilteredRow(
+      cards.map((card) => card.id),
+      rows.map((el) => el.dataset.cardId ?? ""),
+      row.dataset.cardId ?? "",
+      rows.indexOf(row),
+      startPos,
+    );
   }
 
   #startCardDrag(e: PointerEvent, cardId: string, row: HTMLElement): void {
@@ -2222,6 +2224,7 @@ export class NoteView {
       list,
       originalNext: row.nextElementSibling,
       startIndex: this.#realIndexOf(cardId),
+      startPos: this.#cardRows(list).indexOf(row),
       pointerId: e.pointerId,
       lastY: e.clientY,
       edge: 0,
@@ -2276,7 +2279,7 @@ export class NoteView {
         list.insertBefore(row, drag.originalNext);
         return;
       }
-      const index = this.#dropIndexOf(list, row);
+      const index = this.#dropIndexOf(list, row, drag.startPos);
       if (index !== drag.startIndex) this.#cb.onReorderCard?.(drag.cardId, index, this.#owningSid());
     };
 
@@ -2450,7 +2453,7 @@ export class NoteView {
       }
     };
 
-    this.#kwAreas.set(ta, { ta, cardId: card.id, field, refresh, sync });
+    this.#kwAreas.set(ta, { ta, cardId: card.id, field, refresh, sync, syncGeometry });
 
     ta.addEventListener("input", () => {
       this.#queueUpdate(card.id, { [field]: ta.value });
@@ -2473,9 +2476,9 @@ export class NoteView {
     return { wrap, ta, sync };
   }
 
-  #syncKeywordOverlays(): void {
+  #syncKeywordGeometry(): void {
     for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
-      this.#kwAreas.get(ta)?.sync();
+      this.#kwAreas.get(ta)?.syncGeometry();
     }
   }
 
@@ -2617,8 +2620,13 @@ export class NoteView {
       return;
     }
 
+    // 背诵中数据变化不重绘（setSubjects 早退），闭包里的 note 可能过期；一律以最新库为准
+    note = this.#notebook() ?? note;
+
+    // 每翻一页都会整屏重画，按 id 线性找会把大卡库翻成 O(m·n)
+    const byId = new Map(note.cards.map((c) => [c.id, c]));
     const cards = s.ids
-      .map((id) => note.cards.find((c) => c.id === id))
+      .map((id) => byId.get(id))
       .filter((c): c is Card => Boolean(c));
 
     if (cards.length === 0) {
@@ -3000,9 +3008,7 @@ export class NoteView {
 
       const span = document.createElement("span");
       span.className = "mm-kw" + (shown ? "" : " masked");
-      span.textContent = shown
-        ? m.text
-        : "▢".repeat(Math.min(Math.max(m.text.length, 2), 8));
+      span.textContent = shown ? m.text : maskBlocks(m.text.length);
       span.title = opts.mask ? (shown ? "点击遮住" : "点击揭示") : "关键词";
 
       if (opts.mask) {
@@ -3147,6 +3153,8 @@ export class NoteView {
   }
 
   async #rebuildStudy(note: Note, starOnly: boolean, shuffle: boolean): Promise<void> {
+    // 同 #renderStudy：背诵中刚加的星还没进闭包，筛选必须按最新库算
+    note = this.#notebook() ?? note;
     const chapterId = this.#study?.chapterId ?? null;
     const cards = studyCards(note, { starOnly, shuffle, chapterId });
     if (cards.length === 0) {

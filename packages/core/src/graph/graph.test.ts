@@ -1,6 +1,6 @@
 import type { MapDoc, Node } from "../model/db.ts";
 import { buildAdjacency } from "./adjacency.ts";
-import { countRevealable, hiddenByCollapse } from "./collapse.ts";
+import { countRevealable, hiddenByCollapse, revealCounts } from "./collapse.ts";
 import { findAllDescendants } from "./descendants.ts";
 import { filterByLevel, levelsOf, rootIdOf, UNREACHABLE_LEVEL } from "./levels.ts";
 
@@ -89,6 +89,32 @@ describe("levelsOf", () => {
     // 去掉 raw 标记
     map.nodes = map.nodes.map((n) => ({ ...n, raw: undefined }));
     expect(rootIdOf(map)).toBe("root");
+  });
+
+  it("多棵独立树没有 raw 时，取子孙最多的那棵当根", () => {
+    const map: MapDoc = {
+      nodes: [
+        // 小树排在数组前面：旧逻辑会拿它当根，把大树搬走
+        node("small", 1000, 1000),
+        node("s1", 1200, 1000),
+        node("big", 0, 0),
+        node("b1", 200, 0),
+        node("b1a", 400, 0),
+        node("b2", 200, 100),
+      ],
+      links: [
+        { from: "small", to: "s1" },
+        { from: "big", to: "b1" },
+        { from: "b1", to: "b1a" },
+        { from: "big", to: "b2" },
+      ],
+    };
+    expect(rootIdOf(map)).toBe("big");
+    const lv = levelsOf(map);
+    expect(lv.get("big")).toBe(0);
+    expect(lv.get("b1a")).toBe(2);
+    // 小树走不到，仍然按不可达处理
+    expect(lv.get("small")).toBe(UNREACHABLE_LEVEL);
   });
 
   it("走不到的节点给很大的层号", () => {
@@ -255,5 +281,103 @@ describe("countRevealable", () => {
     };
     // 展开 root 时：x 能露（root 自己的支），但 y 已被 x 藏起来 → 只算 x
     expect(countRevealable(map, "root")).toBe(1);
+  });
+
+  it("成环时展开不会把自己算进 [+N]", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("root", 0, 0, { raw: 1 }),
+        node("a", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("b", 200, 0),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "b" },
+        // b 绕回 a：从 b 往下走会重新走到展开起点
+        { from: "b", to: "a" },
+      ],
+    };
+    expect(countRevealable(map, "a")).toBe(1);
+  });
+});
+
+describe("revealCounts", () => {
+  it("一次算多张折叠卡，各自的口径与单张一致", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("root", 0, 0, { raw: 1 }),
+        node("a", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("a1", 200, 0),
+        node("a2", 300, 0),
+        node("b", 100, 100, { foldable: 1, isCollapsed: true }),
+        node("b1", 200, 100),
+        node("c", 100, 200),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "a1" },
+        { from: "a1", to: "a2" },
+        { from: "root", to: "b" },
+        { from: "b", to: "b1" },
+        { from: "root", to: "c" },
+      ],
+    };
+    const counts = revealCounts(map);
+    expect(counts.get("a")).toBe(2);
+    expect(counts.get("b")).toBe(1);
+  });
+
+  it("嵌套折叠：外层只算到内层折叠卡，内层被外层藏着时为 0", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("root", 0, 0, { raw: 1, foldable: 1, isCollapsed: true }),
+        node("x", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("y", 200, 0),
+        node("z", 300, 0),
+      ],
+      links: [
+        { from: "root", to: "x" },
+        { from: "x", to: "y" },
+        { from: "y", to: "z" },
+      ],
+    };
+    const counts = revealCounts(map);
+    expect(counts.get("root")).toBe(1);
+    expect(counts.get("x")).toBe(0);
+  });
+
+  it("成环时退回逐点算法，结果与 countRevealable 一致", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("root", 0, 0, { raw: 1 }),
+        node("a", 100, 0, { foldable: 1, isCollapsed: true }),
+        node("b", 200, 0),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "b" },
+        { from: "b", to: "a" },
+      ],
+    };
+    expect(revealCounts(map).get("a")).toBe(countRevealable(map, "a"));
+    expect(revealCounts(map).get("a")).toBe(1);
+  });
+
+  it("多父结构退回逐点算法，不崩", () => {
+    const map: MapDoc = {
+      nodes: [
+        node("p1", 0, 0),
+        node("p2", 0, 100),
+        node("x", 200, 0, { foldable: 1, isCollapsed: true }),
+        node("k", 400, 0),
+      ],
+      links: [
+        { from: "p1", to: "x" },
+        { from: "p2", to: "x" },
+        { from: "x", to: "k" },
+      ],
+    };
+    expect(revealCounts(map).get("x")).toBe(countRevealable(map, "x"));
+    expect(revealCounts(map).get("x")).toBe(1);
   });
 });

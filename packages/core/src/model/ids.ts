@@ -46,7 +46,3 @@ export function makeChapterId(): string {
 export function makeNoteChapterId(): string {
   return `nc_${randomPart(8)}`;
 }
-
-export function makeReaderPageId(): string {
-  return `r_${randomPart(10)}`;
-}

@@ -213,6 +213,28 @@ describe("findCenterId", () => {
   it("空图返回 null", () => {
     expect(findCenterId({ nodes: [], links: [] })).toBe(null);
   });
+
+  it("多棵独立树：中心取最大的一棵，不按数组靠前", () => {
+    const map: MapDoc = {
+      nodes: [node("small"), node("big"), node("big1"), node("big2")],
+      links: [
+        { from: "big", to: "big1" },
+        { from: "big1", to: "big2" },
+      ],
+    };
+    expect(findCenterId(map)).toBe("big");
+  });
+
+  it("raw 标记优先于更大的树", () => {
+    const map: MapDoc = {
+      nodes: [node("small", { raw: 1 }), node("big"), node("big1"), node("big2")],
+      links: [
+        { from: "big", to: "big1" },
+        { from: "big1", to: "big2" },
+      ],
+    };
+    expect(findCenterId(map)).toBe("small");
+  });
 });
 
 describe("边界情况", () => {

@@ -169,37 +169,6 @@ export function scrollToAnchor(
 }
 
 /**
- * 计算「整张图缩到看得全」的缩放与滚动位置
- *
- * ★ 原版规则：`z = clamp(min(vw/w, vh/h, 1))` —— 不放大（图小的时候保持 100%）
- */
-export function fitToView(
-  box: ContentBox | null,
-  viewport: Viewport,
-): { zoom: number; scrollLeft: number; scrollTop: number } {
-  if (!box || !Number.isFinite(box.minX)) {
-    return { zoom: 1, scrollLeft: 0, scrollTop: 0 };
-  }
-
-  const w = box.maxX - box.minX;
-  const h = box.maxY - box.minY;
-  const vw = viewport.width;
-  const vh = viewport.height;
-
-  if (w <= 0 || h <= 0 || vw <= 0 || vh <= 0) {
-    return { zoom: 1, scrollLeft: 0, scrollTop: 0 };
-  }
-
-  const z = clampZoom(Math.min(vw / w, vh / h, 1));
-  const space = computeSpace(box, viewport, z);
-  const centerX = (box.minX + box.maxX) / 2;
-  const centerY = (box.minY + box.maxY) / 2;
-  const pos = scrollToCenter(centerX, centerY, space, viewport, z);
-
-  return { zoom: z, scrollLeft: pos.left, scrollTop: pos.top };
-}
-
-/**
  * 屏幕坐标 → 内容坐标
  *
  * 原版 canvasPoint(e)：{ x: (clientX − rect.left) / z − pcOX }

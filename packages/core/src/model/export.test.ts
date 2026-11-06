@@ -180,8 +180,24 @@ describe("导入前的留底", () => {
   });
 
   it("脏底一律当没有，别把管理菜单卡死", () => {
-    for (const junk of [null, undefined, "x", 42, [], {}, { db: null }, { db: "x" }]) {
-      expect(parsePreImportSnapshot(junk)).toBe(null);
+    const junk = [
+      null,
+      undefined,
+      "x",
+      42,
+      [],
+      {},
+      { db: null },
+      { db: "x" },
+      // 空壳会被 normalizeDB 补成空库，显示成一份 0 内容的假底
+      { db: [] },
+      { db: {} },
+      { db: { subjectOrder: ["s"] } },
+      { db: { subjects: null } },
+      { db: { subjects: [] } },
+    ];
+    for (const raw of junk) {
+      expect(parsePreImportSnapshot(raw)).toBe(null);
     }
   });
 

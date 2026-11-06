@@ -26,7 +26,7 @@ import {
   revealCounts,
   withCollapsedView,
 } from "../../../core/src/graph/collapse.ts";
-import { levelsOf } from "../../../core/src/graph/levels.ts";
+import { findRootId, levelsOf } from "../../../core/src/graph/levels.ts";
 import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
 import {
   clampZoom,
@@ -932,14 +932,13 @@ export class CanvasView {
 
     // 一级分支索引色：从中心卡的孩子出发，整支继承同一个颜色序号
     const branchOf = new Map<string, number>();
-    const center =
-      this.#map.nodes.find((n) => n.raw) ??
-      this.#map.nodes.find((n) => !adj.hasParent.has(n.id));
-    if (center) {
-      for (const [index, id] of (adj.children.get(center.id) ?? []).entries()) {
+    const centerId = findRootId(this.#map, adj);
+    if (centerId != null) {
+      for (const [index, id] of (adj.children.get(centerId) ?? []).entries()) {
         const queue: Array<[string, number]> = [[id, index % 4]];
-        while (queue.length > 0) {
-          const item = queue.shift();
+        // 游标扫描，不用 shift()：shift 每次都要搬整个数组，分支一大就是平方级
+        for (let qi = 0; qi < queue.length; qi += 1) {
+          const item = queue[qi];
           if (!item) break;
           const [nodeId, branch] = item;
           if (branchOf.has(nodeId)) continue;
@@ -1195,16 +1194,10 @@ export class CanvasView {
 
       let label: SVGTextElement | null = null;
       if (link.label) {
-        const placement = labelPlacement(a, b, 16);
         label = document.createElementNS(SVG_NS, "text");
         label.setAttribute("class", relation ? "mm-link-label mm-link-label-relation" : "mm-link-label");
-        label.setAttribute("x", String(placement.x));
-        label.setAttribute("y", String(placement.y));
         label.setAttribute("text-anchor", "middle");
-        label.setAttribute(
-          "transform",
-          `rotate(${placement.angle.toFixed(2)} ${placement.x} ${placement.y})`,
-        );
+        this.#placeLinkLabel(label, a, b);
         label.textContent = link.label;
 
         const masked =
@@ -1373,21 +1366,11 @@ export class CanvasView {
     }
     const cx = (box.minX + box.maxX) / 2;
     const cy = (box.minY + box.maxY) / 2;
-    const vp = this.#viewport();
-    const z = this.#zoom;
 
     // ★ 必须用「含 setZoom 后重新计算的 space」。
     //   缩放变了 → space 的 offset 也变，用旧 space 算出来的滚动位置会让内容偏出视口。
-    const space = this.#space;
-
-    // 内容中心在画布坐标里的位置
-    const contentPx = (cx + space.offsetX) * z;
-    const contentPy = (cy + space.offsetY) * z;
-
-    // 让内容中心落在视口中心；scroll 不能为负，交给 applyScroll 用负 margin 补偿
-    const left = contentPx - vp.width / 2;
-    const top = contentPy - vp.height / 2;
-    this.#applyScroll(left, top);
+    const pos = scrollToCenter(cx, cy, this.#space, this.#viewport(), this.#zoom);
+    this.#applyScroll(pos.left, pos.top);
   }
 
   // ─────────────────────────── 内联编辑 ───────────────────────────
@@ -1620,6 +1603,7 @@ export class CanvasView {
    *
    * 默认拖的是「父子线」：松手在空白长一张子卡，松手在别的卡上把它收编。
    * 按住 Ctrl 拖才是关系线（只串联、不进层级），临时线也跟着换成虚线箭头。
+   * 手机上长按圆点 520ms 也能把同一笔切成关系线（没有实体键盘的 Ctrl）。
    */
   #startLinkDrag(
     from: string,
@@ -1636,11 +1620,7 @@ export class CanvasView {
     this.#cancelLinkDrag();
 
     const path = document.createElementNS(SVG_NS, "path");
-    path.setAttribute(
-      "class",
-      `mm-link mm-link-temp ${relation ? "mm-link-relation mm-link-dashed" : "mm-link-solid"}`,
-    );
-    if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+    this.#styleTempLink(path, relation);
     this.linkLayer.append(path);
 
     this.#linkDrag = {
@@ -1655,6 +1635,16 @@ export class CanvasView {
     this.canvas.classList.add("linking");
     this.#nodeEls.get(from)?.classList.add("link-source");
     this.#updateLinkDrag(clientX, clientY);
+  }
+
+  /** 临时线的样子跟着模式换：类名与箭头一起改，长按切模式时拖到一半也能变色 */
+  #styleTempLink(path: SVGPathElement, relation: boolean): void {
+    path.setAttribute(
+      "class",
+      `mm-link mm-link-temp ${relation ? "mm-link-relation mm-link-dashed" : "mm-link-solid"}`,
+    );
+    if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+    else path.removeAttribute("marker-end");
   }
 
   #updateLinkDrag(clientX: number, clientY: number): void {
@@ -1749,6 +1739,16 @@ export class CanvasView {
       box.y = drag.origY;
     }
     this.#redrawLinksOf(drag.id);
+  }
+
+  /** 拖卡收尾读回内容坐标：DOM 上是层内坐标，要加回层原点 */
+  #nodePosFromDom(id: string): { x: number; y: number } | null {
+    const el = this.#nodeEls.get(id);
+    if (!el) return null;
+    return {
+      x: (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
+      y: (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
+    };
   }
 
   /** Ctrl + 点击：第一次点是起点，之后每次点一个目标 */
@@ -1910,10 +1910,10 @@ export class CanvasView {
       // 点到别的卡片：先提交当前编辑
       if (this.#edit) this.#finishEdit("done");
 
-      // 圆点：拖出父子线（手机上没有 Ctrl，关系线走「长按连线 → 转为关系线」）
+      // 圆点：拖出父子线；长按 520ms 把这一笔切成关系线（手机上没有 Ctrl）
       if (target.closest(".mm-link-handle")) {
         this.#startLinkDrag(id, t.clientX, t.clientY, false);
-        this.#touch = {
+        const st: TouchState = {
           startX: t.clientX,
           startY: t.clientY,
           clientX: t.clientX,
@@ -1925,6 +1925,17 @@ export class CanvasView {
           longPressed: false,
           timer: null,
         };
+        st.timer = setTimeout(() => {
+          if (this.#touch !== st || st.moved) return;
+          st.longPressed = true;
+          st.timer = null;
+          // 只换模式不结束手势：长按之后还得把线拖到目标卡上
+          if (this.#linkDrag) {
+            this.#linkDrag.relation = true;
+            this.#styleTempLink(this.#linkDrag.path, true);
+          }
+        }, TOUCH_LONG_PRESS);
+        this.#touch = st;
         return;
       }
 
@@ -2004,19 +2015,17 @@ export class CanvasView {
     e.preventDefault();
     const st = this.#touch;
     if (st?.timer) clearTimeout(st.timer);
+    // 第二根手指落下时单指拖卡就结束了：先画掉最后一帧再量位置
+    if (st?.kind === "drag") this.#flushPointer(st.clientX, st.clientY);
     this.#touch = null;
+    // 双指落下不是轻点：别让后面的单击跟双指前的轻点配成双击
+    this.#lastTap = null;
 
     // 单指拖卡途中按下第二根手指：先把当前位置落库，再切捏合
     const drag = this.#drag;
     if (drag?.moved) {
-      const el = this.#nodeEls.get(drag.id);
-      if (el) {
-        this.#callbacks.onNodeMoved?.(
-          drag.id,
-          (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
-          (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
-        );
-      }
+      const pos = this.#nodePosFromDom(drag.id);
+      if (pos) this.#callbacks.onNodeMoved?.(drag.id, pos.x, pos.y);
     }
     this.#drag = null;
     this.#endPan();
@@ -2057,8 +2066,9 @@ export class CanvasView {
     st.clientX = t.clientX;
     st.clientY = t.clientY;
 
-    // 长按已经用掉这次触摸：之后怎么滑都不算拖卡（旧版踩过的坑）
-    if (st.longPressed) return;
+    // 长按已经用掉这次触摸：之后怎么滑都不算拖卡（旧版踩过的坑）。
+    // 关系线例外：长按圆点只是把这一笔切成虚线，还要继续拖到目标卡。
+    if (st.longPressed && st.kind !== "link") return;
 
     if (!st.moved && Math.hypot(t.clientX - st.startX, t.clientY - st.startY) > TOUCH_SLOP) {
       st.moved = true;
@@ -2069,16 +2079,14 @@ export class CanvasView {
     }
     if (!st.moved) return;
 
+    // 三种手势都走同一处合帧：touchmove 可能比屏幕帧还密，逐条改 DOM 只会白算
     if (st.kind === "blank") {
       if (!this.#pan) return;
-      this.#applyScroll(
-        this.#pan.idealX - (t.clientX - this.#pan.startX),
-        this.#pan.idealY - (t.clientY - this.#pan.startY),
-      );
+      this.#schedulePointer(t.clientX, t.clientY);
       return;
     }
     if (st.kind === "link") {
-      if (this.#linkDrag) this.#updateLinkDrag(t.clientX, t.clientY);
+      if (this.#linkDrag) this.#schedulePointer(t.clientX, t.clientY);
       return;
     }
     if (st.kind === "drag") this.#schedulePointer(t.clientX, t.clientY);
@@ -2105,12 +2113,18 @@ export class CanvasView {
     }
     this.#touch = null;
 
+    // 真正移动过的这一笔不是轻点：作废上一次轻点，避免「小拖 + 快点」被判成双击
+    if (st.moved) this.#lastTap = null;
+
     if (st.kind === "link") {
+      // 松手点可能就是最后一帧还没画到的地方，先补上再按落点收尾
+      this.#flushPointer(t.clientX, t.clientY);
       this.#finishLinkDrag(t.clientX, t.clientY);
       return;
     }
     if (st.kind === "link-hit") return;
     if (st.kind === "blank") {
+      this.#flushPointer(t.clientX, t.clientY);
       this.#endPan();
       if (!st.moved && !st.longPressed) this.#handleTouchTap(t.clientX, t.clientY, "blank", null);
       return;
@@ -2132,13 +2146,9 @@ export class CanvasView {
       return;
     }
 
-    const el = this.#nodeEls.get(drag.id);
-    if (!el) return;
-    this.#callbacks.onNodeMoved?.(
-      drag.id,
-      (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
-      (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
-    );
+    const pos = this.#nodePosFromDom(drag.id);
+    if (!pos) return;
+    this.#callbacks.onNodeMoved?.(drag.id, pos.x, pos.y);
   }
 
   /** 手指没有 dblclick，自己数：320ms 内同位置再点一下 = 双击 */
@@ -2172,21 +2182,21 @@ export class CanvasView {
   #cancelTouch(): void {
     const st = this.#touch;
     if (st?.timer) clearTimeout(st.timer);
+    // 取消前先把压在帧里的最后一步画掉：下面落库读的就是 DOM 位置
+    if (st?.kind === "drag") this.#flushPointer(st.clientX, st.clientY);
     this.#touch = null;
     this.#pinch = null;
+    // 被系统取消的这一笔不是轻点
+    this.#lastTap = null;
     this.#endPan();
     this.#cancelLinkDrag();
 
     const drag = this.#drag;
     this.#drag = null;
     if (!drag?.moved) return;
-    const el = this.#nodeEls.get(drag.id);
-    if (!el) return;
-    this.#callbacks.onNodeMoved?.(
-      drag.id,
-      (parseFloat(el.style.left) || 0) + this.#layerOrigin.x,
-      (parseFloat(el.style.top) || 0) + this.#layerOrigin.y,
-    );
+    const pos = this.#nodePosFromDom(drag.id);
+    if (!pos) return;
+    this.#callbacks.onNodeMoved?.(drag.id, pos.x, pos.y);
   }
 
   #bindEvents(): void {
@@ -2393,11 +2403,9 @@ export class CanvasView {
 
       if (!moved) return;
 
-      const el = this.#nodeEls.get(id);
-      if (!el) return;
-      const x = (parseFloat(el.style.left) || 0) + this.#layerOrigin.x;
-      const y = (parseFloat(el.style.top) || 0) + this.#layerOrigin.y;
-      this.#callbacks.onNodeMoved?.(id, x, y);
+      const pos = this.#nodePosFromDom(id);
+      if (!pos) return;
+      this.#callbacks.onNodeMoved?.(id, pos.x, pos.y);
       // 不在这里 render：DOM 和连线在拖动中已经更新，数据落库后的重绘会锚定视口，不会跳。
     });
 
@@ -2429,7 +2437,8 @@ export class CanvasView {
       this.#endPan();
       this.#cancelLinkDrag();
       this.#cancelNodeDrag();
-      this.#commitChain();
+      // 批量连线同样算「这一笔」：切窗不等于松开 Ctrl，不替用户提交
+      this.#cancelChain();
     });
 
     // 滚轮 = 围绕光标缩放（与旧版一致，不需要按 Ctrl）
@@ -2515,14 +2524,19 @@ export class CanvasView {
     }
 
     if (entry.label) {
-      const placement = labelPlacement(a, b, 16);
-      entry.label.setAttribute("x", String(placement.x));
-      entry.label.setAttribute("y", String(placement.y));
-      entry.label.setAttribute(
-        "transform",
-        `rotate(${placement.angle.toFixed(2)} ${placement.x} ${placement.y})`,
-      );
+      this.#placeLinkLabel(entry.label, a, b);
     }
+  }
+
+  /** 标签摆在线上方：首绘与拖卡重画共用同一套坐标，别让两条路径各算各的 */
+  #placeLinkLabel(label: SVGTextElement, a: NodeBox, b: NodeBox): void {
+    const placement = labelPlacement(a, b, 16);
+    label.setAttribute("x", String(placement.x));
+    label.setAttribute("y", String(placement.y));
+    label.setAttribute(
+      "transform",
+      `rotate(${placement.angle.toFixed(2)} ${placement.x} ${placement.y})`,
+    );
   }
 
   /**
@@ -2532,6 +2546,8 @@ export class CanvasView {
    * 卡片和相连的线必定在同一次提交里画出来，不存在谁比谁慢一帧。
    */
   #schedulePointer(x: number, y: number): void {
+    // 没有手势在跑时不用合帧：鼠标只是划过页面，排一帧也只是立刻返回
+    if (!this.#pan && !this.#linkDrag && !this.#drag) return;
     this.#pointer = { x, y };
     if (this.#pointerFrame !== null) return;
     this.#pointerFrame = requestAnimationFrame(() => {
