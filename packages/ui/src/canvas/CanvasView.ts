@@ -45,6 +45,13 @@ import {
 
 export type InlineEditAction = "done" | "sibling" | "child" | "outdent";
 
+/** 一张图的视口快照：视口中心落在哪个内容点、当时多少倍率 */
+export interface CanvasViewSnapshot {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
 /** 内联编辑结束时要保存的内容；新节点在提交前不存在于 DB */
 export interface InlineEditCommit {
   /** null = 新建节点 */
@@ -557,6 +564,38 @@ export class CanvasView {
   /** 全览：整张图塞进视口，不做可读地板——字会很小，这正是要的效果 */
   overview(): void {
     this.#fitTo(false);
+  }
+
+  /** 记下当前视口：换图回来时钉回原处，而不是重新整图适配 */
+  captureView(): CanvasViewSnapshot | null {
+    const anchor = this.#viewportAnchor();
+    return anchor ? { x: anchor.x, y: anchor.y, zoom: this.#zoom } : null;
+  }
+
+  /** 还原 captureView 记下的视口；没有快照（第一次进这张图）就整图适配 */
+  restoreView(snapshot: CanvasViewSnapshot | null): void {
+    if (!snapshot) {
+      this.fit();
+      return;
+    }
+    this.#finishEdit("done");
+    this.#cancelWheelZoom();
+    this.#zoom = clampZoom(snapshot.zoom);
+    this.#beginZoomGesture();
+    this.#applySpace();
+    // 锚点用当前视口中心：换图之间窗口可能转过屏，旧宽高会把人摆偏
+    const vp = this.#viewport();
+    const pos = scrollToAnchor(
+      snapshot.x,
+      snapshot.y,
+      this.#space,
+      this.#zoom,
+      vp.width / 2,
+      vp.height / 2,
+    );
+    this.#applyScroll(pos.left, pos.top);
+    this.#scheduleZoomSettle();
+    this.#callbacks.onZoomChange?.(this.#zoom);
   }
 
   /** 画布实测到的卡片尺寸（折叠藏起来的卡不在 DOM 里，这里没有它们） */

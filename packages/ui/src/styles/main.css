@@ -1108,6 +1108,58 @@ body[data-pane="note"] .mm-rail-map-only {
   background: var(--panel);
 }
 
+/* 子图出口：进子图后常驻画布左上，点一下回章主图。
+   桌面上导轨可能收着、手机上是抽屉，之前退回来得先把目录翻出来再点「章主图」。 */
+.mm-map-up {
+  position: absolute;
+  left: var(--s-2);
+  top: var(--s-2);
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 var(--s-3) 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--paper-float);
+  color: var(--ink-2);
+  font: 500 var(--fs-small) / 1 var(--font);
+  letter-spacing: var(--tr-tight);
+  box-shadow: var(--el-1);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  animation: mm-up-in var(--d-2) var(--ease-pop);
+  transition: color var(--d-1) var(--ease), background var(--d-1) var(--ease),
+    border-color var(--d-1) var(--ease), transform var(--d-1) var(--ease);
+}
+
+.mm-map-up svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mm-map-up:hover {
+  border-color: var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.mm-map-up:active {
+  transform: scale(0.96);
+}
+
+@keyframes mm-up-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* ─────────────────────────── 画布 ─────────────────────────── */
 
 .mm-canvas-wrap {
@@ -2254,6 +2306,13 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-phone-nav-btn svg {
     width: 19px;
     height: 19px;
+  }
+
+  /* 子图出口贴着拇指够得到的左上角，高度对齐旁边那组圆钮 */
+  .mm-map-up {
+    height: 40px;
+    padding: 0 var(--s-3) 0 11px;
+    font-size: var(--fs-ui);
   }
 
   /* ── 「＋」双段式弹层：瓷砖(高频创建) + 列表行(低频工具) ──

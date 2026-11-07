@@ -131,6 +131,7 @@ import {
 import type { ParsedBlock } from "../../../packages/core/src/import/paste.ts";
 import { CanvasView } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import type {
+  CanvasViewSnapshot,
   InlineEditCommit,
   InlineEditNext,
   NodeCardsAnchor,
@@ -155,6 +156,7 @@ import { copyText, saveTextFile } from "../../../packages/ui/src/ui/exportFile.t
 type IconName =
   | "undo"
   | "redo"
+  | "back"
   | "more"
   | "plus"
   | "minus"
@@ -170,6 +172,8 @@ type IconName =
 const ICONS: Record<IconName, string[]> = {
   undo: ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"],
   redo: ["m15 14 5-5-5-5", "M20 9H9.5a5.5 5.5 0 0 0 0 11H13"],
+  // 直箭头：和弧形的撤销箭头拉开，不会被当成「退一步操作」
+  back: ["M19 12H5", "m11 18-6-6 6-6"],
   more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
   plus: ["M12 5v14", "M5 12h14"],
   minus: ["M5 12h14"],
@@ -920,6 +924,20 @@ function boot(): void {
     phoneNavBtn("fit", "全览", () => canvas.overview()),
   );
   mapPane.append(phoneNav);
+
+  // 进子图后的常驻出口：回章主图不再需要翻目录。
+  // 桌面上导轨可能收着、手机上是抽屉，都得先翻出来再点「章主图」，把一次返回拆成三步。
+  const mapUpBtn = document.createElement("button");
+  mapUpBtn.type = "button";
+  mapUpBtn.className = "mm-map-up";
+  mapUpBtn.title = "返回章主图（Esc）";
+  mapUpBtn.setAttribute("aria-label", "返回章主图");
+  const mapUpLabel = document.createElement("span");
+  mapUpLabel.textContent = "章主图";
+  mapUpBtn.append(icon("back"), mapUpLabel);
+  mapUpBtn.style.display = "none";
+  mapUpBtn.addEventListener("click", () => openSubMap(null));
+  mapPane.append(mapUpBtn);
 
   const railScrim = document.createElement("div");
   railScrim.className = "mm-rail-scrim";
@@ -2301,13 +2319,39 @@ function boot(): void {
 
   // ─────────────────────────── 子图 ───────────────────────────
 
+  // 每张图各记一份视口：从子图退回、或去别的章转一圈再回来，画面停在离开时的位置
+  const mapViews = new Map<string, CanvasViewSnapshot>();
+
+  function mapKey(): string {
+    const c = viewStore.get().current;
+    return `${c.chapterId ?? ""}#${c.subMapId ?? ""}`;
+  }
+
+  /**
+   * 换图：先记下旧图视口，改完视图态，下一帧再还原新图视口
+   *
+   * 一步回到离开时的位置，比「整图适配后再自己找刚才那张卡」少一次定位动作；
+   * 第一次进这张图没有快照，restoreView 会退回整图适配。
+   */
+  function switchMap(apply: () => void): void {
+    const from = mapKey();
+    const snap = canvas.captureView();
+    if (snap) mapViews.set(from, snap);
+    apply();
+    const to = mapKey();
+    // setData 已经同步重建过 DOM；下一帧才量得到新卡的真实尺寸
+    requestAnimationFrame(() => canvas.restoreView(mapViews.get(to) ?? null));
+  }
+
   function openSubMap(fid: string | null): void {
-    viewStore.update((v) => {
-      v.current.subMapId = fid;
-      v.selectedNodeId = null;
+    if (viewStore.get().current.subMapId === fid) return;
+    switchMap(() => {
+      viewStore.update((v) => {
+        v.current.subMapId = fid;
+        v.selectedNodeId = null;
+      });
+      saver.schedule();
     });
-    saver.schedule();
-    requestAnimationFrame(() => canvas.fit());
   }
 
   /** 在某个节点上开一张子图：挂在当前章下面，节点用 child 指过去 */
@@ -2400,13 +2444,7 @@ function boot(): void {
           for (const n of doc.nodes) if (n.child === fid) delete n.child;
         }
       });
-      if (viewStore.get().current.subMapId === fid) {
-        viewStore.update((v) => {
-          v.current.subMapId = null;
-          v.selectedNodeId = null;
-        });
-        requestAnimationFrame(() => canvas.fit());
-      }
+      if (viewStore.get().current.subMapId === fid) openSubMap(null);
       pruneCollapsed();
       saver.schedule();
     });
@@ -2529,36 +2567,32 @@ function boot(): void {
     ];
   }
 
-  /** 换图/换章之后把视图拉回来：导图页才需要，笔记页动画布没有意义 */
-  function refocusMap(): void {
-    if (viewStore.get().pane !== "map") return;
-    requestAnimationFrame(() => canvas.fit());
-  }
-
   function openSubject(sid: string): void {
     const subject = dbStore.get().subjects[sid];
     if (!subject) return;
     noteView.flush();
-    viewStore.update((v) => {
-      v.current.subjectId = sid;
-      v.current.chapterId = subject.order[0] ?? null;
-      v.current.subMapId = null;
-      v.selectedNodeId = null;
+    switchMap(() => {
+      viewStore.update((v) => {
+        v.current.subjectId = sid;
+        v.current.chapterId = subject.order[0] ?? null;
+        v.current.subMapId = null;
+        v.selectedNodeId = null;
+      });
+      saver.schedule();
     });
-    saver.schedule();
-    refocusMap();
   }
 
   function openChapter(cid: string): void {
     const v = viewStore.get();
     if (v.current.chapterId === cid && !v.current.subMapId) return;
-    viewStore.update((draft) => {
-      draft.current.chapterId = cid;
-      draft.current.subMapId = null;
-      draft.selectedNodeId = null;
+    switchMap(() => {
+      viewStore.update((draft) => {
+        draft.current.chapterId = cid;
+        draft.current.subMapId = null;
+        draft.selectedNodeId = null;
+      });
+      saver.schedule();
     });
-    saver.schedule();
-    refocusMap();
   }
 
   let railSig = "";
@@ -2790,6 +2824,7 @@ function boot(): void {
 
     mapPane.style.display = showMap ? "" : "none";
     noteView.pane.style.display = showMap ? "none" : "";
+    mapUpBtn.style.display = showMap && st.current.subMapId ? "" : "none";
 
     if (showMap) {
       const map = mapNow(db) ?? emptyMapDoc();
@@ -3187,6 +3222,11 @@ function boot(): void {
       toggleReview();
       return true;
     }
+    // 子图也是「下一层页面」：返回键先回章主图，别一步退到桌面
+    if (st.pane === "map" && st.current.subMapId) {
+      openSubMap(null);
+      return true;
+    }
     return false;
   }
 
@@ -3261,6 +3301,7 @@ function boot(): void {
     if (e.key === "Escape") {
       if (viewStore.get().mode === "review") toggleReview();
       else if (selected) selectNode(null);
+      else if (viewStore.get().current.subMapId) openSubMap(null);
     }
   });
 
