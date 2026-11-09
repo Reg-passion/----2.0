@@ -696,7 +696,7 @@ describe("normalizeDB 旧版（1.x）数据迁移", () => {
             outline: [],
             canvas: {
               nodes: [
-                { id: "n1", text: "题干", x: 10, y: 20, raw: 1, foldable: 1, isCollapsed: true, wide: true },
+                { id: "n1", text: "题干", x: 10, y: 20, raw: 1, foldable: 1, isCollapsed: true, wide: true, bold: 1 },
                 { id: "n2", text: "要点", x: 30, y: 40, child: "f1" },
               ],
               links: [{ from: "n1", to: "n2", label: "分" }],
@@ -745,11 +745,12 @@ describe("normalizeDB 旧版（1.x）数据迁移", () => {
     expect(ch.subMaps["f1"]!.nodes[0]!.text).toBe("延伸");
   });
 
-  it("折叠态不进内容库，child / wide 保留", () => {
+  it("折叠态不进内容库，child / wide / bold 保留", () => {
     const db = normalizeDB(legacyDB());
     const nodes = db.subjects["政治"]!.chapters["c1"]!.map.nodes;
     expect(nodes[0]!.isCollapsed).toBeUndefined();
     expect(nodes[0]!.wide).toBe(1);
+    expect(nodes[0]!.bold).toBe(1);
     expect(nodes[1]!.child).toBe("f1");
   });
 

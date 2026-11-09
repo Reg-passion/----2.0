@@ -1439,6 +1439,15 @@ function boot(): void {
     });
   }
 
+  function toggleBold(id: string): void {
+    mutateDB((db) => {
+      const target = mapNow(db)?.nodes.find((n) => n.id === id);
+      if (!target) return;
+      if (target.bold) delete target.bold;
+      else target.bold = 1;
+    });
+  }
+
   function toggleFold(id: string): void {
     const map = mapNow();
     const collapsedBefore = map ? { ...viewStore.get().collapsed } : {};
@@ -1531,6 +1540,7 @@ function boot(): void {
 
     const items: MenuItem[] = [
       { label: "编辑文字", onClick: () => canvas.startEditNode(nodeId) },
+      { label: node.bold ? "取消加粗" : "加粗", onClick: () => toggleBold(nodeId) },
       { label: "新建子节点", onClick: () => beginChildEditor(nodeId) },
       { label: "新建同级", onClick: () => beginSiblingEditor(nodeId) },
       {
@@ -3273,6 +3283,14 @@ function boot(): void {
     if (viewStore.get().pane !== "map") return;
 
     const selected = viewStore.get().selectedNodeId;
+
+    // Ctrl/⌘+B：和编辑器里一样的手感，对选中卡切换加粗
+    if (mod && e.key.toLowerCase() === "b") {
+      if (!selected) return;
+      e.preventDefault();
+      toggleBold(selected);
+      return;
+    }
 
     if (e.key === "Tab") {
       if (!selected) return;

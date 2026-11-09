@@ -101,6 +101,7 @@ function normalizeMap(input: unknown): MapDoc {
     if (n.raw) out.raw = 1;
     if (n.foldable) out.foldable = 1;
     if (n.wide) out.wide = 1;
+    if (n.bold) out.bold = 1;
     if (n.side != null) out.side = toStringValue(n.side);
     if (n.note != null) out.note = n.note;
     if (Array.isArray(n.cards)) {

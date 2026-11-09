@@ -222,6 +222,7 @@ function sameShape(a: Node, b: Node): boolean {
     a.text === b.text &&
     a.side === b.side &&
     a.raw === b.raw &&
+    a.bold === b.bold &&
     a.foldable === b.foldable &&
     a.isCollapsed === b.isCollapsed &&
     a.note === b.note &&
@@ -1032,6 +1033,7 @@ export class CanvasView {
     el.classList.add(lvClass);
     if (n.raw) el.classList.add("raw");
     if (n.wide) el.classList.add("wide");
+    if (n.bold) el.classList.add("bold");
     if (this.#selectedId === n.id) el.classList.add("sel");
     // 遮字：复习模式下未揭示的卡片模糊
     const visible = this.#mask?.get(n.id) ?? true;

@@ -1477,6 +1477,23 @@ body[data-pane="note"] .mm-rail-map-only {
   max-width: none;
 }
 
+/* 手工加粗：只重题干，答案 / 补充保持原字重。
+   光靠字重不够：有些中文字体 600 与 700 几乎同形（安卓 CJK 常见），
+   补一道极细描边，任何平台都看得出「真的加粗了」 */
+.mm-node.bold .mm-node-text {
+  font-weight: 700;
+  -webkit-text-stroke: 0.3px currentColor;
+}
+
+/* 中心卡本来就是 700，再提一档字重 */
+.mm-node.lv0.bold .mm-node-text {
+  font-weight: 800;
+}
+
+.mm-node.bold .mm-node-editor {
+  font-weight: 700;
+}
+
 .mm-node.sel {
   border-color: var(--accent);
   box-shadow: var(--el-2), 0 0 0 2px var(--canvas), 0 0 0 3.5px var(--accent);
