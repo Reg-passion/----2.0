@@ -316,6 +316,9 @@ export class CanvasView {
   /** 触摸手势：鼠标事件在触屏上会被 preventDefault 压掉，这套状态只服务手指 */
   #touch: TouchState | null = null;
   #pinch: { d0: number; z0: number } | null = null;
+  /** 捏合也合帧：touchmove 可能比屏幕帧还密，只留最后一组指距/中点，一帧缩放一次 */
+  #pinchSample: { d: number; x: number; y: number } | null = null;
+  #pinchFrame: number | null = null;
   /** 上一次轻点：双击判定用（手机没有 dblclick，自己算） */
   #lastTap: {
     t: number;
@@ -355,6 +358,16 @@ export class CanvasView {
    */
   #zooming = false;
   #zoomSettleTimer: number | null = null;
+
+  /**
+   * 捏合进行中：画布尺寸与 space 冻结
+   *
+   * ★ 每帧改画布尺寸，浏览器就要重排滚动内容、把整张网格背景重新栅格——
+   *   手机上这就是缩放卡顿的大头。手势期间只改三层的 transform 和滚动位置，
+   *   停手（#settleZoom）后再把尺寸、网格和空间一次性落到位。
+   *   手机视口窄，space 的宽高在 0.2~1.5 全程不变，冻结不会带来画面偏移。
+   */
+  #smoothZoom = false;
 
   constructor(opts: CanvasOptions) {
     this.#callbacks = opts.callbacks ?? {};
@@ -1279,10 +1292,44 @@ export class CanvasView {
     if (this.#zoomSettleTimer !== null) window.clearTimeout(this.#zoomSettleTimer);
     this.#zoomSettleTimer = window.setTimeout(() => {
       this.#zoomSettleTimer = null;
-      this.#zooming = false;
-      this.canvas.classList.remove("zooming");
-      this.#applyZoomPaint();
+      this.#settleZoom();
     }, 160);
+  }
+
+  /** 手势落地：把捏合期间省掉的画布尺寸、空间和网格补偿一次性补上 */
+  #settleZoom(): void {
+    if (this.#zoomSettleTimer !== null) {
+      window.clearTimeout(this.#zoomSettleTimer);
+      this.#zoomSettleTimer = null;
+    }
+    this.#zooming = false;
+    this.canvas.classList.remove("zooming");
+    if (this.#smoothZoom) {
+      this.#smoothZoom = false;
+      // 画布尺寸变了，滚动范围跟着变：先记下视口中心的内容点，落完再钉回原处
+      const anchor = this.#viewportAnchor();
+      this.#applySpace();
+      this.#restoreAnchor(anchor);
+      return;
+    }
+    this.#applyZoomPaint();
+  }
+
+  /**
+   * 捏合期间的轻量落帧
+   *
+   * 只改三层的 transform：space、画布尺寸都不动，浏览器不重排、不重栅格背景。
+   * 层原点在手势里不会变（内容没动），所以和 #applySpace 用同一套变换公式。
+   */
+  #applyZoomTransform(): void {
+    const z = this.#zoom;
+    const { offsetX, offsetY } = this.#space;
+    const { x: originX, y: originY } = this.#layerOrigin;
+    const transform = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
+    if (this.nodeLayer.style.transform === transform) return;
+    this.nodeLayer.style.transform = transform;
+    this.linkLayer.style.transform = transform;
+    this.labelLayer.style.transform = transform;
   }
 
   /** 应用画布空间、缩放、平移 */
@@ -1344,7 +1391,7 @@ export class CanvasView {
       if (layer.getAttribute("viewBox") !== vb) layer.setAttribute("viewBox", vb);
       if (layer.style.width !== `${envW}px`) layer.style.width = `${envW}px`;
       if (layer.style.height !== `${envH}px`) layer.style.height = `${envH}px`;
-      layer.style.transform = transform;
+      if (layer.style.transform !== transform) layer.style.transform = transform;
     }
     // 线宽用 viewBox 缩放时是屏幕像素不随缩放变；改成 CSS transform 后
     // 线的粗细也会被放大，这里反向补偿，保持 1.6 / 1.9 / 14 屏幕像素。
@@ -1357,7 +1404,7 @@ export class CanvasView {
     if (this.nodeLayer.style.top !== `${originY}px`) this.nodeLayer.style.top = `${originY}px`;
     if (this.nodeLayer.style.width !== `${envW}px`) this.nodeLayer.style.width = `${envW}px`;
     if (this.nodeLayer.style.height !== `${envH}px`) this.nodeLayer.style.height = `${envH}px`;
-    this.nodeLayer.style.transform = transform;
+    if (this.nodeLayer.style.transform !== transform) this.nodeLayer.style.transform = transform;
   }
 
   /**
@@ -1394,10 +1441,15 @@ export class CanvasView {
 
   /** 滚动到让某点居中；负值用负 margin 补偿（原版 placeView 的做法） */
   #applyScroll(left: number, top: number): void {
-    this.canvas.style.marginLeft = `${Math.max(0, -left)}px`;
-    this.canvas.style.marginTop = `${Math.max(0, -top)}px`;
-    this.wrap.scrollLeft = Math.max(0, left);
-    this.wrap.scrollTop = Math.max(0, top);
+    const ml = `${Math.max(0, -left)}px`;
+    const mt = `${Math.max(0, -top)}px`;
+    if (this.canvas.style.marginLeft !== ml) this.canvas.style.marginLeft = ml;
+    if (this.canvas.style.marginTop !== mt) this.canvas.style.marginTop = mt;
+    // 捏合时滚动位置每帧都在变，写同样的值也白搭一次重算
+    const l = Math.max(0, left);
+    const t = Math.max(0, top);
+    if (this.wrap.scrollLeft !== l) this.wrap.scrollLeft = l;
+    if (this.wrap.scrollTop !== t) this.wrap.scrollTop = t;
   }
 
   #scrollIntoCenter(box: ContentBox | null): void {
@@ -1594,16 +1646,25 @@ export class CanvasView {
       return;
     }
 
+    // 量一次就够：原实现经 #screenToContent 又量了一遍 rect、再读一次视口
     const rect = this.wrap.getBoundingClientRect();
     const ax =
       clientX === undefined ? vp.width / 2 : Math.max(0, Math.min(vp.width, clientX - rect.left));
     const ay =
       clientY === undefined ? vp.height / 2 : Math.max(0, Math.min(vp.height, clientY - rect.top));
-    const focus = this.#screenToContent(rect.left + ax, rect.top + ay);
+    const focus = screenToContent(
+      rect.left + ax,
+      rect.top + ay,
+      rect,
+      this.#idealScroll(),
+      this.#space,
+      z0,
+    );
 
     this.#zoom = z;
     this.#beginZoomGesture();
-    this.#applySpace();
+    if (this.#smoothZoom) this.#applyZoomTransform();
+    else this.#applySpace();
 
     const pos = scrollToAnchor(focus.x, focus.y, this.#space, z, ax, ay);
     this.#applyScroll(pos.left, pos.top);
@@ -2075,10 +2136,35 @@ export class CanvasView {
     const a = e.touches.item(0);
     const b = e.touches.item(1);
     if (!a || !b) return;
+    // 上一轮缩放还压在 160ms 落地的尾巴里：先落干净，捏合从稳定的 space 开始
+    if (this.#zooming) this.#settleZoom();
+    this.#pinchSample = null;
     this.#pinch = {
       d0: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
       z0: this.#zoom,
     };
+    // 冻结画布尺寸与 space，手势里只改变换（见 #smoothZoom 的注释）
+    this.#smoothZoom = true;
+  }
+
+  /** 捏合最新一组指距 / 中点落地一次 */
+  #applyPinchSample(): void {
+    const st = this.#pinch;
+    const s = this.#pinchSample;
+    if (!st || !s) return;
+    const z = clampZoom((st.z0 * s.d) / st.d0);
+    if (Math.abs(z - this.#zoom) < 1e-6) return;
+    // 双指停住超过 160ms 时收手计时器会先落地；手指再动就回到轻量落帧
+    this.#smoothZoom = true;
+    this.#zoomAt(z, s.x, s.y);
+  }
+
+  /** 收手前把压在帧里的最后一步缩放补上，别丢最后一小段 */
+  #flushPinch(): void {
+    if (this.#pinchFrame === null) return;
+    cancelAnimationFrame(this.#pinchFrame);
+    this.#pinchFrame = null;
+    this.#applyPinchSample();
   }
 
   #onTouchMove(e: TouchEvent): void {
@@ -2091,10 +2177,17 @@ export class CanvasView {
       const a = e.touches.item(0);
       const b = e.touches.item(1);
       if (!a || !b) return;
-      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-      const z = clampZoom((this.#pinch.z0 * d) / this.#pinch.d0);
-      if (Math.abs(z - this.#zoom) > 1e-6) {
-        this.#zoomAt(z, (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      this.#pinchSample = {
+        d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+        x: (a.clientX + b.clientX) / 2,
+        y: (a.clientY + b.clientY) / 2,
+      };
+      // 和单指手势同一套合帧：高刷屏的 touchmove 比屏幕帧还密
+      if (this.#pinchFrame === null) {
+        this.#pinchFrame = requestAnimationFrame(() => {
+          this.#pinchFrame = null;
+          this.#applyPinchSample();
+        });
       }
       return;
     }
@@ -2136,7 +2229,12 @@ export class CanvasView {
   #onTouchEnd(e: TouchEvent): void {
     if (this.#pinch) {
       e.preventDefault();
-      if (e.touches.length === 0) this.#pinch = null;
+      if (e.touches.length === 0) {
+        // 最后一帧可能还压在 rAF 里：先补上，再立即落地（不等 160ms 的收手窗口）
+        this.#flushPinch();
+        this.#pinch = null;
+        this.#settleZoom();
+      }
       return;
     }
 
@@ -2226,7 +2324,9 @@ export class CanvasView {
     // 取消前先把压在帧里的最后一步画掉：下面落库读的就是 DOM 位置
     if (st?.kind === "drag") this.#flushPointer(st.clientX, st.clientY);
     this.#touch = null;
+    this.#flushPinch();
     this.#pinch = null;
+    if (this.#zooming) this.#settleZoom();
     // 被系统取消的这一笔不是轻点
     this.#lastTap = null;
     this.#endPan();
