@@ -18,6 +18,11 @@ android {
     }
     buildTypes {
         release {
+            // ★ 先别急着开 true：这个壳里的「应用」是那一堆 JS/HTML/CSS，
+            //   R8 只碰 dex，动不了 assets/public 一个字节 —— 对首屏和交互没有任何帮助。
+            //   它能省的只有 Capacitor/AndroidX 那点 Java 侧体积（冷启动毫秒级差别）。
+            //   而代价是反射注册的插件会被裁：MmExportPlugin 一旦被裁，导出备份会静默失效。
+            //   proguard-rules.pro 里已经把 keep 规则写全了，真要用就按那份文件末尾的清单验一遍再打开。
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
