@@ -3,6 +3,7 @@ package com.zszz.mindmap2;
 import android.os.Bundle;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.splashscreen.SplashScreen;
 import com.getcapacitor.BridgeActivity;
 
 /**
@@ -18,6 +19,10 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Android 12+ 的启动图由这套 API 接管退出时机：不装的话系统会一直显示静态图，
+        // 直到 WebView 真正画出第一帧（要等 40 个 ES module 下载解析完，冷启动体感最差的一段）。
+        // 必须在 super.onCreate() 之前装，且主题已在 values-v31/styles.xml 里配好 postSplashScreenTheme。
+        SplashScreen.installSplashScreen(this);
         // 本地插件不在 npm 依赖里，得赶在 bridge 建起来之前登记
         registerPlugin(MmExportPlugin.class);
         super.onCreate(savedInstanceState);

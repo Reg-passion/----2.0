@@ -7,6 +7,8 @@ coverage
 
 # 本地依赖缓存与探针产物（都不进库，文件仍在磁盘上）
 .npm-cache/
+# Gradle 的 GRADLE_USER_HOME 兜底目录：本机 ~/.gradle 写不进去时才用它，几百 MB 的构建缓存
+.gradle-home/
 _*.png
 
 # 只读本机浏览器存档的调试探针，别跟着 git add -A 进公开仓库

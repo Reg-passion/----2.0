@@ -184,12 +184,82 @@ export function screenToContent(
   scroll: { left: number; top: number },
   space: CanvasSpace,
   zoom: number,
+  /**
+   * 捏合手势期间临时叠加在内容层上的屏幕位移（见 pinchShift）
+   *
+   * 它不在滚动位置里，所以换算时必须先减掉，否则手势中途读数会偏。
+   */
+  shift?: { x: number; y: number },
+): { x: number; y: number } {
+  const z = clampZoom(zoom);
+  const dx = shift ? shift.x : 0;
+  const dy = shift ? shift.y : 0;
+  return {
+    x: (clientX - wrapRect.left + scroll.left - dx) / z - space.offsetX,
+    y: (clientY - wrapRect.top + scroll.top - dy) / z - space.offsetY,
+  };
+}
+
+/**
+ * 捏合手势冻结的基准
+ *
+ * 手势期间滚动位置和画布尺寸都不动，所以这些量按下两指时取一次就够。
+ */
+export interface PinchBase {
+  /** 有符号滚动位置（负值部分由画布负 margin 补偿） */
+  left: number;
+  top: number;
+  /** 当时的空间偏移（手势里 space 冻结，不会变） */
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * 捏合期间「焦点跟手」需要的屏幕位移
+ *
+ * ★ 手势里不写滚动位置：每帧写一次 canvas 的负 margin，整棵 canvas 子树就要重排，
+ *   下一帧再读 scrollLeft 又把重排拉平 —— 快速捏合时一帧两次强制同步布局。
+ *   改成把补偿折进内容层 transform 最外层的 translate，只走合成器。
+ *
+ * 屏幕位置 = −left + (内容坐标 + offset) * zoom + shift
+ * 让起点处的内容点 (focusX, focusY) 停在手指中点 (midX, midY) 底下：
+ *
+ *   shift = mid + left − (focus + offset) * zoom
+ *
+ * 手势起始（zoom = z0、mid 还是起点）代入即得 shift = 0，按下那一刻画面不动。
+ */
+export function pinchShift(
+  base: PinchBase,
+  focusX: number,
+  focusY: number,
+  midX: number,
+  midY: number,
+  zoom: number,
 ): { x: number; y: number } {
   const z = clampZoom(zoom);
   return {
-    x: (clientX - wrapRect.left + scroll.left) / z - space.offsetX,
-    y: (clientY - wrapRect.top + scroll.top) / z - space.offsetY,
+    x: midX + base.left - (focusX + base.offsetX) * z,
+    y: midY + base.top - (focusY + base.offsetY) * z,
   };
+}
+
+/**
+ * 单指平移期间需要的屏幕位移（缩放不变，直接让整层跟手走）
+ *
+ * 与 pinchShift 同一套账：位移挂在内容层 transform 最外层，
+ * 收手时由调用方把它折回真实滚动位置（#foldPinchShift）。
+ *
+ * ★ 旧实现每帧写 canvas 的负 margin 再写 scrollLeft，合成器每帧都要重算
+ *   滚动范围、重排整棵 canvas 子树；这里一帧只写三行 transform。
+ *
+ * 平移不改缩放，所以只借用 base 里的 left/top（有符号滚动位置）：
+ *   屏幕位置 = −left + (内容 + offset) * z + shift
+ * 要让内容整体跟手走 (dx, dy)，即 shift = (left + dx, top + dy)。
+ *
+ * @param dx 手指相对按下点的水平位移（屏幕像素，右为正）
+ */
+export function panShift(base: PinchBase, dx: number, dy: number): { x: number; y: number } {
+  return { x: base.left + dx, y: base.top + dy };
 }
 
 /**

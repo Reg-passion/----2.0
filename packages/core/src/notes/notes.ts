@@ -76,9 +76,20 @@ export function isCardType(v: unknown): v is CardType {
  * 一张卡拿来比字的样子：正面 + 背面，扒掉（）【】标记再小写
  *
  * 卡库页内搜和「节点挂卡」选择器共用这一份，两个入口搜同一个词才会有同一个结果。
+ *
+ * ★ 结果按卡对象缓存（WeakMap），键是正反面原文。
+ * 搜索是「每 160ms 抖一次，每次把所有卡重算一遍」，而 plainForSearch 要跑正则 + 小写；
+ * 一张卡在两次按键之间根本没变，重算纯属白烧。缓存键取原文，所以卡被就地改过也会自动失效；
+ * 卡对象换了新引用（store 的写时复制）就自然丢掉旧缓存，不用手动清。
  */
+const haystackCache = new WeakMap<Card, { q: string; a: string; hay: string }>();
+
 export function cardHaystack(card: Card): string {
-  return `${plainForSearch(card.question)}\n${plainForSearch(card.answer)}`;
+  const hit = haystackCache.get(card);
+  if (hit && hit.q === card.question && hit.a === card.answer) return hit.hay;
+  const hay = `${plainForSearch(card.question)}\n${plainForSearch(card.answer)}`;
+  haystackCache.set(card, { q: card.question, a: card.answer, hay });
+  return hay;
 }
 
 /** 搜索词归一化；返回空串表示没在搜 */

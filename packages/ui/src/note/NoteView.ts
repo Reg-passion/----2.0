@@ -41,8 +41,19 @@ import { dropIndexForFilteredRow } from "./dragOrder.ts";
 
 const PHONE_MEDIA = "(max-width: 760px)";
 
+/**
+ * 全局共用一个 MediaQueryList：matchMedia 每次调用都要解析一遍查询串，
+ * 而 isPhone() 现在在打字路径上（sync 早退）每键都会问一次，别再重复解析。
+ * 顺带让它一直有引用，断点 change 监听也就不会被回收。
+ */
+let phoneQuery: MediaQueryList | null = null;
+function phoneMedia(): MediaQueryList {
+  phoneQuery ??= window.matchMedia(PHONE_MEDIA);
+  return phoneQuery;
+}
+
 function isPhone(): boolean {
-  return window.matchMedia(PHONE_MEDIA).matches;
+  return phoneMedia().matches;
 }
 
 function escapeHtml(text: string): string {
@@ -477,6 +488,15 @@ export class NoteView {
         this.#kwSyncFrame = 0;
         this.#syncKeywordGeometry();
       });
+    });
+    // 跨断点回桌面要补算：手机端 sync() 早退（镜像层被 CSS 藏了），层里可能还是
+    // 切到手机之前那份旧正文；一旦回到桌面，那层就是用户唯一能看见的字，
+    // 不重算就会「高亮层是旧字、textarea 是新字」错位。切到手机则什么都不用做。
+    phoneMedia().addEventListener("change", (e) => {
+      if (e.matches) return;
+      for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
+        this.#kwAreas.get(ta)?.sync();
+      }
     });
     this.#bindKeyboardReveal();
   }
@@ -1230,9 +1250,16 @@ export class NoteView {
   #updateHead(): void {
     const subject = this.#currentSubject();
     if (!subject) return;
-    if (this.#titleEl) this.#titleEl.textContent = subject.name;
+    // 文本没变就别写：setSubjects 每次状态变化都走这里（打字防抖、点星、选中），
+    // 而 textContent 一写就是一次 DOM 变更，页头那行统计还会连带量一次不换行的宽度。
+    if (this.#titleEl && this.#titleEl.textContent !== subject.name) {
+      this.#titleEl.textContent = subject.name;
+    }
     const book = this.#notebook();
-    if (this.#metaEl) this.#metaEl.textContent = book ? this.#metaText(book) : "还没记过";
+    if (this.#metaEl) {
+      const meta = book ? this.#metaText(book) : "还没记过";
+      if (this.#metaEl.textContent !== meta) this.#metaEl.textContent = meta;
+    }
   }
 
   // ─────────────────────────── 编辑视图 ───────────────────────────
@@ -2431,6 +2458,9 @@ export class NoteView {
     let geoQueued = false;
     const syncGeometry = (): void => {
       geoQueued = false;
+      // 手机端 .mm-kw-highlight 被 CSS 整个 display:none 掉，算出来的几何没人看得见；
+      // 而这里要 getComputedStyle + 读 offsetWidth/clientWidth，是强制同步布局，白烧
+      if (isPhone()) return;
       const cs = getComputedStyle(ta);
       const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
       const borderRight = parseFloat(cs.borderRightWidth) || 0;
@@ -2444,6 +2474,10 @@ export class NoteView {
     };
 
     const sync = (): void => {
+      // 手机端镜像层不可见（CSS display:none），重建它等于每敲一个字白做一次
+      // innerHTML 解析 + 强制布局。早退放在方法内部，这样 #syncFields 等所有调用点
+      // 都一起受益。跨回桌面时由构造函数里 PHONE_MEDIA 的 change 监听补一次。
+      if (isPhone()) return;
       display.innerHTML = keywordMarkup(ta.value);
       display.scrollTop = ta.scrollTop;
       display.scrollLeft = ta.scrollLeft;
@@ -2477,6 +2511,10 @@ export class NoteView {
   }
 
   #syncKeywordGeometry(): void {
+    // 手机端整层镜像被 CSS 藏掉，几何算出来没有任何人用；而这里每个 textarea 都要
+    // 强制同步布局，100 张问答卡 = 200 次查询挤在同一帧。跨回桌面由构造函数里
+    // PHONE_MEDIA 的 change 监听逐个补 sync()（sync 内部会重排 syncGeometry）。
+    if (isPhone()) return;
     for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
       this.#kwAreas.get(ta)?.syncGeometry();
     }

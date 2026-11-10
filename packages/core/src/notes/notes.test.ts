@@ -432,4 +432,39 @@ describe("cardHaystack 搜索口径", () => {
     expect(cardHaystack(card)).toContain("赎买");
     expect(cardHaystack(card)).toContain("和平方式");
   });
+
+  // 缓存是这张卡性能优化的核心，漏掉失效就是「搜到旧字」
+  it("同一张卡连问两次，结果一致（走缓存）", () => {
+    const card = createCard("缓存", "命中");
+    expect(cardHaystack(card)).toBe(cardHaystack(card));
+  });
+
+  it("卡被就地改过，缓存必须失效", () => {
+    const card = createCard("旧问题", "旧答案");
+    expect(cardHaystack(card)).toContain("旧问题");
+    // 直接改字段（不进 store，绕过写时复制），模拟「同一对象被就地修改」
+    card.question = "新问题";
+    expect(cardHaystack(card)).toContain("新问题");
+    expect(cardHaystack(card)).not.toContain("旧问题");
+    card.answer = "新答案";
+    expect(cardHaystack(card)).toContain("新答案");
+    expect(cardHaystack(card)).not.toContain("旧答案");
+  });
+
+  it("改完再改回去，也跟得上", () => {
+    const card = createCard("甲", "乙");
+    expect(cardHaystack(card)).toContain("甲");
+    card.question = "丙";
+    expect(cardHaystack(card)).toContain("丙");
+    card.question = "甲";
+    expect(cardHaystack(card)).toContain("甲");
+    expect(cardHaystack(card)).not.toContain("丙");
+  });
+
+  it("不同卡互不串味", () => {
+    const a = createCard("苹果", "");
+    const b = createCard("香蕉", "");
+    expect(cardHaystack(a)).not.toContain("香蕉");
+    expect(cardHaystack(b)).not.toContain("苹果");
+  });
 });

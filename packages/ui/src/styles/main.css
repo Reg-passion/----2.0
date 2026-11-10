@@ -1186,8 +1186,26 @@ body[data-pane="note"] .mm-rail-map-only {
   cursor: grab;
 }
 
+/**
+ * 单指平移期间：内容层整体挂在 transform 的 translate 上跟手走，
+ * 滚动位置一格都不动，所以内容可能临时移出画布框外，必须照常画出来。
+ * （和 .zooming 同一个道理，裁切统一交给滚动容器。）
+ * 画布尺寸在平移里冻结，代价只是滚动范围一时被撑大，收手时折回就恢复。
+ */
 .mm-canvas.panning {
   cursor: grabbing;
+  overflow: visible;
+}
+
+/**
+ * 捏合期间画布尺寸是冻结的，内容层却在放大：
+ * 放大后超出冻结画布的这部分必须照常画出来，否则视野边缘会出现空白条。
+ * 真正的裁切由上面的滚动容器（.mm-canvas-wrap）负责，这里放开一时的溢出。
+ * 放开的代价是滚动范围暂时被撑大，但手势里只在按下时读一次滚动位置、收手时写一次，
+ * 中途不会去读，所以看不见。别把它改成常驻：空闲时溢出会撑破滚动范围。
+ */
+.mm-canvas.zooming {
+  overflow: visible;
 }
 
 .mm-canvas-wrap::-webkit-scrollbar,
@@ -1265,11 +1283,18 @@ body[data-pane="note"] .mm-rail-map-only {
   transform-origin: 0 0;
 }
 
-/* 内容层常驻合成层：缩放时只改变换、不重绘。
-   临时提升（.zooming）本身会有一帧重建层的空档，快速缩放时仍会闪旧内容。 */
-.mm-link-layer,
-.mm-label-layer,
-.mm-node-layer {
+/* ★ 内容层只用 transform 动画，但不再常驻 will-change：
+   常驻会让三张层在 1.5 倍缩放下各占一张「画布逻辑尺寸 × 缩放」的位图
+   （大图上单层接近 40MB，三层一百多 MB），安卓 WebView 很容易被系统拒掉栅格，
+   结果是拖动/缩放反而变卡、或者被降级成软件栅格。
+   手势里只有 .zooming / .panning 期间才提升（见下），平时让浏览器自行决定。
+   代价：手势开始的第一帧可能重建一次层（旧内容闪一下），换来整段使用期省下上百 MB 显存。 */
+.mm-canvas.zooming .mm-link-layer,
+.mm-canvas.zooming .mm-label-layer,
+.mm-canvas.zooming .mm-node-layer,
+.mm-canvas.panning .mm-link-layer,
+.mm-canvas.panning .mm-label-layer,
+.mm-canvas.panning .mm-node-layer {
   will-change: transform;
 }
 
@@ -1509,11 +1534,21 @@ body[data-pane="note"] .mm-rail-map-only {
   cursor: pointer;
 }
 
+/* 遮字本体：复习模式下未揭示的卡片把正文糊掉
+   ★ 原实现是 filter: blur(4px)。filter 不给元素开合成层（只有 will-change/transform 这类才开），
+     所以这里不是「上百张纹理」的问题，别按那个理由改。真正的代价是每张卡的文字都要过一次
+     离屏绘制 + 高斯模糊，而复习模式恰恰是「满屏遮字 + 频繁揭示」的场景（揭示一张就重绘一片）。
+     text-shadow 是文字自带的绘制路径，不进离屏、不加通道，视觉上同样是「看得出有一行字、
+     但读不出是什么字」——这正是遮字要的效果。
+   ★ 颜色仍走 --faint：字是真的文本（不是占位块），盖得太死就分不出「这卡有字」和「这卡是空的」。 */
 .mm-node.masked .mm-node-text,
 .mm-node.masked .mm-node-side {
-  filter: blur(4px);
   user-select: none;
   color: var(--faint);
+  text-shadow:
+    0 0 2px var(--surface),
+    0 0 3px var(--surface),
+    0 0 5px var(--surface);
 }
 
 .mm-node.masked::before {

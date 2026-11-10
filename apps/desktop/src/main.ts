@@ -65,6 +65,7 @@ import {
   saveJSON,
   saveJSONMeasured,
   stashBrokenRaw,
+  type SaveKey,
   type StorageLike,
 } from "../../../packages/core/src/store/persist.ts";
 import { buildAdjacency } from "../../../packages/core/src/graph/adjacency.ts";
@@ -424,7 +425,19 @@ function boot(): void {
   const mask = createMaskState();
 
   const dbStore = createStore<DB>(initialDB);
-  const viewStore = createStore<ViewState>(initialView);
+  /**
+   * 视图态走浅拷贝：字段全是原始值，只有 current / collapsed 是两层字典。
+   *
+   * 手机上一张一张点卡片、开关折叠、切页，每次都只改 viewStore，深克隆整份视图态
+   * 在这条最热的路径上是纯浪费（DB 才是那个几百 KB 的对象图，它仍然是深克隆）。
+   * 代价是 recipe 里「只换不改」：要改 collapsed / current 必须整个换新对象。
+   */
+  const viewStore = createStore<ViewState>(initialView, {
+    clone: "shallow",
+    // current / collapsed 都是扁平字典（值全是 string / boolean / null），展开一层就是完整副本：
+    // 比 JSON 往返快一个数量级（实测每趟 0.40µs vs 3.27µs，深拷贝是 5.01µs）。
+    cloneNested: (value) => ({ ...(value as Record<string, unknown>) }),
+  });
 
   // 设置是独立存档：读坏了不该弹「存档读不出来」，认不出的值默默回默认
   const initialSettings = normalizeSettings(loadJSON<unknown>(storage, KEYS.settings).value);
@@ -438,14 +451,23 @@ function boot(): void {
   let lastErrorDetail = "";
   /**
    * 最近一次量到的整库 JSON 字符数：撤销栈的内存预算按它乘系数估。
-   * 启动时先量一次，不用等首次存盘 —— 否则大库启动后那 400ms 里只受 80 步硬上限约束。
+   *
+   * ★ 初始值故意是 0（= 还没量过），不再为了量长度在首帧前把整个库 stringify 一遍。
+   *   core/store/undo.ts:26 约定 0 表示「只按步数封顶」，trimUndoStack 里 stepBytes 会是 0、
+   *   预算那条永不触发，所以不会误删撤销栈；真值在第一次写库时由 saveJSONMeasured 带回，
+   *   导入 / 整库替换另有 refreshDbBytes() 立即补量。
    */
-  let dbBytes = JSON.stringify(initialDB).length;
-  const saver = createDebouncedSaver(() => {
+  let dbBytes = 0;
+  const saver = createDebouncedSaver((dirtyKeys: ReadonlySet<SaveKey>) => {
     try {
-      dbBytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
-      saveJSON(storage, KEYS.view, viewStore.get());
-      saveJSON(storage, KEYS.settings, settingsStore.get());
+      // 只写这一趟脏的键：点一下卡片只该写 view 那几十字节，不该把整库重序列化一遍。
+      // 三个键仍然各写各的，绝不混库（见 persist.ts 顶部铁律）。
+      if (dirtyKeys.has("db")) {
+        // 只有真要写库时才量长度，量一次顺手把真值交给撤销预算
+        dbBytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
+      }
+      if (dirtyKeys.has("view")) saveJSON(storage, KEYS.view, viewStore.get());
+      if (dirtyKeys.has("settings")) saveJSON(storage, KEYS.settings, settingsStore.get());
       saveFailed = false;
     } catch (e) {
       // 重试交给 saver；弹窗只在头一次打断用户，之后由顶栏那颗常驻徽标继续提示
@@ -967,7 +989,9 @@ function boot(): void {
         viewStore.update((v) => {
           v.selectedNodeId = id;
         });
-        saver.schedule();
+        // 只脏 view：选中框属于视图态，内容库一个字节都没变，不该跟着整库重写。
+        // 选中态本来就不必落盘也能自洽（重开时 ensureSelection() 会兜底选一个）。
+        saver.schedule("view");
       },
       onEditNode: (id) => {
         canvas.startEditNode(id);
@@ -1025,9 +1049,7 @@ function boot(): void {
         noteView.flush();
         // 只切科目不换页：造卡台始终是笔记首页
         viewStore.update((v) => {
-          v.current.subjectId = sid;
-          v.current.chapterId = subject.order[0] ?? null;
-          v.current.subMapId = null;
+          v.current = { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null };
           v.selectedNodeId = null;
         });
         saver.schedule();
@@ -1256,7 +1278,8 @@ function boot(): void {
     viewStore.update((v) => {
       v.selectedNodeId = id;
     });
-    saver.schedule();
+    // 同上：换选中框只写视图键。手机端点卡片是最高频动作，别让它整库序列化 + 同步写盘。
+    saver.schedule("view");
   }
 
   function beginChildEditor(parentId: string): void {
@@ -1399,7 +1422,11 @@ function boot(): void {
   function pruneCollapsed(): void {
     if (Object.keys(viewStore.get().collapsed).length === 0) return;
     const db = dbStore.get();
-    viewStore.update((v) => pruneViewCollapsed(db, v.collapsed));
+    viewStore.update((v) => {
+      // pruneViewCollapsed 是原地删键，而 viewStore 走浅拷贝：必须先换一份自己的副本，
+      // 否则删的是上一份 state 的那本字典（撤销回去时折叠状态会莫名其妙少一片）。
+      pruneViewCollapsed(db, (v.collapsed = { ...v.collapsed }));
+    });
   }
 
   async function deleteNode(id: string): Promise<void> {
@@ -1460,9 +1487,13 @@ function boot(): void {
     // 折叠字典和这一支让出来的坐标是同一次动作：分两趟渲会先闪一帧卡叠卡
     batchRender(() => {
       viewStore.update((v) => {
-        // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键
-        if (v.collapsed[id]) delete v.collapsed[id];
-        else v.collapsed[id] = true;
+        // 只留「真的折着」的键：写回 false 会让视图存档里堆满指向已删节点的死键。
+        // ★ 必须整个换新对象：viewStore 是浅拷贝模式，原位 delete 会连上一份 state
+        //   （撤销栈里的 collapsed 快照可能就指着它）一起改掉。
+        const next = { ...v.collapsed };
+        if (next[id]) delete next[id];
+        else next[id] = true;
+        v.collapsed = next;
       });
       saver.schedule();
       if (map && expanding) {
@@ -2076,9 +2107,7 @@ function boot(): void {
       });
       refreshDbBytes();
       viewStore.update((v) => {
-        v.current.subjectId = null;
-        v.current.chapterId = null;
-        v.current.subMapId = null;
+        v.current = { subjectId: null, chapterId: null, subMapId: null };
         v.selectedNodeId = null;
         v.notesView = "home";
         v.collapsed = collapsed;
@@ -2183,9 +2212,7 @@ function boot(): void {
         db.subjectOrder.push(sid);
       });
       viewStore.update((v) => {
-        v.current.subjectId = sid;
-        v.current.chapterId = cid;
-        v.current.subMapId = null;
+        v.current = { subjectId: sid, chapterId: cid, subMapId: null };
         v.selectedNodeId = null;
         // 从造卡台里建的科目直接落到造卡台；导图页建的留在导图
         if (v.pane === "note") v.notesView = "home";
@@ -2233,9 +2260,7 @@ function boot(): void {
       });
       viewStore.update((v) => {
         if (v.current.subjectId === sid) {
-          v.current.subjectId = null;
-          v.current.chapterId = null;
-          v.current.subMapId = null;
+          v.current = { subjectId: null, chapterId: null, subMapId: null };
           v.selectedNodeId = null;
         }
       });
@@ -2269,9 +2294,7 @@ function boot(): void {
         s.order.push(cid);
       });
       viewStore.update((v) => {
-        v.current.subjectId = sid;
-        v.current.chapterId = cid;
-        v.current.subMapId = null;
+        v.current = { subjectId: sid, chapterId: cid, subMapId: null };
         v.selectedNodeId = null;
       });
       saver.schedule();
@@ -2315,8 +2338,7 @@ function boot(): void {
       });
       viewStore.update((v) => {
         if (v.current.chapterId === cid) {
-          v.current.chapterId = null;
-          v.current.subMapId = null;
+          v.current = { ...v.current, chapterId: null, subMapId: null };
           v.selectedNodeId = null;
         }
       });
@@ -2357,7 +2379,7 @@ function boot(): void {
     if (viewStore.get().current.subMapId === fid) return;
     switchMap(() => {
       viewStore.update((v) => {
-        v.current.subMapId = fid;
+        v.current = { ...v.current, subMapId: fid };
         v.selectedNodeId = null;
       });
       saver.schedule();
@@ -2583,9 +2605,7 @@ function boot(): void {
     noteView.flush();
     switchMap(() => {
       viewStore.update((v) => {
-        v.current.subjectId = sid;
-        v.current.chapterId = subject.order[0] ?? null;
-        v.current.subMapId = null;
+        v.current = { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null };
         v.selectedNodeId = null;
       });
       saver.schedule();
@@ -2766,6 +2786,29 @@ function boot(): void {
     renderNow();
   }
 
+  /**
+   * 「值变了才写」的小工具
+   *
+   * renderNow() 每趟无条件写十几个属性，可多数趟里这些值根本没变：写 textContent 会重建
+   * 该节点的文本，写 style.display / disabled 会碰内联样式与属性，都可能带出一趟样式重算。
+   * 这里先读现值、相同就跳过。
+   *
+   * ★ 用「读 DOM 现值」而不是自己缓存一份：同一个元素会被别处直接改（onZoomChange 写
+   *   zoomLabel、fit 之后也写），缓存一份迟早跟真实态脱节，然后该写的写不进去。
+   *   读 textContent / style.display / disabled 都是属性读，不触发强制布局。
+   */
+  function setText(el: HTMLElement, next: string): void {
+    if (el.textContent !== next) el.textContent = next;
+  }
+
+  function setDisplay(el: HTMLElement, next: string): void {
+    if (el.style.display !== next) el.style.display = next;
+  }
+
+  function setDisabled(el: HTMLButtonElement, next: boolean): void {
+    if (el.disabled !== next) el.disabled = next;
+  }
+
   function renderNow(): void {
     const st = viewStore.get();
     const db = dbStore.get();
@@ -2781,42 +2824,45 @@ function boot(): void {
     // 导轨开关的按下态直接交给 aria-pressed，CSS 认它，不必再维护第二个类
     applyRailState();
     // 撤销 / 重做对两个模块都有意义（笔记的批量导入要能退），所以两个面板都留着
-    mapTools.style.display = showMap ? "" : "none";
-    reviewBtn.style.display = showMap ? "" : "none";
+    setDisplay(mapTools, showMap ? "" : "none");
+    setDisplay(reviewBtn, showMap ? "" : "none");
 
     // 顶栏在手机上只够放「印章 + 页签 + 路径」，四个字的按钮会把路径挤没，所以走短标签
     const editing = st.mode === "edit";
-    reviewLabel.textContent = phoneQuery.matches
-      ? editing
-        ? "复习"
-        : "退出"
-      : editing
-        ? "复习模式"
-        : "退出复习";
+    setText(
+      reviewLabel,
+      phoneQuery.matches
+        ? editing
+          ? "复习"
+          : "退出"
+        : editing
+          ? "复习模式"
+          : "退出复习",
+    );
     reviewBtn.setAttribute("aria-pressed", String(st.mode === "review"));
     reviewBtn.classList.toggle("primary", editing);
     // 手机上标签会收掉，档名还得能从 title 里读到
     const shape = LAYOUT_MODES.find((m) => m.value === st.layoutMode) ?? LAYOUT_MODES[0]!;
-    shapeLabel.textContent = shape.name;
+    setText(shapeLabel, shape.name);
     shapeBtn.title = `整理排版的方式：${shape.name} —— ${shape.hint}`;
-    undoBtn.disabled = undoStack.length === 0;
-    redoBtn.disabled = redoStack.length === 0;
-    mobileUndoBtn.disabled = undoBtn.disabled;
-    mobileRedoBtn.disabled = redoBtn.disabled;
+    setDisabled(undoBtn, undoStack.length === 0);
+    setDisabled(redoBtn, redoStack.length === 0);
+    setDisabled(mobileUndoBtn, undoStack.length === 0);
+    setDisabled(mobileRedoBtn, redoStack.length === 0);
     paintSaveState();
     // 中间那颗 FAB 是「就地新建」：导图态加节点，笔记卡库页加卡。
     // 复习时不给加节点，避免把抽背现场改成编辑现场（笔记态仍可新建，背到一半想记下来是常事）。
     const onNotesHome = !showMap && phoneQuery.matches && st.notesView === "home";
     // 造卡台自己就是创建入口，＋在这页是多余的，整颗收掉
-    mobileAddBtn.style.display = onNotesHome ? "none" : "";
-    mobileAddLabel.textContent = showMap ? "添加" : onNotesHome ? "科目" : "笔记";
+    setDisplay(mobileAddBtn, onNotesHome ? "none" : "");
+    setText(mobileAddLabel, showMap ? "添加" : onNotesHome ? "科目" : "笔记");
     mobileAddBtn.setAttribute(
       "aria-label",
       showMap ? "添加节点" : onNotesHome ? "新建科目" : "新建笔记",
     );
-    mobileAddBtn.disabled = showMap && st.mode === "review";
+    setDisabled(mobileAddBtn, showMap && st.mode === "review");
     // 手机上笔记首页是造卡台，导轨抽屉（学科/章）在笔记页没有用武之地
-    mobileRailBtn.style.display = phoneQuery.matches && !showMap ? "none" : "";
+    setDisplay(mobileRailBtn, phoneQuery.matches && !showMap ? "none" : "");
 
     renderRail();
     renderCrumb();
@@ -2824,37 +2870,40 @@ function boot(): void {
     const subject = st.current.subjectId ? db.subjects[st.current.subjectId] ?? null : null;
     const book = subject ? notebookOf(subject) : null;
     const chapter = chapterNow(db);
-    railFoot.textContent = showMap
-      ? chapter
-        ? `${mapNow(db)?.nodes.length ?? 0} 节点 · ${chapter.subMapOrder.length} 子图`
-        : "还没有章"
-      : book
-        ? `卡库 · ${book.cards.length} 张卡`
-        : `${db.subjectOrder.length} 个科目`;
+    setText(
+      railFoot,
+      showMap
+        ? chapter
+          ? `${mapNow(db)?.nodes.length ?? 0} 节点 · ${chapter.subMapOrder.length} 子图`
+          : "还没有章"
+        : book
+          ? `卡库 · ${book.cards.length} 张卡`
+          : `${db.subjectOrder.length} 个科目`,
+    );
 
-    mapPane.style.display = showMap ? "" : "none";
-    noteView.pane.style.display = showMap ? "none" : "";
-    mapUpBtn.style.display = showMap && st.current.subMapId ? "" : "none";
+    setDisplay(mapPane, showMap ? "" : "none");
+    setDisplay(noteView.pane, showMap ? "none" : "");
+    setDisplay(mapUpBtn, showMap && st.current.subMapId ? "" : "none");
 
     if (showMap) {
       const map = mapNow(db) ?? emptyMapDoc();
       canvas.setData(map, st.collapsed, st.selectedNodeId);
       zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
-      emptyHint.style.display = map.nodes.length === 0 ? "" : "none";
+      setDisplay(emptyHint, map.nodes.length === 0 ? "" : "none");
 
       if (st.mode === "review" && mask.active) {
         const centerId = findCenterId(map);
         canvas.setMask(computeMaskMap(mask, map, centerId));
         const p = maskProgress(mask, map, centerId);
-        maskInfo.textContent = `已揭示 ${p.revealed} / ${p.total}`;
-        maskToolbar.style.display = "";
+        setText(maskInfo, `已揭示 ${p.revealed} / ${p.total}`);
+        setDisplay(maskToolbar, "");
       } else {
         canvas.setMask(null);
-        maskInfo.textContent = "";
-        maskToolbar.style.display = "none";
+        setText(maskInfo, "");
+        setDisplay(maskToolbar, "none");
       }
     } else {
-      maskToolbar.style.display = "none";
+      setDisplay(maskToolbar, "none");
     }
 
     noteView.setSubjects(
@@ -3361,27 +3410,49 @@ function boot(): void {
     );
   }
 
-  const fitWhenReady = (delay: number): void => {
+  /**
+   * 开场「适应画布」：首帧一次 + 等尺寸稳定后最多再补一次
+   *
+   * 原先排了三趟：0ms、120ms、以及 document.fonts.ready 之后各一趟。每趟 resize()/fit()
+   * 都要读 wrap.clientWidth/clientHeight（强制布局）再把整张图重算一遍；而项目字体全是
+   * 系统字体（styles/main.css 里没有 @font-face），fonts.ready 那趟基本是白做。
+   *
+   * 现在：0ms 那趟留着（首帧就得是居中的，删了会先闪一下未适配的画面），
+   * 之后的「补量」只跑一次 —— 120ms 与 fonts.ready 谁先到谁执行，另一次看到 done 直接跳过。
+   * viewTouched 守卫原样保留（用户已经拖过图就不再抢视野）。
+   */
+  let refitDone = false;
+  /** 尺寸稳定后的补量：只跑一次，且用户动过视野就不抢 */
+  const refitOnce = (): void => {
+    if (refitDone || viewTouched) return;
+    refitDone = true;
+    canvas.resize();
+    canvas.fit();
+    // 缩放标签的副作用不能因为合并弄丢：fit 会改 zoom，标签得跟着走
+    zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
+  };
+
+  /** 首帧适配：不等尺寸稳定，保证第一眼看到的是整图而不是左上角 */
+  const fitFirstPaint = (): void => {
     requestAnimationFrame(() => {
       setTimeout(() => {
         if (viewTouched) return;
         canvas.resize();
         canvas.fit();
         zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
-      }, delay);
+      }, 0);
     });
   };
 
-  fitWhenReady(0);
-  fitWhenReady(120);
+  fitFirstPaint();
+  // 等卡片真量得出尺寸的补量，只排一次
+  requestAnimationFrame(() => {
+    setTimeout(refitOnce, 120);
+  });
 
   if (document.fonts?.ready) {
-    document.fonts.ready.then(() => {
-      if (viewTouched) return;
-      canvas.resize();
-      canvas.fit();
-      zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
-    });
+    // 与 120ms 那趟二选一：字体先就绪就它来补量，慢字体则由 120ms 那趟兜住
+    void document.fonts.ready.then(refitOnce);
   }
 
   // 拖窗口边缘、手机弹出键盘时 resize 每帧连发：合到下一帧一次就够

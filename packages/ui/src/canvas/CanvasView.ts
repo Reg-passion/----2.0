@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 画布视图 —— 思维导图 2.0
  *
  * 纯 DOM 渲染（不用框架）：画布是命令式操作（transform / 绝对定位），
@@ -32,6 +32,8 @@ import {
   clampZoom,
   computeContentBox,
   computeSpace,
+  panShift,
+  pinchShift,
   screenToContent,
   scrollToAnchor,
   scrollToCenter,
@@ -40,6 +42,7 @@ import {
   DEFAULT_SPACE_W,
   type CanvasSpace,
   type ContentBox,
+  type PinchBase,
   type Viewport,
 } from "./zoom.ts";
 
@@ -174,6 +177,32 @@ interface TouchState {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/**
+ * 捏合手势冻结下来的基准
+ *
+ * ★ 手势里滚动位置、space 偏移、wrap 屏幕矩形都不再读：
+ *   旧路径每帧写一次 canvas 的负 margin、再写一次 scrollLeft，下一帧又把 scrollLeft
+ *   读回来 —— 一帧两次强制同步布局，卡片越多越卡。
+ *   这里按下两指时取一次，手势里只剩算术。
+ */
+interface PinchFreeze {
+  /** 有符号滚动位置（负值部分由负 margin 补偿） */
+  left: number;
+  top: number;
+  /** 当时的空间偏移（手势里 space 冻结） */
+  offsetX: number;
+  offsetY: number;
+  /** wrap 的屏幕矩形：手势里窗口不动，缓存住省掉每帧 getBoundingClientRect */
+  rectLeft: number;
+  rectTop: number;
+  /** 起点两指中点底下的内容点：整个手势期间它跟着手指走 */
+  focusX: number;
+  focusY: number;
+  /** 起始指距与缩放 */
+  d0: number;
+  z0: number;
+}
+
 /** 一条连线对应的 DOM（拖动节点时按 from/to 更新，避免按序号错位） */
 interface LinkEls {
   from: string;
@@ -305,20 +334,37 @@ export class CanvasView {
     moved: boolean;
   } | null = null;
 
-  /** 空白处拖动平移（理想滚动位置，负值由负 margin 补偿） */
+  /**
+   * 空白处拖动平移
+   *
+   * ★ 手势里不写滚动位置：旧实现每帧写 canvas 的负 margin 再写 scrollLeft，
+   *   合成器每帧都要重算滚动范围、整棵 canvas 子树重排，滚动位置还得读回来比较
+   *   —— 手机上这就是「拖动跟手发涩」的主因。
+   *   现在按下时只记一次滚动位置（baseLeft/baseTop），中途只改三层的 transform，
+   *   收手时由 #endPan → #foldPinchShift 一次折回真实滚动（与捏合同一套账）。
+   */
   #pan: {
     startX: number;
     startY: number;
-    idealX: number;
-    idealY: number;
+    /** 按下时的有符号滚动位置 */
+    baseLeft: number;
+    baseTop: number;
   } | null = null;
 
   /** 触摸手势：鼠标事件在触屏上会被 preventDefault 压掉，这套状态只服务手指 */
   #touch: TouchState | null = null;
-  #pinch: { d0: number; z0: number } | null = null;
+  /** 双指捏合进行中（指距/缩放的起点在 #pinchFreeze 里，这里只是个开关） */
+  #pinch = false;
   /** 捏合也合帧：touchmove 可能比屏幕帧还密，只留最后一组指距/中点，一帧缩放一次 */
   #pinchSample: { d: number; x: number; y: number } | null = null;
   #pinchFrame: number | null = null;
+  /**
+   * 捏合认定的两根手指（touch.identifier）
+   *
+   * ★ 指距和中点只对「按下时那两根」有意义：三指里抬起一根再继续捏，剩下两根和
+   *   旧 d0 对不上，下一帧按错指距算出来的倍率会让整屏瞬移。换指就重取基准。
+   */
+  #pinchIds: [number, number] | null = null;
   /** 上一次轻点：双击判定用（手机没有 dblclick，自己算） */
   #lastTap: {
     t: number;
@@ -363,11 +409,51 @@ export class CanvasView {
    * 捏合进行中：画布尺寸与 space 冻结
    *
    * ★ 每帧改画布尺寸，浏览器就要重排滚动内容、把整张网格背景重新栅格——
-   *   手机上这就是缩放卡顿的大头。手势期间只改三层的 transform 和滚动位置，
-   *   停手（#settleZoom）后再把尺寸、网格和空间一次性落到位。
+   *   手机上这就是缩放卡顿的大头。手势期间只改三层的 transform，
+   *   停手（#settleZoom）后再把尺寸、网格和空间一次性落到位，滚动位置也在那时一次折回。
    *   手机视口窄，space 的宽高在 0.2~1.5 全程不变，冻结不会带来画面偏移。
    */
   #smoothZoom = false;
+
+  /**
+   * 捏合手势冻结下来的基准
+   *
+   * ★ 手势里滚动位置、space 偏移、wrap 屏幕矩形都不再读：
+   *   旧路径每帧写一次 canvas 的负 margin、再写一次 scrollLeft，下一帧又把 scrollLeft
+   *   读回来 —— 一帧两次强制同步布局，卡片越多越卡（65 张卡实测就是持续掉帧）。
+   *   现在只在按下两指时取一次（读滚动位置），手势里只剩算术；收手时写一次。
+   */
+  #pinchFreeze: PinchFreeze | null = null;
+
+  /**
+   * 捏合期间叠加在内容层 transform 最外层的屏幕位移
+   *
+   * ★ 焦点补偿不写进滚动位置（那要整棵 canvas 子树重排），而折进 transform：
+   *   纯合成器动画，一帧只写三行 style。收手时 #settleZoom 把它折回真实滚动。
+   */
+  #pinchShift: { x: number; y: number } = { x: 0, y: 0 };
+
+  /** 上次写进 background-position 的整数位移：取整后没变就不重复写（省一次整屏背景重绘） */
+  #gridShift: { x: number; y: number } = { x: 0, y: 0 };
+  /** 上次报给外部的缩放百分比：捏合里整数百分比没变就不必去写那个标签 */
+  #zoomPercent = -1;
+
+  /**
+   * 有符号滚动位置的镜像（= 最后一次 #applyScroll 收到的 left/top 原值）
+   *
+   * ★ #applyScroll 每帧都要落一次滚动位置，写之前若读 wrap.scrollLeft 来比较，
+   *   就和上一行刚写的 marginLeft 撞在一起（读一次布局属性就把前面所有样式写入
+   *   提前结算）—— 单指平移、拖卡、缩放收尾每帧都走这条路径，手机上就是持续掉帧。
+   *   这里记住自己写进去的值，比较只在数字之间做，热路径一次布局都不读。
+   * ★ 硬约束：镜像必须始终等于「真实滚动位置 − 负 margin」，否则 #idealScroll 算出的
+   *   内容坐标整体偏掉。真实值会被外力改掉：用户直接拖滚动条 / 原生触摸滚动、浏览器把
+   *   越界写入夹到边界、画布尺寸缩小后滚动范围缩水。前者由 wrap 的 scroll 事件同步回来，
+   *   后两者由 #applySpace 末尾与写入后下一帧的校准兜住（见 #syncScrollFromDom）。
+   */
+  #scrollLeft = 0;
+  #scrollTop = 0;
+  /** 滚动镜像的合帧校准已排进下一帧（同一帧写多少次都只排一次读回） */
+  #scrollSyncFrame: number | null = null;
 
   constructor(opts: CanvasOptions) {
     this.#callbacks = opts.callbacks ?? {};
@@ -756,15 +842,26 @@ export class CanvasView {
 
   /** 重新测量并渲染（容器尺寸变化后调用） */
   resize(): void {
+    // 手势中途视口变了（软键盘、横竖屏、折叠屏）：位移基准（视口/画布矩形）已经过期，
+    // 先把位移折成真实滚动，再按新视口重算。
+    this.#foldPinchShift();
     // ★ 手机软键盘弹出/收起走的就是 window.resize。这里若结束编辑，刚双击出来的空卡
     //   会被当成「空内容取消」连编辑框一起删掉，焦点随之丢失、键盘也收回去。
     //   编辑中只重算空间并盯住正在编辑的卡片：卡片尺寸由内容层宽高决定，不受视口尺寸影响。
-    if (!this.#edit) {
-      this.render();
+    if (this.#edit) {
+      this.#applySpace();
+      this.#recenterEditing();
       return;
     }
+    // ★ 没有编辑时也不整层重建：卡片尺寸来自内容层宽度（缩放是 #layerTransform 上的
+    //   scale，不参与 offsetWidth），视口只影响可见区域和滚动范围，不影响任何一张卡的排版。
+    //   原实现这里直接 render()，而手机上每弹一次软键盘就撞一次 window.resize —— 折掉整个
+    //   节点层（100 卡 = 重建 100 个元素 + 每卡 2~8 个闭包 + 全量 RO 重挂 + 全部 SVG 路径重写）
+    //   只为挪一下滚动位置。现在重算空间、把视口中心钉回原处就够了。
+    //   真要重排的情况（换字号、改宽度）本来就由 #sizeWatch 盯着每张卡，不必靠这里兜。
+    const anchor = this.#viewportAnchor();
     this.#applySpace();
-    this.#recenterEditing();
+    this.#restoreAnchor(anchor);
   }
 
   /** 键盘改变可视高度后，把「卡片 + 手机操作行」整体摆回视野中央 */
@@ -915,6 +1012,9 @@ export class CanvasView {
   // ─────────────────────────── 渲染 ───────────────────────────
 
   render(): void {
+    // 手势中途撞上重绘（自动保存、撤销、选中变化）：先把手指留下的位移折成真实滚动，
+    // 否则下面的重排会把位移叠在旧滚动上，画面跳一下。
+    this.#foldPinchShift();
     // 重算空间会改变内容层原点；先把视口中心对应的内容点记下来，
     // 重排后再钉回原处，拖卡/折叠/改字时视图才不会整体跳一下。
     const anchor = this.#viewportAnchor();
@@ -948,13 +1048,16 @@ export class CanvasView {
 
   #restoreAnchor(anchor: { x: number; y: number; w: number; h: number } | null): void {
     if (!anchor) return;
+    // 捏合位移还挂在 transform 上时，屏幕位置比滚动位置多了一层 translate：
+    // 目标点要把它扣掉，否则写完滚动画面整体偏一个位移（手势外正常路径位移恒为 0）
+    const { x: shiftX, y: shiftY } = this.#pinchShift;
     const pos = scrollToAnchor(
       anchor.x,
       anchor.y,
       this.#space,
       this.#zoom,
-      anchor.w / 2,
-      anchor.h / 2,
+      anchor.w / 2 - shiftX,
+      anchor.h / 2 - shiftY,
     );
     this.#applyScroll(pos.left, pos.top);
   }
@@ -1278,6 +1381,25 @@ export class CanvasView {
     this.linkLayer.style.setProperty("--z-inv", String(1 / z));
   }
 
+  /**
+   * 网格背景跟着平移位移走
+   *
+   * ★ 平移时内容层整体挂 transform 移动，网格却还钉在原地：两者不同步会明显「打滑」。
+   *   所以每帧把位移反向写进 background-position —— 这是重绘（不是重排），
+   *   只画一块背景，比旧实现每帧重排整棵 canvas 子树便宜得多。
+   *   收手落定时由 #applySpace → #applyZoomPaint 覆盖回 0 0。
+   *
+   * ★ 位移按 1px 取整再写：背景是整块重新栅格的，写小数等于每帧都让浏览器多做一次
+   *   亚像素合成，肉眼看不出差别（网格本来就 32px 一格）。省下的是每帧一次全屏重绘。
+   */
+  #applyGridShift(): void {
+    const x = Math.round(this.#pinchShift.x);
+    const y = Math.round(this.#pinchShift.y);
+    if (x === this.#gridShift.x && y === this.#gridShift.y) return;
+    this.#gridShift = { x, y };
+    this.canvas.style.backgroundPosition = `${x}px ${y}px, ${x}px ${y}px`;
+  }
+
   #beginZoomGesture(): void {
     this.#zooming = true;
     this.canvas.classList.add("zooming");
@@ -1296,6 +1418,37 @@ export class CanvasView {
     }, 160);
   }
 
+  /**
+   * 把捏合期间的临时位移折回真实滚动位置
+   *
+   * 手势里位移只挂在 transform 上，滚动位置还是手势开始时的旧值。任何手势外的路径
+   * （重绘、resize、滚轮、按钮缩放）只要在位移非零时进来，都必须先折一次：
+   * 否则那份位移会叠在旧滚动上，眼睛看到画面跳一下。
+   * 折的顺序是「先按屏幕上现在看到的取中心内容点 → 清位移 → 写回尺寸与滚动」，
+   * 收手落地也走这一条，别两处各写一份。
+   */
+  #foldPinchShift(): void {
+    const { x: shiftX, y: shiftY } = this.#pinchShift;
+    // ★ 位移恰好为 0 且没有冻结基准：这一笔什么都没动（轻点一下、按了没拖），
+    //   连 #applySpace 都不必跑 —— 它要量包围盒、写宽高、重算层原点，是收手路径上最贵的一步。
+    //   有基准（手势中途被重绘落地）时仍然要走，尺寸和 space 还等着补。
+    if (this.#pinchFreeze === null && shiftX === 0 && shiftY === 0) return;
+    // 空图上没有卡片可锚，但位移同样要折掉：退到不依赖节点的中心锚点
+    const anchor = this.#viewportAnchor() ?? this.#centerAnchor();
+    this.#pinchShift = { x: 0, y: 0 };
+    this.#pinchFreeze = null;
+    // 位移已清零：网格背景立刻回到原位，别等 #applySpace 的尺寸去重把它跳过
+    this.#resetGridShift();
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
+  }
+
+  /** 网格背景回到原位，并把去重缓存一起清掉（否则下一轮取整到 0 会被误判成「没变」） */
+  #resetGridShift(): void {
+    this.#gridShift = { x: 0, y: 0 };
+    this.canvas.style.backgroundPosition = "";
+  }
+
   /** 手势落地：把捏合期间省掉的画布尺寸、空间和网格补偿一次性补上 */
   #settleZoom(): void {
     if (this.#zoomSettleTimer !== null) {
@@ -1306,26 +1459,36 @@ export class CanvasView {
     this.canvas.classList.remove("zooming");
     if (this.#smoothZoom) {
       this.#smoothZoom = false;
-      // 画布尺寸变了，滚动范围跟着变：先记下视口中心的内容点，落完再钉回原处
-      const anchor = this.#viewportAnchor();
-      this.#applySpace();
-      this.#restoreAnchor(anchor);
+      this.#foldPinchShift();
       return;
     }
     this.#applyZoomPaint();
   }
 
   /**
+   * 内容层的变换：手势位移 + 空间偏移 + 缩放
+   *
+   * 手势里和落地上共用这一套公式，别两处各写一份，否则收手会跳一帧。
+   * 最外层的 translate 是捏合期间的临时位移（屏幕像素，不参与缩放）；
+   * 没有位移时返回的字符串和旧版逐字一致，才不破坏下面按 `!==` 跳过的去重。
+   */
+  #layerTransform(z = this.#zoom): string {
+    const { offsetX, offsetY } = this.#space;
+    const { x: originX, y: originY } = this.#layerOrigin;
+    const base = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
+    const { x: shiftX, y: shiftY } = this.#pinchShift;
+    if (shiftX === 0 && shiftY === 0) return base;
+    return `translate(${shiftX}px, ${shiftY}px) ${base}`;
+  }
+
+  /**
    * 捏合期间的轻量落帧
    *
-   * 只改三层的 transform：space、画布尺寸都不动，浏览器不重排、不重栅格背景。
+   * 只改三层的 transform：space、画布尺寸、滚动位置都不动，浏览器不重排、不重栅格背景。
    * 层原点在手势里不会变（内容没动），所以和 #applySpace 用同一套变换公式。
    */
   #applyZoomTransform(): void {
-    const z = this.#zoom;
-    const { offsetX, offsetY } = this.#space;
-    const { x: originX, y: originY } = this.#layerOrigin;
-    const transform = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
+    const transform = this.#layerTransform();
     if (this.nodeLayer.style.transform === transform) return;
     this.nodeLayer.style.transform = transform;
     this.linkLayer.style.transform = transform;
@@ -1341,10 +1504,14 @@ export class CanvasView {
     const { width, height, offsetX, offsetY } = this.#space;
     const z = this.#zoom;
 
-    this.canvas.style.width = `${width * z}px`;
-    this.canvas.style.height = `${height * z}px`;
+    // ★ 尺寸先比字符串再写：写 canvas 宽高会让整张网格背景重新栅格、滚动内容重排，
+    //   而缩放没变时这里的值一模一样（每次落库/拖卡都要走 #applySpace）。
+    const cssW = `${width * z}px`;
+    const cssH = `${height * z}px`;
+    if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
+    if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
     // 网格与线宽会触发重绘：手势期间先不动，由 #scheduleZoomSettle 停手后补上。
-    if (!this.#zooming) this.#applyZoomPaint();
+    if (!this.#zooming && !this.#pan) this.#applyZoomPaint();
 
     // ★ 三张内容层只包住内容本身，不再按「视口 / 最小缩放」铺一张几千像素的包络：
     //   合成层越大，缩放换倍率时要重栅格的范围越大；栅格稍慢，合成器就会把
@@ -1382,7 +1549,7 @@ export class CanvasView {
       }
     }
 
-    const transform = `translate(${(offsetX + originX) * z - originX}px, ${(offsetY + originY) * z - originY}px) scale(${z})`;
+    const transform = this.#layerTransform(z);
 
     for (const layer of [this.linkLayer, this.labelLayer]) {
       if (layer.style.left !== `${originX}px`) layer.style.left = `${originX}px`;
@@ -1405,6 +1572,11 @@ export class CanvasView {
     if (this.nodeLayer.style.width !== `${envW}px`) this.nodeLayer.style.width = `${envW}px`;
     if (this.nodeLayer.style.height !== `${envH}px`) this.nodeLayer.style.height = `${envH}px`;
     if (this.nodeLayer.style.transform !== transform) this.nodeLayer.style.transform = transform;
+
+    // 尺寸变了滚动范围就变，浏览器可能把真实滚动位置夹小（内容缩到比视口还窄时直接归零）。
+    // 这里校准一次镜像，否则 #idealScroll 还按旧的大滚动值算内容坐标，点击会落偏。
+    // 只在重绘、缩放收尾、编辑框收起这类低频路径上读一次，不进每帧热路径。
+    this.#syncScrollFromDom();
   }
 
   /**
@@ -1445,11 +1617,48 @@ export class CanvasView {
     const mt = `${Math.max(0, -top)}px`;
     if (this.canvas.style.marginLeft !== ml) this.canvas.style.marginLeft = ml;
     if (this.canvas.style.marginTop !== mt) this.canvas.style.marginTop = mt;
-    // 捏合时滚动位置每帧都在变，写同样的值也白搭一次重算
-    const l = Math.max(0, left);
-    const t = Math.max(0, top);
-    if (this.wrap.scrollLeft !== l) this.wrap.scrollLeft = l;
-    if (this.wrap.scrollTop !== t) this.wrap.scrollTop = t;
+    // 捏合时滚动位置每帧都在变，写同样的值也白搭一次重算。
+    // 比较只用镜像，写的时候不再读回 wrap.scrollLeft：读一次就会把上面刚写的 margin
+    // 立刻结算成布局，一帧一次强制同步布局（原实现就卡在这里，单指平移/拖卡/缩放收尾
+    // 每帧都走这条路径）。写同样的值浏览器本来就忽略，省下这一次读才是重点。
+    // 写完排一次下一帧校准，兜住「写入被夹到边界、值没变所以不发 scroll 事件」的漂移。
+    if (this.#scrollLeft !== left) {
+      this.#scrollLeft = left;
+      this.wrap.scrollLeft = Math.max(0, left);
+      this.#scheduleScrollSync();
+    }
+    if (this.#scrollTop !== top) {
+      this.#scrollTop = top;
+      this.wrap.scrollTop = Math.max(0, top);
+      this.#scheduleScrollSync();
+    }
+  }
+
+  /**
+   * 用真实滚动位置校准镜像（读一次布局属性）
+   *
+   * ★ 只在低频路径调用：scroll 事件、#applySpace 末尾、写入后下一帧。
+   *   热路径（每帧 #applyScroll）绝不走这里，否则又把强制同步布局请回来了。
+   *   还原成有符号值：镜像存的是 #applyScroll 收到的 left/top，负值部分在负 margin 里。
+   */
+  #syncScrollFromDom(): void {
+    this.#scrollLeft = this.wrap.scrollLeft - (parseFloat(this.canvas.style.marginLeft) || 0);
+    this.#scrollTop = this.wrap.scrollTop - (parseFloat(this.canvas.style.marginTop) || 0);
+  }
+
+  /**
+   * 排一次下一帧的镜像校准
+   *
+   * ★ 写入被浏览器夹取（越界、内容比视口窄）时真实值可能原地不动，浏览器也就不发
+   *   scroll 事件，镜像会一直以为自己写进去了。rAF 回调时刻本来就要算布局，
+   *   这时候读一次真值不算额外重排；同一帧多次写入只排一次。
+   */
+  #scheduleScrollSync(): void {
+    if (this.#scrollSyncFrame !== null) return;
+    this.#scrollSyncFrame = requestAnimationFrame(() => {
+      this.#scrollSyncFrame = null;
+      this.#syncScrollFromDom();
+    });
   }
 
   #scrollIntoCenter(box: ContentBox | null): void {
@@ -1622,15 +1831,26 @@ export class CanvasView {
 
   #screenToContent(clientX: number, clientY: number): { x: number; y: number } {
     const rect = this.wrap.getBoundingClientRect();
-    return screenToContent(clientX, clientY, rect, this.#idealScroll(), this.#space, this.#zoom);
+    return screenToContent(
+      clientX,
+      clientY,
+      rect,
+      this.#idealScroll(),
+      this.#space,
+      this.#zoom,
+      this.#pinchShift,
+    );
   }
 
-  /** 有符号滚动位置：负值部分由画布的负 margin 补偿 */
+  /**
+   * 有符号滚动位置：负值部分由画布的负 margin 补偿
+   *
+   * ★ 直接返回镜像（存的就是有符号值）：这里被 touchstart / mousedown / 滚轮帧调用，
+   *   原实现读 wrap.scrollLeft 再 parseFloat(style.marginLeft)，一次调用两次强制同步布局。
+   *   镜像靠 scroll 事件与 #applySpace 末尾的校准保持与真实值一致（见 #scrollLeft 注释）。
+   */
   #idealScroll(): { left: number; top: number } {
-    return {
-      left: this.wrap.scrollLeft - (parseFloat(this.canvas.style.marginLeft) || 0),
-      top: this.wrap.scrollTop - (parseFloat(this.canvas.style.marginTop) || 0),
-    };
+    return { left: this.#scrollLeft, top: this.#scrollTop };
   }
 
   /** 围绕锚点缩放；不重建 DOM，内联编辑和悬停状态都不受影响 */
@@ -1638,6 +1858,10 @@ export class CanvasView {
     const z0 = this.#zoom;
     const z = clampZoom(zoom);
     if (Math.abs(z - z0) < 1e-6) return;
+
+    // 手指还按着时又来了滚轮/按钮缩放：先把位移折成真实滚动，
+    // 否则下面按旧滚动算出的焦点是错的（手机双指 + 侧键缩放会撞上）。
+    this.#foldPinchShift();
 
     const vp = this.#viewport();
     if (vp.width <= 0 || vp.height <= 0) {
@@ -1811,10 +2035,21 @@ export class CanvasView {
     this.#nodeEls.get(drag.from)?.classList.remove("link-source");
   }
 
+  /**
+   * 收手：把平移期间的临时位移一次折回真实滚动位置
+   *
+   * 顺序有讲究 —— 先摘掉 .panning（overflow 放开的那个类）与 #pan，
+   * 再走 #foldPinchShift 写回尺寸与滚动：位移非零时任何路径都必须先折，
+   * 所以这里不能自己另写一份「写 margin + 写 scroll」。
+   */
   #endPan(): void {
     if (!this.#pan) return;
     this.#pan = null;
     this.canvas.classList.remove("panning");
+    this.#foldPinchShift();
+    // 折到位后网格回到 0 0：平移期间它被 #applyGridShift 挪过（若尺寸没变，
+    // #applySpace 里的 #applyZoomPaint 会被去重跳过）
+    this.#resetGridShift();
   }
 
   /**
@@ -1932,7 +2167,15 @@ export class CanvasView {
 
   #onTouchStart(e: TouchEvent): void {
     if (e.touches.length >= 2) {
-      this.#beginPinch(e);
+      // 已经捏合中又落下第三根手指：不能重跑 #beginPinch（那会整段落地再取基准），
+      // 只在前两根换了的时候重取基准
+      if (!this.#pinch) {
+        this.#beginPinch(e);
+        return;
+      }
+      const a = e.touches.item(0);
+      const b = e.touches.item(1);
+      if (a && b) this.#rebasePinchIfPairChanged(a, b);
       return;
     }
     if (e.touches.length !== 1) return;
@@ -2095,8 +2338,8 @@ export class CanvasView {
     this.#pan = {
       startX: t.clientX,
       startY: t.clientY,
-      idealX: ideal.left,
-      idealY: ideal.top,
+      baseLeft: ideal.left,
+      baseTop: ideal.top,
     };
     this.canvas.classList.add("panning");
     this.#touch = {
@@ -2130,6 +2373,8 @@ export class CanvasView {
       if (pos) this.#callbacks.onNodeMoved?.(drag.id, pos.x, pos.y);
     }
     this.#drag = null;
+    // ★ 顺序不能反：这一笔若是单指平移，位移还挂在 transform 上、真实滚动还是旧值；
+    //   必须在取捏合基准之前折回滚动（#endPan 内部走 #foldPinchShift），否则基准读的是旧滚动。
     this.#endPan();
     this.#cancelLinkDrag();
 
@@ -2139,24 +2384,117 @@ export class CanvasView {
     // 上一轮缩放还压在 160ms 落地的尾巴里：先落干净，捏合从稳定的 space 开始
     if (this.#zooming) this.#settleZoom();
     this.#pinchSample = null;
-    this.#pinch = {
-      d0: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
-      z0: this.#zoom,
-    };
-    // 冻结画布尺寸与 space，手势里只改变换（见 #smoothZoom 的注释）
+    const d0 = Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY));
+    this.#pinch = true;
+    // 记住认定的是哪两根手指：三指换指时靠它判断基准还对不对
+    this.#pinchIds = [a.identifier, b.identifier];
+    // 冻结画布尺寸、space 和滚动位置，手势里只改三层的 transform（见 #smoothZoom 的注释）
     this.#smoothZoom = true;
+    this.#beginZoomGesture();
+    // 基准按下两指时取一次就够：两个触点已经给出初始指距和中点
+    this.#freezePinch(d0, (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
   }
 
-  /** 捏合最新一组指距 / 中点落地一次 */
-  #applyPinchSample(): void {
-    const st = this.#pinch;
-    const s = this.#pinchSample;
-    if (!st || !s) return;
-    const z = clampZoom((st.z0 * s.d) / st.d0);
-    if (Math.abs(z - this.#zoom) < 1e-6) return;
-    // 双指停住超过 160ms 时收手计时器会先落地；手指再动就回到轻量落帧
+  /**
+   * 取捏合基准（正常手势只取一次；换指、或中途被重绘/resize 落地后再动则重取）
+   *
+   * 这里量一次 DOM：视口尺寸、wrap 屏幕矩形、有符号滚动位置。之后每帧只做算术。
+   * 视口还没量出来（隐藏状态下收到手势）时返回 null，那一帧直接跳过。
+   */
+  #freezePinch(d0: number, midClientX: number, midClientY: number): PinchFreeze | null {
+    const vp = this.#viewport();
+    if (vp.width <= 0 || vp.height <= 0) return null;
+    const rect = this.wrap.getBoundingClientRect();
+    const scroll = this.#idealScroll();
+    const focus = screenToContent(
+      midClientX,
+      midClientY,
+      rect,
+      scroll,
+      this.#space,
+      this.#zoom,
+      this.#pinchShift,
+    );
+    this.#pinchFreeze = {
+      left: scroll.left,
+      top: scroll.top,
+      offsetX: this.#space.offsetX,
+      offsetY: this.#space.offsetY,
+      rectLeft: rect.left,
+      rectTop: rect.top,
+      focusX: focus.x,
+      focusY: focus.y,
+      d0: Math.max(1, d0),
+      z0: this.#zoom,
+    };
+    // 起点位移恒为 0：手指底下就是它对应的内容点，按下这一刻画面不该动
+    this.#pinchShift = { x: 0, y: 0 };
+    // 冻结期间网格不跟着缩放（#applySpace 里的 #applyZoomPaint 被跳过），
+    // 但这里必须清掉平移期间可能留下的 background-position，否则网格会停在错位处
+    this.#resetGridShift();
+    this.#zoomPercent = Math.round(this.#zoom * 100);
+    return this.#pinchFreeze;
+  }
+
+  /**
+   * 认定的这对指头变了（三指抬起一根，或捏合中又落下第三根）就重取基准
+   *
+   * 换指不重取的话，下一帧会用「新两指的指距 : 旧两指的 d0」算倍率，比例可能差好几十倍，
+   * 画面瞬间被推出屏幕。重取之前先把已渲染的位移折进真实滚动，新旧基准在屏幕上看到的
+   * 位置一致，所以重取这一步本身不产生跳动（和手忙脚乱时按下去那一刻一样）。
+   */
+  #rebasePinchIfPairChanged(a: Touch, b: Touch): boolean {
+    const ids = this.#pinchIds;
+    if (ids && ids[0] === a.identifier && ids[1] === b.identifier) return false;
+    // 压在帧里的最后一步先补上，再把手势位移折回真实滚动：折完 DOM 才是自洽的
+    this.#flushPinch();
+    this.#settleZoom();
+    this.#pinchIds = [a.identifier, b.identifier];
+    const midX = (a.clientX + b.clientX) / 2;
+    const midY = (a.clientY + b.clientY) / 2;
+    const d = Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY));
     this.#smoothZoom = true;
-    this.#zoomAt(z, s.x, s.y);
+    this.#beginZoomGesture();
+    this.#freezePinch(d, midX, midY);
+    // 这一组指距就是新基准的起点：下一帧算出的 z 不变，位移也是 0
+    this.#pinchSample = { d, x: midX, y: midY };
+    return true;
+  }
+
+  /**
+   * 捏合最新一组指距 / 中点落地一次
+   *
+   * ★ 这一帧只写三行 transform（合成器动画）：不量 DOM、不写 margin、不写滚动位置、
+   *   不改画布尺寸。焦点跟手由 #pinchShift 表达，收手时一次性折进真实滚动。
+   *   旧实现经 #zoomAt 每帧写「负 margin + scrollLeft」，再在下一帧把 scrollLeft 读回来，
+   *   一帧两次强制同步布局 —— 快速捏合时这就是卡顿的主因。
+   */
+  #applyPinchSample(): void {
+    const s = this.#pinchSample;
+    if (!s || !this.#pinch) return;
+    // 手势中途被落过地（重绘/resize/滚轮进来时先折了位移）：重新进入手势态并重取基准
+    let f = this.#pinchFreeze;
+    if (!f) {
+      this.#beginZoomGesture();
+      f = this.#freezePinch(s.d, s.x, s.y);
+      if (!f) return;
+    }
+    const z = clampZoom((f.z0 * s.d) / f.d0);
+    // 不能因为「z 没变」就早退：两指平行拖动时指距不变、只有中点在动，
+    // 跟手全靠下面的 #pinchShift（旧实现是靠每帧写滚动才跟上的）。
+    this.#smoothZoom = true;
+    this.#zoom = z;
+    this.#pinchShift = pinchShift(f, f.focusX, f.focusY, s.x - f.rectLeft, s.y - f.rectTop, z);
+    this.#applyZoomTransform();
+    // 百分比标签每帧都写就是每帧一次样式重算：整数百分比没变就别去动它
+    const pct = Math.round(z * 100);
+    if (pct !== this.#zoomPercent) {
+      this.#zoomPercent = pct;
+      this.#callbacks.onZoomChange?.(z);
+    }
+    // 手势里不排 160ms 落地：一次完整落地要改画布尺寸、重设网格、写滚动，在捏合中途
+    // 就是几十毫秒的尖峰，而手指停住并不等于收手。收手在 touchend/touchcancel，
+    // 中途进来的 render()/resize()/滚轮都会先 #foldPinchShift()，不会漏账。
   }
 
   /** 收手前把压在帧里的最后一步缩放补上，别丢最后一小段 */
@@ -2177,6 +2515,8 @@ export class CanvasView {
       const a = e.touches.item(0);
       const b = e.touches.item(1);
       if (!a || !b) return;
+      // 换了指头就是新的一对：先重取基准，这一帧不按旧指距算
+      if (this.#rebasePinchIfPairChanged(a, b)) return;
       this.#pinchSample = {
         d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
         x: (a.clientX + b.clientX) / 2,
@@ -2229,12 +2569,17 @@ export class CanvasView {
   #onTouchEnd(e: TouchEvent): void {
     if (this.#pinch) {
       e.preventDefault();
-      if (e.touches.length === 0) {
-        // 最后一帧可能还压在 rAF 里：先补上，再立即落地（不等 160ms 的收手窗口）
-        this.#flushPinch();
-        this.#pinch = null;
-        this.#settleZoom();
+      if (e.touches.length >= 2) {
+        // 三指抬起一根还剩两指：认得出是哪两根就继续捏，换了指对就重取基准
+        const a = e.touches.item(0);
+        const b = e.touches.item(1);
+        if (a && b) this.#rebasePinchIfPairChanged(a, b);
+        return;
       }
+      // 不足两指就是收手：最后一帧可能还压在 rAF 里，先补上，再立即落地（不等 160ms）
+      this.#flushPinch();
+      this.#pinch = false;
+      this.#settleZoom();
       return;
     }
 
@@ -2325,7 +2670,7 @@ export class CanvasView {
     if (st?.kind === "drag") this.#flushPointer(st.clientX, st.clientY);
     this.#touch = null;
     this.#flushPinch();
-    this.#pinch = null;
+    this.#pinch = false;
     if (this.#zooming) this.#settleZoom();
     // 被系统取消的这一笔不是轻点
     this.#lastTap = null;
@@ -2413,8 +2758,8 @@ export class CanvasView {
       this.#pan = {
         startX: e.clientX,
         startY: e.clientY,
-        idealX: ideal.left,
-        idealY: ideal.top,
+        baseLeft: ideal.left,
+        baseTop: ideal.top,
       };
       this.canvas.classList.add("panning");
     });
@@ -2582,6 +2927,17 @@ export class CanvasView {
       this.#cancelChain();
     });
 
+    // 真实滚动位置被外力改掉时同步镜像（#applyScroll 已不再读 DOM 比较，见 #scrollLeft 注释）：
+    // 用户直接拖滚动条、触摸原生滚动、浏览器把越界写入夹到边界都会走到这里。
+    // 只读两个值写回镜像，不回写 DOM、不触发重绘，所以用 passive。
+    this.wrap.addEventListener(
+      "scroll",
+      () => {
+        this.#syncScrollFromDom();
+      },
+      { passive: true },
+    );
+
     // 滚轮 = 围绕光标缩放（与旧版一致，不需要按 Ctrl）
     this.wrap.addEventListener(
       "wheel",
@@ -2708,10 +3064,17 @@ export class CanvasView {
 
   #handlePointer(clientX: number, clientY: number): void {
     if (this.#pan) {
-      this.#applyScroll(
-        this.#pan.idealX - (clientX - this.#pan.startX),
-        this.#pan.idealY - (clientY - this.#pan.startY),
-      );
+      // 单指平移只动三层的 transform：不写 margin、不写 scrollLeft、不读 DOM。
+      // 旧实现每帧写「负 margin + scrollLeft」，canvas 子树重排 + 合成器重算滚动范围，
+      // 卡片一多就持续掉帧；现在一帧只写三行 style，和捏合同一条路。
+      const base = this.#pan;
+      const dx = clientX - base.startX;
+      const dy = clientY - base.startY;
+      // 平移不改缩放，只借用 base 的 left/top：panShift 里 offset/zoom 都用不到
+      const shift: PinchBase = { left: base.baseLeft, top: base.baseTop, offsetX: 0, offsetY: 0 };
+      this.#pinchShift = panShift(shift, dx, dy);
+      this.#applyZoomTransform();
+      this.#applyGridShift();
       return;
     }
     if (this.#linkDrag) {

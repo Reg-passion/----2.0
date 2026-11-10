@@ -7,17 +7,61 @@
  * 2.0 改成：
  *   - 内容数据 DB 和 视图态 ViewState 分开存
  *   - 只能通过 update() 改，且改完自动通知订阅者
- *   - 每次 update 用 structuredClone 隔离，避免「改了 A 顺带影响 B」
+ *   - 默认每次 update 用 structuredClone 隔离，避免「改了 A 顺带影响 B」
+ *   - 形状规整的状态可以走 shallow 模式：只复制第一层，少一次整库克隆
  */
 
 export type Listener<T> = (state: T) => void;
+
+/**
+ * 克隆模式
+ *
+ * - deep（默认）：structuredClone 整份。内容库 DB 必须用它 —— 里面嵌着
+ *   学科 → 章 → 图 → 节点/连线 四层对象图，只有整份克隆才能保证「改草稿不会碰到旧 state」。
+ * - shallow：只复制第一层。适合 ViewState 这种「全是原始值 + 两个一层字典」的状态，
+ *   代价是要按一份规矩来用：recipe 里不能原地改 draft 里的嵌套对象（见 Store.update）。
+ */
+export type CloneMode = "deep" | "shallow";
 
 export interface Store<T> {
   get(): T;
   /** 订阅变化，返回取消订阅函数 */
   subscribe(fn: Listener<T>): () => void;
-  /** 用 recipe 原地修改副本，然后替换 state 并通知 */
+  /**
+   * 用 recipe 原地修改副本，然后替换 state 并通知
+   *
+   * shallow 模式下 draft 与旧 state 共享嵌套对象，想改它们必须换成一个新对象
+   * （`v.collapsed = { ...v.collapsed, [id]: true }`），不能 `delete v.collapsed[id]`。
+   * 会变异的部分自己写个 `clone` 告诉我们怎么复制。
+   */
   update(recipe: (draft: T) => void): void;
+}
+
+export interface StoreOptions<T> {
+  /**
+   * 克隆模式，默认 deep
+   *
+   * 开 shallow 等于把「recipe 只换不改」这条规矩交给调用方守，收益是每次 update
+   * 少一次整份克隆（手机上点一下卡片就是一次 view 更新）。
+   */
+  clone?: CloneMode;
+  /**
+   * shallow 模式下怎么复制嵌套对象，默认 `JSON.parse(JSON.stringify(v))`
+   *
+   * 传进来的东西必须是真的新对象：返回值会被直接写进 draft。
+   */
+  cloneNested?: (value: unknown) => unknown;
+}
+
+function shallowCopy<T extends object>(value: T, cloneNested?: (v: unknown) => unknown): T {
+  const out = { ...(value as Record<string, unknown>) };
+  if (!cloneNested) return out as T;
+  // 只到第一层为止：再深就不是「复制一层」了，那是 deep 模式的活
+  for (const key of Object.keys(out)) {
+    const v = out[key];
+    if (v !== null && typeof v === "object") out[key] = cloneNested(v);
+  }
+  return out as T;
 }
 
 /**
@@ -37,9 +81,11 @@ function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-export function createStore<T extends object>(initial: T): Store<T> {
+export function createStore<T extends object>(initial: T, options: StoreOptions<T> = {}): Store<T> {
   let state = initial;
   const listeners = new Set<Listener<T>>();
+  const shallow = options.clone === "shallow";
+  const cloneNested = options.cloneNested ?? deepClone;
 
   return {
     get: () => state,
@@ -52,7 +98,7 @@ export function createStore<T extends object>(initial: T): Store<T> {
     },
 
     update(recipe) {
-      const draft = deepClone(state);
+      const draft = shallow ? shallowCopy(state, cloneNested) : deepClone(state);
       recipe(draft);
       state = draft;
       for (const fn of listeners) {

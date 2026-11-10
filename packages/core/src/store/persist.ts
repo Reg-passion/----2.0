@@ -121,37 +121,63 @@ export function saveJSONMeasured(storage: StorageLike, key: string, value: unkno
 }
 
 /**
+ * 可以单独标脏的存档键
+ *
+ * 三个键（内容库 / 视图态 / 设置）本来就各写各的，落盘时也只该碰脏的那几个：
+ * 手机上「点一下卡片」只是换选中框，却会顺手把整个内容库 stringify 一遍 + 同步写盘，
+ * 那是这个应用最高频的动作，代价不该由整库来付。
+ */
+export type SaveKey = "db" | "view" | "settings";
+
+/** 「全脏」时要覆盖的键：不传 key 的 schedule() 走这一套（保守档） */
+const ALL_SAVE_KEYS: readonly SaveKey[] = ["db", "view", "settings"];
+
+/**
  * 防抖保存器
  *
  * 页面上的高频操作（拖卡、打字）合并成一次写盘。
  * ★ 原版的教训：写失败要保持「还没落盘」状态并重试，
  *   不能先把 dirty 清掉——那样失败后不再重试，用户直接退出就丢改动。
+ *   按 key 记脏之后这条仍然成立：失败那趟脏的键一个都不清，5s 后整批重试。
  */
 export interface DebouncedSaver {
-  /** 安排一次保存（delay 毫秒内的多次调用合并） */
-  schedule(): void;
-  /** 立刻保存（切后台 / 关页时用） */
+  /**
+   * 安排一次保存（delay 毫秒内的多次调用合并）
+   *
+   * 不传 key = 「全都脏」（保守档，老调用点语义不变）；
+   * 传 key 只把那一个键标脏，落盘时别的键一个字节都不碰。
+   */
+  schedule(key?: SaveKey): void;
+  /** 立刻保存：把当前所有脏的键都写掉（切后台 / 关页 / 撤销重做前用） */
   flush(): void;
-  /** 是否有未落盘的改动 */
-  isDirty(): boolean;
+  /** 是否有未落盘的改动；传 key 就只问那一个键 */
+  isDirty(key?: SaveKey): boolean;
   /** 取消待执行的定时器（测试 / 组件销毁时用） */
   dispose(): void;
 }
 
 export function createDebouncedSaver(
-  save: () => void,
+  /**
+   * 落盘回调：参数是「这一趟要写的键」
+   *
+   * 只写交过来的键，别顺手把另外两个也写了——否则脏标记白记。
+   */
+  save: (dirty: ReadonlySet<SaveKey>) => void,
   delayMs = 400,
   retryDelayMs = 5000,
 ): DebouncedSaver {
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let dirty = false;
+  /** 还没落盘的键；空集 = 干净。用集合而不是布尔，是为了只重写真的变了的那几个键 */
+  const dirty = new Set<SaveKey>();
   let disposed = false;
 
   const doSave = (): void => {
-    if (disposed || !dirty) return;
+    if (disposed || dirty.size === 0) return;
+    // 先拍快照再写：失败时一个键都不清，下一次重试还是这一批（外加期间新脏的）
+    const pending = new Set(dirty);
     try {
-      save();
-      dirty = false;
+      save(pending);
+      for (const key of pending) dirty.delete(key);
     } catch (e) {
       // 保持 dirty，稍后重试
       console.error("[persist] 保存失败，稍后重试：", e);
@@ -161,8 +187,9 @@ export function createDebouncedSaver(
   };
 
   return {
-    schedule() {
-      dirty = true;
+    schedule(key?: SaveKey) {
+      if (key) dirty.add(key);
+      else for (const k of ALL_SAVE_KEYS) dirty.add(k);
       if (timer) clearTimeout(timer);
       timer = setTimeout(doSave, delayMs);
     },
@@ -170,7 +197,7 @@ export function createDebouncedSaver(
       if (timer) clearTimeout(timer);
       doSave();
     },
-    isDirty: () => dirty,
+    isDirty: (key?: SaveKey) => (key ? dirty.has(key) : dirty.size > 0),
     dispose() {
       disposed = true;
       if (timer) clearTimeout(timer);

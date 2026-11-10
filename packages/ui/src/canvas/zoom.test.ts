@@ -6,6 +6,8 @@ import {
   clampZoom,
   computeContentBox,
   computeSpace,
+  panShift,
+  pinchShift,
   screenToContent,
   scrollToAnchor,
   scrollToCenter,
@@ -209,6 +211,106 @@ describe("screenToContent", () => {
     const screenY = (content.y + space.offsetY) * zoom - 80 + 20;
     expect(Math.round(screenX)).toBe(250);
     expect(Math.round(screenY)).toBe(180);
+  });
+});
+
+// ─────────────────────── 捏合期间的焦点跟手 ───────────────────────
+
+describe("pinchShift", () => {
+  // 手机竖屏：视口 390×760，内容 1200×900，起手势缩放 0.6
+  const vp = { width: 390, height: 760 };
+  const space = computeSpace({ minX: 0, minY: 0, maxX: 1200, maxY: 900 }, vp, 0.6);
+  const wrapRect = { left: 0, top: 96 };
+  const z0 = 0.6;
+  const scroll = scrollToCenter(600, 450, space, vp, z0);
+  const midX = 140;
+  const midY = 300;
+  const focus = screenToContent(
+    wrapRect.left + midX,
+    wrapRect.top + midY,
+    wrapRect,
+    scroll,
+    space,
+    z0,
+  );
+  const base = { left: scroll.left, top: scroll.top, offsetX: space.offsetX, offsetY: space.offsetY };
+
+  it("按下那一刻位移为 0（画面不跳）", () => {
+    const s = pinchShift(base, focus.x, focus.y, midX, midY, z0);
+    expect(Math.round(s.x)).toBe(0);
+    expect(Math.round(s.y)).toBe(0);
+  });
+
+  it("换了缩放倍数，起点内容点仍压在中点底下", () => {
+    const z = 1.1;
+    const s = pinchShift(base, focus.x, focus.y, midX, midY, z);
+    const back = screenToContent(
+      wrapRect.left + midX,
+      wrapRect.top + midY,
+      wrapRect,
+      scroll,
+      space,
+      z,
+      s,
+    );
+    expect(Math.round(back.x)).toBe(Math.round(focus.x));
+    expect(Math.round(back.y)).toBe(Math.round(focus.y));
+  });
+
+  it("两指一起平移时内容 1:1 跟手", () => {
+    const s = pinchShift(base, focus.x, focus.y, midX + 37, midY - 21, z0);
+    expect(Math.round(s.x)).toBe(37);
+    expect(Math.round(s.y)).toBe(-21);
+  });
+
+  it("指距不变只挪中点也要有位移（跟手全靠它，别按「缩放进没进」早退）", () => {
+    const s = pinchShift(base, focus.x, focus.y, midX + 1, midY, z0);
+    expect(Math.round(s.x)).toBe(1);
+    expect(Math.round(s.y)).toBe(0);
+  });
+
+  it("屏幕位置 = −滚动 + (内容+偏移)*缩放 + 位移", () => {
+    const z = 0.45;
+    const s = pinchShift(base, focus.x, focus.y, midX, midY, z);
+    const screenX = -base.left + (focus.x + base.offsetX) * z + s.x;
+    const screenY = -base.top + (focus.y + base.offsetY) * z + s.y;
+    expect(Math.round(screenX)).toBe(midX);
+    expect(Math.round(screenY)).toBe(midY);
+  });
+
+  it("缩放倍数一样被夹在 0.2~1.5", () => {
+    const s = pinchShift(base, focus.x, focus.y, midX, midY, 99);
+    const clamped = pinchShift(base, focus.x, focus.y, midX, midY, ZOOM_MAX);
+    expect(s).toEqual(clamped);
+  });
+});
+
+describe("panShift", () => {
+  const base = { left: 420, top: -80, offsetX: 999, offsetY: 999 };
+
+  it("没动就返回按下时的滚动位置（位移 = 真实滚动，屏幕上不跳）", () => {
+    expect(panShift(base, 0, 0)).toEqual({ x: 420, y: -80 });
+  });
+
+  it("内容 1:1 跟手：手指走多少，位移就变多少", () => {
+    expect(panShift(base, 37, -21)).toEqual({ x: 457, y: -101 });
+  });
+
+  it("只借用 left/top，offsetX/offsetY 不参与（平移不改缩放）", () => {
+    const a = panShift({ left: 10, top: 10, offsetX: 0, offsetY: 0 }, 5, 5);
+    expect(a).toEqual({ x: 15, y: 15 });
+    expect(panShift(base, 5, 5)).toEqual({ x: 425, y: -75 });
+  });
+
+  it("跟手量 = 手指位移，与滚动基准无关（折回只是换个地方记同一笔账）", () => {
+    // 屏幕上看到的内容位移 = 位移之差，滚动项在折回时被换掉、位移同时清零，
+    // 所以只要「位移 = base + 手指位移」，折回前后看到的东西就一致。
+    const fromOrigin = panShift({ left: 0, top: 0, offsetX: 999, offsetY: 999 }, 40, -15);
+    const fromScrolled = panShift(base, 40, -15);
+    expect(fromScrolled.x - base.left).toBe(fromOrigin.x);
+    expect(fromScrolled.y - base.top).toBe(fromOrigin.y);
+    expect(fromOrigin).toEqual({ x: 40, y: -15 });
+    expect(fromScrolled).toEqual({ x: 460, y: -95 });
   });
 });
 
