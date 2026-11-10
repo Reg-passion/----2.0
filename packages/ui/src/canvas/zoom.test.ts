@@ -286,31 +286,22 @@ describe("pinchShift", () => {
 });
 
 describe("panShift", () => {
-  const base = { left: 420, top: -80, offsetX: 999, offsetY: 999 };
-
-  it("没动就返回按下时的滚动位置（位移 = 真实滚动，屏幕上不跳）", () => {
-    expect(panShift(base, 0, 0)).toEqual({ x: 420, y: -80 });
+  it("没动就不产生位移（屏幕上不跳）", () => {
+    expect(panShift(0, 0)).toEqual({ x: 0, y: 0 });
   });
 
   it("内容 1:1 跟手：手指走多少，位移就变多少", () => {
-    expect(panShift(base, 37, -21)).toEqual({ x: 457, y: -101 });
+    expect(panShift(37, -21)).toEqual({ x: 37, y: -21 });
+    expect(panShift(-74, -38)).toEqual({ x: -74, y: -38 });
   });
 
-  it("只借用 left/top，offsetX/offsetY 不参与（平移不改缩放）", () => {
-    const a = panShift({ left: 10, top: 10, offsetX: 0, offsetY: 0 }, 5, 5);
-    expect(a).toEqual({ x: 15, y: 15 });
-    expect(panShift(base, 5, 5)).toEqual({ x: 425, y: -75 });
-  });
-
-  it("跟手量 = 手指位移，与滚动基准无关（折回只是换个地方记同一笔账）", () => {
-    // 屏幕上看到的内容位移 = 位移之差，滚动项在折回时被换掉、位移同时清零，
-    // 所以只要「位移 = base + 手指位移」，折回前后看到的东西就一致。
-    const fromOrigin = panShift({ left: 0, top: 0, offsetX: 999, offsetY: 999 }, 40, -15);
-    const fromScrolled = panShift(base, 40, -15);
-    expect(fromScrolled.x - base.left).toBe(fromOrigin.x);
-    expect(fromScrolled.y - base.top).toBe(fromOrigin.y);
-    expect(fromOrigin).toEqual({ x: 40, y: -15 });
-    expect(fromScrolled).toEqual({ x: 460, y: -95 });
+  it("位移不含滚动量：同一手势在不同滚动位置下位移相同", () => {
+    // 屏幕位置 = −left + (内容+偏移)*缩放 + shift，left 在 transform 外面照常生效。
+    // 谁要是把 left 也加进 shift，按下第一帧整屏就跳一个滚动量（实测 683px）。
+    const screen = (left: number, shift: number) => -left + shift;
+    const before = screen(420, panShift(0, 0).x);
+    const after = screen(420, panShift(40, 0).x);
+    expect(after - before).toBe(40);
   });
 });
 

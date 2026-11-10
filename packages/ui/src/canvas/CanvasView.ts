@@ -42,7 +42,6 @@ import {
   DEFAULT_SPACE_W,
   type CanvasSpace,
   type ContentBox,
-  type PinchBase,
   type Viewport,
 } from "./zoom.ts";
 
@@ -340,15 +339,12 @@ export class CanvasView {
    * ★ 手势里不写滚动位置：旧实现每帧写 canvas 的负 margin 再写 scrollLeft，
    *   合成器每帧都要重算滚动范围、整棵 canvas 子树重排，滚动位置还得读回来比较
    *   —— 手机上这就是「拖动跟手发涩」的主因。
-   *   现在按下时只记一次滚动位置（baseLeft/baseTop），中途只改三层的 transform，
+   *   现在按下时只记手指起点，中途只改三层的 transform，
    *   收手时由 #endPan → #foldPinchShift 一次折回真实滚动（与捏合同一套账）。
    */
   #pan: {
     startX: number;
     startY: number;
-    /** 按下时的有符号滚动位置 */
-    baseLeft: number;
-    baseTop: number;
   } | null = null;
 
   /** 触摸手势：鼠标事件在触屏上会被 preventDefault 压掉，这套状态只服务手指 */
@@ -2334,13 +2330,7 @@ export class CanvasView {
     // 空白：单指平移；双击判定放到 touchend
     if (this.#edit) this.#finishEdit("done");
     e.preventDefault();
-    const ideal = this.#idealScroll();
-    this.#pan = {
-      startX: t.clientX,
-      startY: t.clientY,
-      baseLeft: ideal.left,
-      baseTop: ideal.top,
-    };
+    this.#pan = { startX: t.clientX, startY: t.clientY };
     this.canvas.classList.add("panning");
     this.#touch = {
       startX: t.clientX,
@@ -2754,13 +2744,7 @@ export class CanvasView {
 
       if (this.#edit) this.#finishEdit("done");
       e.preventDefault();
-      const ideal = this.#idealScroll();
-      this.#pan = {
-        startX: e.clientX,
-        startY: e.clientY,
-        baseLeft: ideal.left,
-        baseTop: ideal.top,
-      };
+      this.#pan = { startX: e.clientX, startY: e.clientY };
       this.canvas.classList.add("panning");
     });
 
@@ -3070,9 +3054,10 @@ export class CanvasView {
       const base = this.#pan;
       const dx = clientX - base.startX;
       const dy = clientY - base.startY;
-      // 平移不改缩放，只借用 base 的 left/top：panShift 里 offset/zoom 都用不到
-      const shift: PinchBase = { left: base.baseLeft, top: base.baseTop, offsetX: 0, offsetY: 0 };
-      this.#pinchShift = panShift(shift, dx, dy);
+      // 屏幕位置 = −left + (内容 + offset) * z + shift：手势里 left / z / offset 都不动，
+      // 要让内容整体跟手走 (dx, dy)，shift 就是手指位移本身。
+      // ★ 位移里不能再掺当前滚动量：−left 那一项仍在 transform 外面生效，加两遍按下第一帧就整屏跳。
+      this.#pinchShift = panShift(dx, dy);
       this.#applyZoomTransform();
       this.#applyGridShift();
       return;

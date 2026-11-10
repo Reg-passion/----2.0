@@ -568,9 +568,8 @@ function boot(): void {
       selOk !== v.selectedNodeId
     ) {
       viewStore.update((draft) => {
-        draft.current.subjectId = sid;
-        draft.current.chapterId = cid;
-        draft.current.subMapId = fid;
+        // 浅拷贝模式下嵌套对象必须整个换新，不能原地改（见 createStore 的 CloneMode）
+        draft.current = { subjectId: sid, chapterId: cid, subMapId: fid };
         draft.selectedNodeId = selOk;
       });
     }
@@ -2617,8 +2616,7 @@ function boot(): void {
     if (v.current.chapterId === cid && !v.current.subMapId) return;
     switchMap(() => {
       viewStore.update((draft) => {
-        draft.current.chapterId = cid;
-        draft.current.subMapId = null;
+        draft.current = { ...draft.current, chapterId: cid, subMapId: null };
         draft.selectedNodeId = null;
       });
       saver.schedule();

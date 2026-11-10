@@ -252,14 +252,15 @@ export function pinchShift(
  * ★ 旧实现每帧写 canvas 的负 margin 再写 scrollLeft，合成器每帧都要重算
  *   滚动范围、重排整棵 canvas 子树；这里一帧只写三行 transform。
  *
- * 平移不改缩放，所以只借用 base 里的 left/top（有符号滚动位置）：
- *   屏幕位置 = −left + (内容 + offset) * z + shift
- * 要让内容整体跟手走 (dx, dy)，即 shift = (left + dx, top + dy)。
+ * 屏幕位置 = −left + (内容 + offset) * z + shift，手势里 left、z、offset 都不动，
+ * 要让内容整体跟手走 (dx, dy)，shift 就是手指位移本身。
+ * ★ 位移里不能掺入当前滚动量：−left 那一项仍在 transform 外面生效，
+ *   再加一次 left 会让按下第一帧整屏跳一个滚动量。
  *
  * @param dx 手指相对按下点的水平位移（屏幕像素，右为正）
  */
-export function panShift(base: PinchBase, dx: number, dy: number): { x: number; y: number } {
-  return { x: base.left + dx, y: base.top + dy };
+export function panShift(dx: number, dy: number): { x: number; y: number } {
+  return { x: dx, y: dy };
 }
 
 /**
