@@ -1178,12 +1178,22 @@ body[data-pane="note"] .mm-rail-map-only {
      不让它们把滚动范围撑过画布本身 */
   overflow: hidden;
   background-color: var(--canvas);
+  cursor: grab;
+}
+
+/* 网格独立成层：只有「视口 + 一个周期」大，跟手只改 transform。
+   以前是画布自身的背景，每帧写 background-position = 每帧重绘一整屏
+   （安卓 WebView 实测只有 52fps）。周期/尺寸由 JS 按缩放设置。 */
+.mm-grid-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
   background-image:
     radial-gradient(circle, var(--grid-major) 1px, transparent 1.1px),
     radial-gradient(circle, var(--grid) 0.8px, transparent 0.9px);
-  background-size: 128px 128px, 32px 32px;
+  background-size: 120px 120px, 24px 24px;
   background-position: 0 0, 0 0;
-  cursor: grab;
 }
 
 /**
@@ -1193,8 +1203,16 @@ body[data-pane="note"] .mm-rail-map-only {
  * 画布尺寸在平移里冻结，代价只是滚动范围一时被撑大，收手时折回就恢复。
  */
 .mm-canvas.panning {
-  cursor: grabbing;
   overflow: visible;
+}
+
+/* 抓取光标只给有精确指针的设备：触屏上它根本不显示，
+   而 cursor 是可继承属性 —— 在 .panning 上改一次会让整棵 canvas 子树
+   重算样式（实测 261 个元素两次大重算），手势起落各卡一下。 */
+@media (hover: hover) and (pointer: fine) {
+  .mm-canvas.panning {
+    cursor: grabbing;
+  }
 }
 
 /**

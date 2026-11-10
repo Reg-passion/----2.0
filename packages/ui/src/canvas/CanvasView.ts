@@ -7,6 +7,7 @@
  * 结构（与原版一致）：
  *   #canvasWrap         滚动容器
  *     #canvas           逻辑尺寸 = space.width * zoom
+ *       div#gridLayer   网格（视口 + 一个周期大，跟手只改 transform）
  *       svg#linkLayer   连线（与节点层共用一套 content 坐标 + transform）
  *       div#nodeLayer   节点（transform: translate + scale）
  *       svg#labelLayer  标签（同上）
@@ -125,6 +126,9 @@ export interface CanvasOptions {
 /** 卡片最小尺寸（与原版 CSS 一致） */
 const NODE_MIN_W = 46;
 const NODE_MIN_H = 26;
+
+/** 正模：网格相位折回 [0, n)，C 系取模会把负位移留在负数区 */
+const mod = (a: number, n: number): number => ((a % n) + n) % n;
 
 /** 量卡尺寸时的临时层宽：远大于任何卡片坐标，量完由 #applySpace 收回真实包络 */
 const MEASURE_W = 100000;
@@ -267,6 +271,8 @@ export class CanvasView {
   readonly nodeLayer: HTMLElement;
   /** 标签独立成层，压在卡片上面，避免被卡片挡住 */
   readonly labelLayer: SVGSVGElement;
+  /** 网格层：只有「视口 + 一个网格周期」大，跟手只改 transform，不走画布背景重绘 */
+  #gridLayer: HTMLElement;
 
   #callbacks: CanvasCallbacks;
   #space: CanvasSpace;
@@ -429,8 +435,14 @@ export class CanvasView {
    */
   #pinchShift: { x: number; y: number } = { x: 0, y: 0 };
 
-  /** 上次写进 background-position 的整数位移：取整后没变就不重复写（省一次整屏背景重绘） */
-  #gridShift: { x: number; y: number } = { x: 0, y: 0 };
+  /**
+   * 网格周期（屏幕像素）：大格 120 × 缩放，小格 24 × 缩放正好是它的 1/5
+   *
+   * ★ 网格不再是画布自身的背景：每帧写 background-position 就是每帧重绘一整屏，
+   *   安卓 WebView 上实测只有 52fps。现在改由一块「视口 + 一个周期」大的独立图层
+   *   承载，跟手只改 transform（纯合成器动画），周期在缩放落定时由 #paintGrid 更新。
+   */
+  #gridPeriod = 120;
   /** 上次报给外部的缩放百分比：捏合里整数百分比没变就不必去写那个标签 */
   #zoomPercent = -1;
 
@@ -469,7 +481,10 @@ export class CanvasView {
     this.labelLayer = document.createElementNS(SVG_NS, "svg");
     this.labelLayer.setAttribute("class", "mm-label-layer");
 
-    this.canvas.append(this.linkLayer, this.nodeLayer, this.labelLayer);
+    this.#gridLayer = document.createElement("div");
+    this.#gridLayer.className = "mm-grid-layer";
+
+    this.canvas.append(this.#gridLayer, this.linkLayer, this.nodeLayer, this.labelLayer);
     this.wrap.append(this.canvas);
 
     this.#chainHint = document.createElement("div");
@@ -1371,29 +1386,47 @@ export class CanvasView {
   }
 
   /** 网格与线宽只跟最终缩放走，避免手势期间每帧重绘 */
-  #applyZoomPaint(): void {
-    const z = this.#zoom;
-    this.canvas.style.backgroundSize = `${120 * z}px ${120 * z}px, ${24 * z}px ${24 * z}px`;
-    this.linkLayer.style.setProperty("--z-inv", String(1 / z));
+  #applyZoomPaint(vp: Viewport = this.#viewport()): void {
+    this.#paintGrid(vp);
+    this.linkLayer.style.setProperty("--z-inv", String(1 / this.#zoom));
   }
 
   /**
-   * 网格背景跟着平移位移走
+   * 网格整块重铺：周期、尺寸、相位一次到位
    *
-   * ★ 平移时内容层整体挂 transform 移动，网格却还钉在原地：两者不同步会明显「打滑」。
-   *   所以每帧把位移反向写进 background-position —— 这是重绘（不是重排），
-   *   只画一块背景，比旧实现每帧重排整棵 canvas 子树便宜得多。
-   *   收手落定时由 #applySpace → #applyZoomPaint 覆盖回 0 0。
-   *
-   * ★ 位移按 1px 取整再写：背景是整块重新栅格的，写小数等于每帧都让浏览器多做一次
-   *   亚像素合成，肉眼看不出差别（网格本来就 32px 一格）。省下的是每帧一次全屏重绘。
+   * 图层必须比视口多出一个周期：挪动时按周期取模，这块图层总能盖满视口。
+   * 只在低频路径调用（缩放落定、空间重算、resize）；手势里由 #placeGrid 只改 transform。
    */
-  #applyGridShift(): void {
-    const x = Math.round(this.#pinchShift.x);
-    const y = Math.round(this.#pinchShift.y);
-    if (x === this.#gridShift.x && y === this.#gridShift.y) return;
-    this.#gridShift = { x, y };
-    this.canvas.style.backgroundPosition = `${x}px ${y}px, ${x}px ${y}px`;
+  #paintGrid(vp: Viewport): void {
+    const z = this.#zoom;
+    const P = 120 * z;
+    this.#gridPeriod = P;
+    const size = `${120 * z}px ${120 * z}px, ${24 * z}px ${24 * z}px`;
+    if (this.#gridLayer.style.backgroundSize !== size) this.#gridLayer.style.backgroundSize = size;
+    const w = `${vp.width + P}px`;
+    const h = `${vp.height + P}px`;
+    if (this.#gridLayer.style.width !== w) this.#gridLayer.style.width = w;
+    if (this.#gridLayer.style.height !== h) this.#gridLayer.style.height = h;
+    this.#placeGrid();
+  }
+
+  /**
+   * 网格跟手（只写一条 transform）
+   *
+   * ★ 平移/捏合时内容层挂在 transform 上走，网格若钉在原地会明显「打滑」。
+   *   网格钉在内容坐标系上：画布本身随真实滚动一起挪，所以图案相对视口的相位
+   *   只由「手势位移 − 滚动」决定。把图层左上角放在视口左上一个周期以内
+   *   （视口在画布里的位置就是有符号滚动量），再按周期对齐相位，就总能盖满视口。
+   *   全程不读 DOM、不重绘、不重排 —— 每帧只剩一次合成器位移。
+   */
+  #placeGrid(): void {
+    const P = this.#gridPeriod;
+    if (!(P > 0)) return;
+    const { x: shiftX, y: shiftY } = this.#pinchShift;
+    const tx = this.#scrollLeft - P + mod(shiftX - this.#scrollLeft, P);
+    const ty = this.#scrollTop - P + mod(shiftY - this.#scrollTop, P);
+    const t = `translate3d(${tx}px, ${ty}px, 0)`;
+    if (this.#gridLayer.style.transform !== t) this.#gridLayer.style.transform = t;
   }
 
   #beginZoomGesture(): void {
@@ -1433,16 +1466,10 @@ export class CanvasView {
     const anchor = this.#viewportAnchor() ?? this.#centerAnchor();
     this.#pinchShift = { x: 0, y: 0 };
     this.#pinchFreeze = null;
-    // 位移已清零：网格背景立刻回到原位，别等 #applySpace 的尺寸去重把它跳过
-    this.#resetGridShift();
     this.#applySpace();
     this.#restoreAnchor(anchor);
-  }
-
-  /** 网格背景回到原位，并把去重缓存一起清掉（否则下一轮取整到 0 会被误判成「没变」） */
-  #resetGridShift(): void {
-    this.#gridShift = { x: 0, y: 0 };
-    this.canvas.style.backgroundPosition = "";
+    // 落定后滚动位置也换了，把网格的覆盖范围挪回视口（相位不受影响，只是防露边）
+    this.#placeGrid();
   }
 
   /** 手势落地：把捏合期间省掉的画布尺寸、空间和网格补偿一次性补上 */
@@ -1507,7 +1534,7 @@ export class CanvasView {
     if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
     if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
     // 网格与线宽会触发重绘：手势期间先不动，由 #scheduleZoomSettle 停手后补上。
-    if (!this.#zooming && !this.#pan) this.#applyZoomPaint();
+    if (!this.#zooming && !this.#pan) this.#applyZoomPaint(vp);
 
     // ★ 三张内容层只包住内容本身，不再按「视口 / 最小缩放」铺一张几千像素的包络：
     //   合成层越大，缩放换倍率时要重栅格的范围越大；栅格稍慢，合成器就会把
@@ -1628,6 +1655,8 @@ export class CanvasView {
       this.wrap.scrollTop = Math.max(0, top);
       this.#scheduleScrollSync();
     }
+    // 滚动位置变了：网格图层跟着挪回视口范围（只改 transform，不读 DOM）
+    this.#placeGrid();
   }
 
   /**
@@ -1640,6 +1669,8 @@ export class CanvasView {
   #syncScrollFromDom(): void {
     this.#scrollLeft = this.wrap.scrollLeft - (parseFloat(this.canvas.style.marginLeft) || 0);
     this.#scrollTop = this.wrap.scrollTop - (parseFloat(this.canvas.style.marginTop) || 0);
+    // 滚动变了，网格这块「视口 + 周期」的图要跟着挪回视口范围（相位自洽，只管覆盖）
+    this.#placeGrid();
   }
 
   /**
@@ -2043,9 +2074,6 @@ export class CanvasView {
     this.#pan = null;
     this.canvas.classList.remove("panning");
     this.#foldPinchShift();
-    // 折到位后网格回到 0 0：平移期间它被 #applyGridShift 挪过（若尺寸没变，
-    // #applySpace 里的 #applyZoomPaint 会被去重跳过）
-    this.#resetGridShift();
   }
 
   /**
@@ -2419,9 +2447,8 @@ export class CanvasView {
     };
     // 起点位移恒为 0：手指底下就是它对应的内容点，按下这一刻画面不该动
     this.#pinchShift = { x: 0, y: 0 };
-    // 冻结期间网格不跟着缩放（#applySpace 里的 #applyZoomPaint 被跳过），
-    // 但这里必须清掉平移期间可能留下的 background-position，否则网格会停在错位处
-    this.#resetGridShift();
+    // 起点相位也归零（上一笔平移可能留下过位移），网格按当前滚动摆回原位
+    this.#placeGrid();
     this.#zoomPercent = Math.round(this.#zoom * 100);
     return this.#pinchFreeze;
   }
@@ -2476,6 +2503,8 @@ export class CanvasView {
     this.#zoom = z;
     this.#pinchShift = pinchShift(f, f.focusX, f.focusY, s.x - f.rectLeft, s.y - f.rectTop, z);
     this.#applyZoomTransform();
+    // 网格只跟着位移走（周期沿用上一档，手势里不重铺），收手落定时一次补齐
+    this.#placeGrid();
     // 百分比标签每帧都写就是每帧一次样式重算：整数百分比没变就别去动它
     const pct = Math.round(z * 100);
     if (pct !== this.#zoomPercent) {
@@ -3059,7 +3088,7 @@ export class CanvasView {
       // ★ 位移里不能再掺当前滚动量：−left 那一项仍在 transform 外面生效，加两遍按下第一帧就整屏跳。
       this.#pinchShift = panShift(dx, dy);
       this.#applyZoomTransform();
-      this.#applyGridShift();
+      this.#placeGrid();
       return;
     }
     if (this.#linkDrag) {
