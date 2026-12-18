@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 连线几何 —— 贝塞尔曲线
  *
  * 移植自原版脑图台.html 的 linkD / linkEnds / edgePoint。
@@ -76,24 +76,24 @@ export function linkEnds(a: NodeBox, b: NodeBox): { p1: Point; p2: Point } {
  * 父子改成上下排列（纵向那一档）后按这个画法，线会先横着甩出去再绕回来，
  * 所以纵向占主导时把控制点换成上下出入。
  */
+function linkControls(p1: Point, p2: Point): { c1: Point; c2: Point } {
+  if (Math.abs(p2.y - p1.y) > Math.abs(p2.x - p1.x)) {
+    const my = (p1.y + p2.y) / 2;
+    return { c1: { x: p1.x, y: my }, c2: { x: p2.x, y: my } };
+  }
+  const mx = (p1.x + p2.x) / 2;
+  return { c1: { x: mx, y: p1.y }, c2: { x: mx, y: p2.y } };
+}
+
 export function linkPathD(a: NodeBox, b: NodeBox): string {
   const { p1, p2 } = linkEnds(a, b);
   const head = `M${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
   const tail = `${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
-  if (Math.abs(p2.y - p1.y) > Math.abs(p2.x - p1.x)) {
-    const my = (p1.y + p2.y) / 2;
-    return (
-      head +
-      ` C${p1.x.toFixed(1)} ${my.toFixed(1)}` +
-      ` ${p2.x.toFixed(1)} ${my.toFixed(1)}` +
-      ` ${tail}`
-    );
-  }
-  const mx = (p1.x + p2.x) / 2;
+  const { c1, c2 } = linkControls(p1, p2);
   return (
     head +
-    ` C${mx.toFixed(1)} ${p1.y.toFixed(1)}` +
-    ` ${mx.toFixed(1)} ${p2.y.toFixed(1)}` +
+    ` C${c1.x.toFixed(1)} ${c1.y.toFixed(1)}` +
+    ` ${c2.x.toFixed(1)} ${c2.y.toFixed(1)}` +
     ` ${tail}`
   );
 }
@@ -116,6 +116,19 @@ export function linkAngle(p1: Point, p2: Point): number {
   return deg;
 }
 
+/** 曲线中点处的切线方向（按实际控制点算，横排 / 竖排两条分支都对） */
+function linkTangentAngle(a: NodeBox, b: NodeBox): number {
+  const { p1, p2 } = linkEnds(a, b);
+  const { c1, c2 } = linkControls(p1, p2);
+  // B'(0.5) 方向 ∝ (c2-c1)+(p2-p1)
+  const dx = c2.x - c1.x + (p2.x - p1.x);
+  const dy = c2.y - c1.y + (p2.y - p1.y);
+  let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  if (deg > 90) deg -= 180;
+  else if (deg < -90) deg += 180;
+  return deg;
+}
+
 /** 标签与线的间隙（像素） */
 export const LABEL_GAP = 6;
 
@@ -131,8 +144,7 @@ export function labelPlacement(
   labelHeight: number,
 ): { x: number; y: number; angle: number } {
   const m = linkMid(a, b);
-  const { p1, p2 } = linkEnds(a, b);
-  const angle = linkAngle(p1, p2);
+  const angle = linkTangentAngle(a, b);
   const rad = (angle * Math.PI) / 180;
 
   // 线的法线，指向屏幕上方
@@ -148,5 +160,17 @@ export function labelPlacement(
   };
 }
 
-
+/**
+ * 连线的 d：有一端拿不到盒子就返回空串（这根线不画）
+ *
+ * ★ 为什么单独拎一个函数出来：
+ *   旧写法是「拿不到盒子就直接 return」，path 上留着上一帧的 d ——
+ *   那条线会挂在已经不存在的卡片旁边，闪一帧才消失。
+ *   这里把「缺盒子 → 空 d」写进返回值，调用方只能照着写，
+ *   不会再出现「忘了清上一帧的 d」这种漏网。
+ */
+export function linkPathDOrEmpty(a: NodeBox | undefined, b: NodeBox | undefined): string {
+  if (!a || !b) return "";
+  return linkPathD(a, b);
+}
 

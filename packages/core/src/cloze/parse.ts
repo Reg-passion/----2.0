@@ -29,7 +29,7 @@ export type Segment =
 export interface Hole {
   /** 在原文中的起始下标（含左括号） */
   start: number;
-  /** 结束下标（不含右括号） */
+  /** 结束下标（右括号之后的下一位，即 slice(start, end) 取整段括号） */
   end: number;
   /** 括号内的内容；空串 = 空白挖空 */
   answer: string;
@@ -40,14 +40,19 @@ export interface Hole {
 /** 挖空内容的最大长度：超过就当普通括号（避免把整段文字当挖空） */
 const MAX_ANSWER_LEN = 40;
 
-/** 只看「不嵌套」的中文括号对 */
-const HOLE_RX = /（([^（）]*)）/g;
+/** 字面量正则每次在函数内新建，避免模块级 g 正则共享 lastIndex 互相干扰 */
+const HOLE_RX_SOURCE = "（([^（）]*)）";
+
+/** 按 Unicode 码点计长度：emoji 这类代理对算 1 个字，不按 UTF-16 单元算 2 个 */
+function charLength(s: string): number {
+  return [...s].length;
+}
 
 /** 判定括号内容是否「算一个挖空」 */
 function isHoleContent(content: string): boolean {
   // 去掉空白后判断
   const trimmed = content.replace(/[\s\u3000]/g, "");
-  if (trimmed.length > MAX_ANSWER_LEN) return false;
+  if (charLength(trimmed) > MAX_ANSWER_LEN) return false;
   return true;
 }
 
@@ -77,9 +82,9 @@ export function parse(text: string): Segment[] {
   const segments: Segment[] = [];
   let lastIndex = 0;
 
-  HOLE_RX.lastIndex = 0;
+  const rx = new RegExp(HOLE_RX_SOURCE, "g");
   let m: RegExpExecArray | null;
-  while ((m = HOLE_RX.exec(text)) !== null) {
+  while ((m = rx.exec(text)) !== null) {
     const content = m[1] ?? "";
     if (!isHoleContent(content)) continue;
     if (isLineStartNumbering(text, m.index, content)) continue;
@@ -104,9 +109,9 @@ export function parse(text: string): Segment[] {
 /** 提取所有挖空（带位置），用于需要精确知道位置时 */
 export function findHoles(text: string): Hole[] {
   const holes: Hole[] = [];
-  HOLE_RX.lastIndex = 0;
+  const rx = new RegExp(HOLE_RX_SOURCE, "g");
   let m: RegExpExecArray | null;
-  while ((m = HOLE_RX.exec(text)) !== null) {
+  while ((m = rx.exec(text)) !== null) {
     const content = m[1] ?? "";
     if (!isHoleContent(content)) continue;
     if (isLineStartNumbering(text, m.index, content)) continue;
@@ -142,7 +147,7 @@ export function toPlainText(text: string): string {
  * 三处渲染（导出文本、卡库翻卡、背诵浮层）都走这里，别各写一遍。
  */
 export function maskHole(answer: string): string {
-  return "（" + maskBlocks(answer.length) + "）";
+  return "（" + maskBlocks(charLength(answer)) + "）";
 }
 
 /** 遮罩方框：至少 2 格、最多 8 格；关键词和挖空共用这一套口径 */

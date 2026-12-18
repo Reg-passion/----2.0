@@ -5,6 +5,8 @@
  * 这里改成声明式：传一个菜单项数组，自动渲染和定位。
  */
 
+import { pushLayer, removeLayer } from "./layerStack.ts";
+
 export interface MenuItem {
   label: string;
   /** 危险操作（红色） */
@@ -24,14 +26,21 @@ export interface MenuOpenOptions {
 export class ContextMenu {
   #el: HTMLElement | null = null;
   #scrim: HTMLElement | null = null;
+  #opener: HTMLElement | null = null;
+  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
+  #layerId: number | null = null;
 
   /** 在某个屏幕坐标处打开菜单 */
   open(x: number, y: number, items: MenuItem[], opts: MenuOpenOptions = {}): void {
     this.close();
     if (items.length === 0) return;
 
+    this.#opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
     const el = document.createElement("div");
     el.className = opts.sheet ? "mm-context-menu mm-menu-sheet" : "mm-context-menu";
+    el.setAttribute("role", "menu");
+    el.setAttribute("aria-orientation", "vertical");
 
     for (const item of items) {
       if (item.divider) {
@@ -40,12 +49,22 @@ export class ContextMenu {
         el.append(hr);
       }
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "mm-menu-item" + (item.danger ? " danger" : "");
+      btn.setAttribute("role", "menuitem");
       btn.textContent = item.label;
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        this.close();
+        // 关菜单时先不还焦点：动作本身可能开对话框，那边会自己接管焦点
+        const opener = this.#opener;
+        this.close(true);
         item.onClick();
+        // 动作没有接管焦点（焦点掉回 body）时，把焦点还给触发元素 ——
+        // 不还的话，键盘用户点完菜单就「丢」了当前位置
+        const active = document.activeElement;
+        if (opener?.isConnected && (!active || active === document.body)) {
+          opener.focus({ preventScroll: true });
+        }
       });
       el.append(btn);
     }
@@ -75,6 +94,33 @@ export class ContextMenu {
     }
 
     this.#el = el;
+    // 登记进统一浮层栈：菜单盖在别的浮层上面时，Esc 和返回键都先关它
+    this.#layerId = pushLayer(() => this.close());
+
+    const itemEls = el.querySelectorAll<HTMLElement>(".mm-menu-item");
+    const firstItem = itemEls[0];
+    if (firstItem) firstItem.focus({ preventScroll: true });
+    el.addEventListener("keydown", (e) => {
+      const list = Array.from(el.querySelectorAll<HTMLElement>(".mm-menu-item"));
+      if (list.length === 0) return;
+      const idx = list.indexOf(document.activeElement as HTMLElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        list[(idx + 1 + list.length) % list.length]?.focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        list[(idx - 1 + list.length) % list.length]?.focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        list[0]?.focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        list[list.length - 1]?.focus();
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        list[(idx + (e.shiftKey ? -1 : 1) + list.length) % list.length]?.focus();
+      }
+    });
 
     // 点别处关闭
     setTimeout(() => {
@@ -85,7 +131,6 @@ export class ContextMenu {
       window.addEventListener("mousedown", this.#onOutside);
       // 触屏上长按弹出的菜单没有 mousedown 路径，补一条 touchstart
       window.addEventListener("touchstart", this.#onOutside, { passive: true });
-      window.addEventListener("keydown", this.#onEsc);
     }, 0);
   }
 
@@ -94,7 +139,11 @@ export class ContextMenu {
     return this.#el !== null;
   }
 
-  close(): void {
+  close(keepFocus = false): void {
+    if (this.#layerId !== null) {
+      removeLayer(this.#layerId);
+      this.#layerId = null;
+    }
     if (this.#el) {
       this.#el.remove();
       this.#el = null;
@@ -105,7 +154,8 @@ export class ContextMenu {
     }
     window.removeEventListener("mousedown", this.#onOutside);
     window.removeEventListener("touchstart", this.#onOutside);
-    window.removeEventListener("keydown", this.#onEsc);
+    if (!keepFocus && this.#opener?.isConnected) this.#opener.focus({ preventScroll: true });
+    this.#opener = null;
   }
 
   #onOutside = (e: Event): void => {
@@ -114,7 +164,4 @@ export class ContextMenu {
     this.close();
   };
 
-  #onEsc = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") this.close();
-  };
 }

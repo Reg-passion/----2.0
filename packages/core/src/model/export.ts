@@ -7,7 +7,8 @@
  */
 
 import type { DB } from "./db.ts";
-import { collectExportCollapsed, isDBLike, normalizeDB } from "./normalize.ts";
+import { collectExportCollapsed, isDBLike, isFutureVersion, normalizeDB } from "./normalize.ts";
+import { collectAliveNodeIds } from "./traverse.ts";
 
 export interface ContentCounts {
   subjects: number;
@@ -26,6 +27,7 @@ export function countContent(db: DB): ContentCounts {
   for (const subject of Object.values(db.subjects)) {
     chapters += Object.keys(subject.chapters).length;
     for (const note of Object.values(subject.notes)) cards += note.cards.length;
+    if (subject.overview) nodes += subject.overview.nodes.length;
     for (const chapter of Object.values(subject.chapters)) {
       nodes += chapter.map.nodes.length;
       subMaps += Object.keys(chapter.subMaps).length;
@@ -65,16 +67,7 @@ export interface ExportFile extends DB {
 
 /** 缩进 1 空格：备份要能 diff，但 145KB 的图压成一行没法看 */
 export function serializeExport(db: DB, collapsed: Record<string, boolean>): string {
-  const known = new Set<string>();
-  const walk = (nodes: { id: string }[]): void => {
-    for (const n of nodes) known.add(n.id);
-  };
-  for (const subject of Object.values(db.subjects)) {
-    for (const chapter of Object.values(subject.chapters)) {
-      walk(chapter.map.nodes);
-      for (const sub of Object.values(chapter.subMaps)) walk(sub.nodes);
-    }
-  }
+  const known = collectAliveNodeIds(db);
 
   const snapshot: Record<string, true> = {};
   for (const [id, isCollapsed] of Object.entries(collapsed)) {
@@ -146,6 +139,8 @@ export function parsePreImportSnapshot(raw: unknown): PreImportSnapshot | null {
   // 光看「是个对象」不够：{} / [] 会被 normalizeDB 补成空库，
   // 在管理菜单里显示成一份 0 内容的假底，恢复它等于清库
   if (!isDBLike(v.db)) return null;
+  // 更高版本的留底：normalizeDB 会剥字段，撤回它等于把新数据改坏
+  if (isFutureVersion(v.db)) return null;
   const folded = v.collapsed;
   return {
     at: typeof v.at === "number" ? v.at : 0,

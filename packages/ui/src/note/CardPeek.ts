@@ -7,11 +7,13 @@
 
 import type { Card } from "../../../core/src/model/db.ts";
 import { cardType } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles, maskBlocks, maskHole } from "../../../core/src/cloze/parse.ts";
-import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
+import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
+import { countHides, countMarks } from "../../../core/src/cloze/keywords.ts";
 import type { NodeCardsAnchor } from "../canvas/CanvasView.ts";
-
-const PHONE_MEDIA = "(max-width: 760px)";
+import { phoneMedia } from "../ui/media.ts";
+import { focusableIn } from "../ui/a11y.ts";
+import { pushLayer, removeLayer } from "../ui/layerStack.ts";
+import { appendClozeText, appendMarkText } from "./cardMarkup.ts";
 
 export interface CardPeekOptions {
   nodeText: string;
@@ -27,6 +29,10 @@ export class CardPeek {
   #onKey: ((e: KeyboardEvent) => void) | null = null;
   #onOutside: ((e: PointerEvent) => void) | null = null;
   #onResize: (() => void) | null = null;
+  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
+  #layerId: number | null = null;
+  /** 打开前拿着焦点的那颗元素：关掉时把焦点还给它 */
+  #opener: HTMLElement | null = null;
 
   get isOpen(): boolean {
     return this.#root !== null;
@@ -36,11 +42,15 @@ export class CardPeek {
     this.close();
     if (opts.cards.length === 0) return;
 
-    const phone = window.matchMedia(PHONE_MEDIA).matches;
+    const phone = phoneMedia().matches;
     const root = document.createElement("div");
     root.className = "mm-card-peek" + (phone ? " sheet" : "");
     root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
     root.setAttribute("aria-label", "关联的笔记卡");
+    const opener =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.#opener = opener;
 
     // 只挂一张卡时列表没有选择意义，直接进卡面，少点一层
     let current = opts.cards.length === 1 ? 0 : -1;
@@ -48,7 +58,8 @@ export class CardPeek {
     const openAnswers = new Set<string>(opts.review ? [] : opts.cards.map((c) => c.id));
     const kwRevealed = new Set<string>();
     const holesRevealed = new Set<string>();
-    let kwMasked = opts.review;
+    // 关键词遮罩按卡记：翻到下一张卡不该继承上一张的开关
+    const kwMaskedCards = new Set<string>(opts.review ? opts.cards.map((c) => c.id) : []);
 
     const position = (): void => {
       if (phone) return;
@@ -58,7 +69,9 @@ export class CardPeek {
       let left = opts.anchor.right + gap;
       if (left + w > window.innerWidth - gap) left = opts.anchor.left - w - gap;
       left = Math.min(Math.max(gap, left), window.innerWidth - w - gap);
+      // 浮层顶端比徽标顶高 12px；但不能越过窗口顶边，窗口太矮时贴底
       let top = opts.anchor.top - 12;
+      if (top < gap) top = gap;
       if (top + h > window.innerHeight - gap) top = window.innerHeight - h - gap;
       top = Math.max(gap, top);
       root.style.left = `${Math.round(left)}px`;
@@ -68,12 +81,25 @@ export class CardPeek {
     const render = (): void => {
       const body = root.querySelector<HTMLElement>(".mm-card-peek-body");
       const keepScroll = body?.scrollTop ?? 0;
+      const active = document.activeElement;
+      const focusKey =
+        active instanceof HTMLElement && root.contains(active)
+          ? (active.dataset.peekKey ?? "")
+          : "";
       root.replaceChildren(
         ...(current < 0 ? renderList() : renderCard(opts.cards[current]!)),
       );
       const nextBody = root.querySelector<HTMLElement>(".mm-card-peek-body");
       if (nextBody) nextBody.scrollTop = keepScroll;
       position();
+      if (focusKey) {
+        const el = root.querySelector<HTMLElement>(`[data-peek-key="${focusKey}"]`);
+        el?.focus({ preventScroll: true });
+      } else if (document.activeElement === document.body) {
+        // 焦点掉回 body 时放回浮层，Tab 不会从背后开始
+        const items = root.querySelectorAll<HTMLElement>("button:not([disabled])");
+        items[0]?.focus({ preventScroll: true });
+      }
     };
 
     const head = (title: string, withBack: boolean): HTMLElement => {
@@ -84,6 +110,7 @@ export class CardPeek {
         const back = document.createElement("button");
         back.type = "button";
         back.className = "mm-card-peek-icon";
+        back.dataset.peekKey = "back";
         back.textContent = "‹";
         back.title = "返回卡片列表";
         back.setAttribute("aria-label", "返回卡片列表");
@@ -107,6 +134,7 @@ export class CardPeek {
       const close = document.createElement("button");
       close.type = "button";
       close.className = "mm-card-peek-icon";
+      close.dataset.peekKey = "close";
       close.textContent = "✕";
       close.title = "关闭";
       close.setAttribute("aria-label", "关闭");
@@ -127,6 +155,7 @@ export class CardPeek {
         const row = document.createElement("button");
         row.type = "button";
         row.className = "mm-card-peek-row";
+        row.dataset.peekKey = `card:${card.id}`;
 
         const badge = document.createElement("span");
         badge.className = "mm-type-badge " + type;
@@ -166,68 +195,43 @@ export class CardPeek {
       cardId: string,
       masked: boolean,
     ): void => {
-      const marks = findMarks(text);
-      if (marks.length === 0) {
-        parent.append(document.createTextNode(text));
-        return;
-      }
-      let cursor = 0;
-      marks.forEach((m, i) => {
-        if (m.start > cursor) parent.append(document.createTextNode(text.slice(cursor, m.start)));
-        const key = `${cardId}:${i}`;
-        const shown = !masked || kwRevealed.has(key);
-        const span = document.createElement("span");
-        span.className = "mm-kw" + (shown ? "" : " masked");
-        span.textContent = shown ? m.text : maskBlocks(m.text.length);
-        if (masked) {
-          span.classList.add("can-click");
-          span.title = shown ? "点击遮住" : "点击揭示";
-          span.addEventListener("click", () => {
-            if (kwRevealed.has(key)) kwRevealed.delete(key);
-            else kwRevealed.add(key);
-            render();
-          });
-        } else {
-          span.title = "关键词";
-        }
-        parent.append(span);
-        cursor = m.end;
+      appendMarkText(parent, text, {
+        shown: (i) => !masked || kwRevealed.has(`${cardId}:${i}`),
+        interactive: masked,
+        onToggle: (i) => {
+          const key = `${cardId}:${i}`;
+          if (kwRevealed.has(key)) kwRevealed.delete(key);
+          else kwRevealed.add(key);
+          render();
+        },
+        hideShown: (i) => !masked || kwRevealed.has(`${cardId}:h${i}`),
+        onToggleHide: (i) => {
+          const key = `${cardId}:h${i}`;
+          if (kwRevealed.has(key)) kwRevealed.delete(key);
+          else kwRevealed.add(key);
+          render();
+        },
       });
-      if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
     };
 
     const appendCloze = (parent: HTMLElement, text: string, cardId: string): void => {
-      const holes = findHoles(text);
-      if (holes.length === 0) {
-        parent.append(document.createTextNode(text));
-        return;
-      }
-      let cursor = 0;
-      holes.forEach((hole, i) => {
-        if (hole.start > cursor) parent.append(document.createTextNode(text.slice(cursor, hole.start)));
-        const key = `${cardId}:${i}`;
-        const revealed = holesRevealed.has(key);
-        const span = document.createElement("span");
-        span.className =
-          "mm-cloze can-click" + (revealed ? " revealed" : "") + (!hole.answer ? " blank" : "");
-        span.textContent = revealed ? hole.raw : maskHole(hole.answer);
-        span.title = revealed ? "点击遮住" : "点击揭示";
-        span.addEventListener("click", (e) => {
-          e.stopPropagation();
+      appendClozeText(parent, text, {
+        revealed: (i) => holesRevealed.has(`${cardId}:${i}`),
+        interactive: true,
+        onToggle: (i) => {
+          const key = `${cardId}:${i}`;
           if (holesRevealed.has(key)) holesRevealed.delete(key);
           else holesRevealed.add(key);
           render();
-        });
-        parent.append(span);
-        cursor = hole.end;
+        },
       });
-      if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
     };
 
-    const button = (label: string, onClick: () => void): HTMLButtonElement => {
+    const button = (label: string, onClick: () => void, key = label): HTMLButtonElement => {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "mm-btn mm-btn-sm";
+      b.dataset.peekKey = key;
       b.textContent = label;
       b.addEventListener("click", onClick);
       return b;
@@ -255,7 +259,9 @@ export class CardPeek {
       if (type === "basic") {
         const question = document.createElement("div");
         question.className = "mm-card-peek-question";
-        if (card.question.trim()) appendMarks(question, card.question, card.id, false);
+        // 问题里的〖隐藏〗同样跟着「遮住标记」走：遮住时收成 ▢、点一下揭晓
+        if (card.question.trim())
+          appendMarks(question, card.question, card.id, kwMaskedCards.has(card.id));
         else {
           question.textContent = "（未填写问题）";
           question.classList.add("muted");
@@ -272,14 +278,18 @@ export class CardPeek {
             render();
           }),
         );
-        const hasMarks = countMarks(card.answer) > 0;
+        const hasMarks =
+          countMarks(card.answer) + countHides(card.question) + countHides(card.answer) > 0;
         if (open && hasMarks) {
           tools.append(
-            button(kwMasked ? "显示关键词" : "遮住关键词", () => {
-              kwMasked = !kwMasked;
-              kwRevealed.clear();
+            button(kwMaskedCards.has(card.id) ? "显示标记" : "遮住标记", () => {
+              if (kwMaskedCards.has(card.id)) kwMaskedCards.delete(card.id);
+              else kwMaskedCards.add(card.id);
+              for (const key of [...kwRevealed]) {
+                if (key.startsWith(`${card.id}:`)) kwRevealed.delete(key);
+              }
               render();
-            }),
+            }, "kwToggle"),
           );
         }
         body.append(tools);
@@ -291,7 +301,7 @@ export class CardPeek {
             answer.textContent = "（这张卡还没有写答案）";
             answer.classList.add("muted");
           } else {
-            appendMarks(answer, card.answer, card.id, kwMasked);
+            appendMarks(answer, card.answer, card.id, kwMaskedCards.has(card.id));
           }
           body.append(answer);
         }
@@ -318,7 +328,11 @@ export class CardPeek {
           tools.className = "mm-card-peek-tools";
           tools.append(
             button(allOn ? "重新遮住" : "全部揭示", () => {
-              if (allOn) holesRevealed.clear();
+              if (allOn) {
+                for (const key of [...holesRevealed]) {
+                  if (key.startsWith(`${card.id}:`)) holesRevealed.delete(key);
+                }
+              }
               else findHoles(card.answer).forEach((_, i) => holesRevealed.add(`${card.id}:${i}`));
               render();
             }),
@@ -345,19 +359,54 @@ export class CardPeek {
     document.body.append(root);
     this.#root = root;
     render();
+    // 打开就把焦点收进浮层：键盘用户 Tab 的第一站是浮层里的按钮，不是背后的画布
+    const focusFirst = (): void => {
+      const items = root.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])",
+      );
+      const target = items[0];
+      target?.focus({ preventScroll: true });
+    };
+    focusFirst();
+    // 卡片里点遮罩/翻动会整块重建内容，焦点会掉回 body：重建后放回原来的 data-peek-key，
+    // 没有就回到浮层里的第一颗按钮
 
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.close();
+      // Esc 不在这里处理：统一浮层栈（layerStack.ts）收栈顶，
+      // 它按「谁盖在谁上面」的顺序收，和安卓返回键是同一套
+      // 打开时焦点被移进浮层后，别让 Tab 跑到背后的画布/导轨上
+      if (e.key === "Tab") {
+        const items = focusableIn(root);
+        if (items.length === 0) return;
+        const first = items[0]!;
+        const last = items[items.length - 1]!;
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !root.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !root.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     document.addEventListener("keydown", onKey, true);
     this.#onKey = onKey;
+    // 登记进统一浮层栈：Esc 和返回键都靠它决定先关哪一层
+    this.#layerId = pushLayer(() => this.close());
 
     // 徽标上的 pointerdown 会先把这里关掉，随后的 click 再开一次：行为上是「点一下开/关」
+    const scrimEl = this.#scrim;
     const onOutside = (e: PointerEvent): void => {
-      if (!(e.target instanceof Node) || root.contains(e.target)) return;
+      if (
+        !(e.target instanceof Node) ||
+        root.contains(e.target) ||
+        (scrimEl !== null && scrimEl.contains(e.target))
+      ) {
+        return;
+      }
       this.close();
     };
     document.addEventListener("pointerdown", onOutside, true);
@@ -369,6 +418,10 @@ export class CardPeek {
   }
 
   close(): void {
+    if (this.#layerId !== null) {
+      removeLayer(this.#layerId);
+      this.#layerId = null;
+    }
     if (this.#onKey) {
       document.removeEventListener("keydown", this.#onKey, true);
       this.#onKey = null;
@@ -385,5 +438,9 @@ export class CardPeek {
     this.#root = null;
     this.#scrim?.remove();
     this.#scrim = null;
+    // 借来的焦点还回去（见 open 里把这颗浮层当成临时模态收焦点）
+    const opener = this.#opener;
+    this.#opener = null;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
   }
 }

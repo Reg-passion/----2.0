@@ -26,6 +26,16 @@ interface NativeExporter {
 }
 
 /**
+ * 单次导出的大小上限（UTF-16 单元数，和 Java 的 `String.length()` 同一个口径）
+ *
+ * ★ 必须**过桥前**就拒：原生侧的 MAX_EXPORT_CHARS 检查发生在字符串已经
+ *   穿过桥之后，那笔分配早就发生了，拦不住。
+ *   中文/emoji 一个单元最多 3 个 UTF-8 字节 → 400 万单元 ≈ 12MB。
+ *   两边必须同一个数，否则先到先拒的是哪边就说不清了。
+ */
+export const MAX_EXPORT_UNITS = 4 * 1024 * 1024;
+
+/**
  * 注入脚本只提供到 isNativePlatform / toNative 这一层
  *
  * 本项目没把 @capacitor/core 打进 web 资源，所以 window.Capacitor 上**没有** Plugins
@@ -90,6 +100,15 @@ export async function saveTextFile(
 ): Promise<SaveOutcome> {
   const native = nativeExporter();
   if (native) {
+    // 过桥前的唯一一道闸：太重就当场说清楚，别让整串 JSON 挤进桥里
+    if (text.length > MAX_EXPORT_UNITS) {
+      return {
+        ok: false,
+        reason:
+          `内容太大（${text.length} 字符，手机一次最多存 ${MAX_EXPORT_UNITS} 字符）：` +
+          "删掉一些再导，或者先用「复制」把它粘到别的应用里。",
+      };
+    }
     try {
       const res = await native.saveJson({ name, text });
       return { ok: true, where: `手机「${res.dir ?? "下载"}」文件夹`, name: res.name };
@@ -129,6 +148,7 @@ export async function copyText(text: string): Promise<boolean> {
     // 继续退
   }
   try {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("autocapitalize", "off");
@@ -137,12 +157,15 @@ export async function copyText(text: string): Promise<boolean> {
     ta.style.position = "fixed";
     ta.style.top = "-2000px";
     ta.style.opacity = "0";
-    document.body.append(ta);
-    ta.focus();
-    ta.setSelectionRange(0, ta.value.length);
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
+    try {
+      document.body.append(ta);
+      ta.focus();
+      ta.setSelectionRange(0, ta.value.length);
+      return document.execCommand("copy");
+    } finally {
+      ta.remove();
+      if (prev?.isConnected) prev.focus();
+    }
   } catch {
     return false;
   }

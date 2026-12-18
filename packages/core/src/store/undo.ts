@@ -34,3 +34,35 @@ export function trimUndoStack<T>(stack: T[], dbBytes: number): void {
     stack.shift();
   }
 }
+
+/**
+ * 库大小的「新鲜度」
+ *
+ * 库改了，之前量到的整库 JSON 长度就作数了：预算还按老尺寸算，历史栈就会超出堆预算
+ *（一步是一份整库对象图，手机上超预算就是 OOM）。存盘有 400ms 防抖，大改动之后到
+ * 下次存盘之间，量到的还是改之前的尺寸 —— 库已经胀了一倍，预算却放行。
+ * 所以库一改就标一下过期，真要裁剪的时候现量一次。
+ */
+export interface DbSizeState {
+  /** 最近一次量到的整库 JSON 字符数（0 = 还没量过，只按步数封顶） */
+  bytes: number;
+  /** 这个值是不是已经过期（库改过了，还没重新量） */
+  stale: boolean;
+}
+
+/** 库改了：把量到的尺寸标成过期（下次裁剪时现量） */
+export function markDbChanged(state: DbSizeState): void {
+  state.stale = true;
+}
+
+/**
+ * 拿「当前」库大小去算预算：过期就现量一次，没过期就用上次量的
+ *
+ * @param measure 量库大小的办法（整库 stringify 一遍）
+ */
+export function freshDbBytes(state: DbSizeState, measure: () => number): number {
+  if (!state.stale) return state.bytes;
+  state.bytes = measure();
+  state.stale = false;
+  return state.bytes;
+}

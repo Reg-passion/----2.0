@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 数据规范化 normalizeDB
  *
  * 原版在两端各有一份实现（脑图台.html:542 ↔ 手机app/src/data.js:65），
@@ -15,7 +15,7 @@
  *     各认各的第一个父节点，界面上却画着一片实线，看着都能折其实只有一个是真的。
  */
 
-import { isCardType } from "../notes/notes.ts";
+import { isCardType, looksLikeQuestionText } from "../notes/notes.ts";
 import {
   defaultSettings,
   defaultViewState,
@@ -27,6 +27,7 @@ import {
   type DB,
   type MapDoc,
   type Node,
+  type NodeRef,
   type Note,
   type NoteChapter,
   type Settings,
@@ -37,6 +38,37 @@ import {
 import { createTextBlock, splitBlocks } from "../reader/blocks.ts";
 import { sanitizeClozes } from "../reader/cloze.ts";
 import { makeBlockId, makeNoteChapterId } from "./ids.ts";
+import { CardIndex, sameCard } from "./cardIdentity.ts";
+import { collectAliveNodeIds, collectAliveNotes, walkChapterNodes } from "./traverse.ts";
+
+export { sameCard };
+
+/** 一张卡最多挂几条栏目标签（画布上一条栏目就是一组横带，太多等于没有栏目） */
+export const MAX_TAGS_PER_NODE = 6;
+
+/** 一条标签最多几个字（横带左端那行小字，长一点就挤） */
+export const MAX_TAG_LEN = 12;
+
+/**
+ * 把输入框里那一行拆成标签
+ *
+ * 逗号、顿号、分号、空格都算分隔 —— 中文输入法下这几种人都会混着打。
+ * 规则和 normalize 里读文件时的一致，手输和读盘不会变成两个口径。
+ */
+export function splitTags(input: string): string[] {
+  const parts = input
+    .split(/[,，、;；\s]+/)
+    .map((t) => t.trim())
+    .filter((t) => t !== "");
+  const uniq: string[] = [];
+  for (const t of parts) {
+    const cut = t.slice(0, MAX_TAG_LEN);
+    if (!uniq.includes(cut)) uniq.push(cut);
+    if (uniq.length >= MAX_TAGS_PER_NODE) break;
+  }
+  return uniq;
+}
+import { sweepOverviewRefs, type RefIndexCache } from "../graph/overview.ts";
 import {
   isClozeMode,
   isSplitRule,
@@ -91,26 +123,69 @@ function normalizeMap(input: unknown): MapDoc {
     if (seenIds.has(n.id)) continue;
     seenIds.add(n.id);
 
-    const out: Node = {
-      id: n.id as Node["id"],
-      text: toStringValue(n.text),
-      x: toFiniteNumber(n.x),
-      y: toFiniteNumber(n.y),
-    };
+    // 以输入节点为底重建：不认识的字段原样穿过（文件头约定「只补字段、不删字段」），
+    // 认识的字段一律用规范化后的值覆盖 / 剔除非法值
+    const out = { ...(n as Record<string, unknown>) } as unknown as Node;
+    out.id = n.id as Node["id"];
+    out.text = toStringValue(n.text);
+    out.x = toFiniteNumber(n.x);
+    out.y = toFiniteNumber(n.y);
     // 可选字段：有就带上，没有就不加（保持数据干净）
     if (n.raw) out.raw = 1;
+    else delete out.raw;
     if (n.foldable) out.foldable = 1;
+    else delete out.foldable;
+    // 折叠态属于视图态，不进内容库（旧数据上的 isCollapsed 交给 collectLegacyCollapsed 收）
+    delete (out as unknown as Record<string, unknown>).isCollapsed;
     if (n.wide) out.wide = 1;
+    else delete out.wide;
     if (n.bold) out.bold = 1;
+    else delete out.bold;
     if (n.side != null) out.side = toStringValue(n.side);
-    if (n.note != null) out.note = n.note;
+    else delete out.side;
+    // note 是笔记 id：非字符串的（数字、对象…）当没有，别让它混进库里
+    if (typeof n.note === "string" && n.note !== "") out.note = n.note;
+    else delete out.note;
     if (Array.isArray(n.cards)) {
       const ids = n.cards.filter((id): id is string => typeof id === "string" && id !== "");
       const uniq = [...new Set(ids)];
       if (uniq.length > 0) out.cards = uniq as Node["cards"];
-    }
+      else delete out.cards;
+    } else delete out.cards;
     if (n.child != null) out.child = n.child;
+    else delete out.child;
     if (n.kind === "mem" || n.kind === "rec") out.kind = n.kind;
+    else delete out.kind;
+    if (n.axis) out.axis = 1;
+    else delete out.axis;
+    // 栏目标签：去掉空串与首尾空白，同一条栏目只留一次（画布按标签分组连横带）
+    if (Array.isArray(n.tags)) {
+      const uniq = splitTags(
+        n.tags.filter((t): t is string => typeof t === "string").join(","),
+      );
+      if (uniq.length > 0) out.tags = uniq;
+      else delete out.tags;
+    } else delete out.tags;
+    // 跨章引用：两端 id 都得是非空字符串，缺一个就当没写（这张卡退回普通卡）
+    if (n.ref != null && typeof n.ref === "object") {
+      const r = n.ref as Partial<NodeRef>;
+      if (typeof r.chapterId === "string" && r.chapterId !== "" && typeof r.nodeId === "string" && r.nodeId !== "") {
+        out.ref = { chapterId: r.chapterId, nodeId: r.nodeId };
+        if (typeof r.subMapId === "string" && r.subMapId !== "") out.ref.subMapId = r.subMapId;
+        if (typeof r.subjectId === "string" && r.subjectId !== "") out.ref.subjectId = r.subjectId;
+      }
+      else delete out.ref;
+    } else delete out.ref;
+    // 跳转目标同一套规矩：指不全就当没指
+    if (n.goto != null && typeof n.goto === "object") {
+      const g = n.goto as Partial<NodeRef>;
+      if (typeof g.chapterId === "string" && g.chapterId !== "" && typeof g.nodeId === "string" && g.nodeId !== "") {
+        out.goto = { chapterId: g.chapterId, nodeId: g.nodeId };
+        if (typeof g.subMapId === "string" && g.subMapId !== "") out.goto.subMapId = g.subMapId;
+        if (typeof g.subjectId === "string" && g.subjectId !== "") out.goto.subjectId = g.subjectId;
+      }
+      else delete out.goto;
+    } else delete out.goto;
 
     nodes.push(out);
   }
@@ -129,16 +204,25 @@ function normalizeMap(input: unknown): MapDoc {
     if (L.from === L.to) continue;
     // 悬空引用：指向不存在的节点 → 丢弃
     if (!seenIds.has(L.from) || !seenIds.has(L.to)) continue;
-    const link: MapDoc["links"][number] = {
+    // 只补字段、不删字段：先把输入原样带过来，再把认识的字段规范化覆盖
+    // （不认识的新字段 —— 比如以后给连线加的扩展字段 —— 别静默抹掉）
+    const link = {
+      ...(L as Record<string, unknown>),
       from: L.from as Node["id"],
       to: L.to as Node["id"],
-    };
+    } as unknown as MapDoc["links"][number];
     if (typeof L.label === "string") link.label = L.label;
+    else delete link.label;
     if (L.kind === "relation") link.kind = "relation";
     else if (treeParent.has(link.to)) link.kind = "relation";
-    else treeParent.add(link.to);
+    else {
+      // 写了个别的 kind：按「没写」处理（原来就是不写 kind 这个字段）
+      delete link.kind;
+      treeParent.add(link.to);
+    }
     // 只认布尔：缺省才是「按 kind 走默认」，别的值一律当没写
     if (typeof L.dashed === "boolean") link.dashed = L.dashed;
+    else delete link.dashed;
     links.push(link);
   }
 
@@ -176,6 +260,13 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
       answer: typeof raw.answer === "string" ? raw.answer : "",
     };
     if (raw.star) card.star = 1;
+    // 加星前的原位：取消星标要靠它把卡送回去，读档不能丢
+    if (typeof raw.starHome === "number" && Number.isFinite(raw.starHome)) {
+      card.starHome = raw.starHome;
+    }
+    if (typeof raw.starAfter === "string" && raw.starAfter !== "") {
+      card.starAfter = raw.starAfter;
+    }
     if (isCardType(raw.type) && raw.type === "cloze") card.type = "cloze";
     // 归属先原样带过来，normalizeNote 里再对着本章节表清悬空
     if (typeof raw.chapterId === "string" && raw.chapterId !== "") {
@@ -187,18 +278,17 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
   }
 
   // ★ 旧结构迁移：{ text } → { question, answer }
-  //   第一行短且不含句号 → 当问题；其余当答案。
+  //   第一行像问句 → 当问题；其余当答案。
   //   否则整段当答案，问题留空（用户之后补）。
+  //   判定跟快捷成卡 / 粘贴导入共用一个函数（looksLikeQuestionText），
+  //   以前这里是另一份口径（少「分析|论述」、多一个 40 字上限）→ 同一段话两种卡。
   if (typeof raw.text === "string") {
     const text = raw.text;
     if (!text.trim()) return null;
 
     const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
     const first = lines[0] ?? "";
-    const looksLikeQuestion =
-      first.length > 0 &&
-      first.length <= 40 &&
-      /[？?]$|^简述|^为什么|^如何|^怎样|^谈谈|^试述|^说明/.test(first);
+    const looksLikeQuestion = looksLikeQuestionText(first);
 
     const card: Card = looksLikeQuestion
       ? {
@@ -215,32 +305,22 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
   return null;
 }
 
-/**
- * 两张卡内容是不是一字不差 —— 用来区分「真重复」和「id 撞车的两张卡」。
- * id 与章节归属不参与：调用方先按 id 找到候选，再看内容。
- */
-export function sameCard(a: Card, b: Card): boolean {
-  return (
-    a.question === b.question &&
-    a.answer === b.answer &&
-    a.type === b.type &&
-    a.star === b.star
-  );
-}
-
 function normalizeCards(input: unknown, noteKey?: string): Card[] {
   const raw = Array.isArray(input) ? input : [];
   const out: Card[] = [];
-  const byId = new Map<string, Card>();
+  const index = new CardIndex();
 
   raw.forEach((item, i) => {
     const card = normalizeCard(item, i, noteKey);
     if (!card) return;
-    const prev = byId.get(card.id);
+    const prev = index.getById(card.id);
+    // ★ 读档口径：只按 id 去真重复（同一 id + 同一内容），**不**按内容孪生去重 ——
+    //   用户可能故意留两张一样的卡，读档时删掉一张就是静默丢数据。
+    //   内容孪生去重只发生在「合并导入」（merge.ts），那里是用户主动触发的一次性动作。
     if (prev && sameCard(prev, card)) return;
     // id 撞了但内容不同 = 两张不同的卡，重发 id 都留下，别静默丢一张
     if (prev) card.id = makeBlockId();
-    byId.set(card.id, card);
+    index.add(card);
     out.push(card);
   });
 
@@ -289,15 +369,21 @@ function normalizeNote(id: string, input: unknown): Note | null {
     for (const card of cards) delete card.chapterId;
   }
 
-  return {
-    id: id as Note["id"],
-    title: toStringValue(n.title) || "未命名笔记",
-    cards,
-    ...(chapters.length > 0 ? { chapters } : {}),
-    createdAt: typeof n.createdAt === "number" ? n.createdAt : now,
-    updatedAt: typeof n.updatedAt === "number" ? n.updatedAt : now,
-    ...(Array.isArray(n.tags) ? { tags: n.tags.filter((t) => typeof t === "string") } : {}),
-  };
+  // 只补字段、不删字段：输入里不认识的字段原样留着（节点层同口径），
+  // 认识的字段一律用规范化后的值覆盖 / 剔除非法值
+  const out = { ...(n as Record<string, unknown>) } as unknown as Note;
+  out.id = id as Note["id"];
+  out.title = toStringValue(n.title) || "未命名笔记";
+  out.cards = cards;
+  if (chapters.length > 0) out.chapters = chapters;
+  else delete out.chapters;
+  out.createdAt = typeof n.createdAt === "number" && Number.isFinite(n.createdAt) ? n.createdAt : now;
+  out.updatedAt = typeof n.updatedAt === "number" && Number.isFinite(n.updatedAt) ? n.updatedAt : now;
+  if (Array.isArray(n.tags)) out.tags = n.tags.filter((t) => typeof t === "string");
+  else delete out.tags;
+  // 旧字段 blocks 已经并进 cards 了，别留一份重复的
+  delete (out as unknown as Record<string, unknown>).blocks;
+  return out;
 }
 
 // ─────────────────────────── 阅读器 ───────────────────────────
@@ -380,21 +466,12 @@ function normalizeReaderPage(id: string, input: unknown): ReaderPage | null {
     splitRule,
     pageNo,
     blocks,
-    createdAt: typeof p.createdAt === "number" ? p.createdAt : now,
-    updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : now,
+    createdAt: typeof p.createdAt === "number" && Number.isFinite(p.createdAt) ? p.createdAt : now,
+    updatedAt: typeof p.updatedAt === "number" && Number.isFinite(p.updatedAt) ? p.updatedAt : now,
   };
 }
 
 // ─────────────────────────── 随身记合并（旧多笔记 → 一本） ───────────────────────────
-
-/** 遍历一章所有图上的节点（主图 + 子图） */
-function walkChapterNodes(chapter: Chapter, fn: (node: Node) => void): void {
-  const walk = (map: MapDoc): void => {
-    for (const n of map.nodes) fn(n);
-  };
-  walk(chapter.map);
-  for (const sub of Object.values(chapter.subMaps)) walk(sub);
-}
 
 /**
  * 把多份旧笔记并成一本随身记（2026-10-26 起每科恰好一本）
@@ -404,13 +481,17 @@ function walkChapterNodes(chapter: Chapter, fn: (node: Node) => void): void {
  * 引用得最早，留下的悬空引用最少；其余 id 的引用就地重指。
  * 只有一本（或没有）时原样通过，重复加载不会越并越乱。
  */
-function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<string, Note>): void {
+function coalesceNotebooks(
+  chapters: Record<string, Chapter>,
+  notes: Record<string, Note>,
+  overview?: MapDoc,
+): { keepId: string; mergedAway: Set<string> } | null {
   const list = Object.values(notes);
-  if (list.length <= 1) return;
+  if (list.length <= 1) return null;
 
   list.sort((a, b) => a.createdAt - b.createdAt);
   const keep = list[0]!;
-  const byId = new Map<string, Card>();
+  const index = new CardIndex();
   const cards: Card[] = [];
   let createdAt = keep.createdAt;
   let updatedAt = keep.updatedAt;
@@ -434,12 +515,13 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
     for (const card of note.cards) {
       const moved = card.chapterId ? chapterRemap.get(card.chapterId) : undefined;
       if (moved) card.chapterId = moved;
-      const prev = byId.get(card.id);
+      const prev = index.getById(card.id);
+      // 同上：并本只去「同一 id + 同一内容」的真重复，不按内容孪生删卡
       if (prev && sameCard(prev, card)) continue;
       // 旧卡没 id 时两本的第 0 张会撞成同一个 b_0，内容却是两张不同的卡：
       // 重发一个 id 都留下，按 id 去重只能用来去真重复
       if (prev) card.id = makeBlockId();
-      byId.set(card.id, card);
+      index.add(card);
       cards.push(card);
     }
   }
@@ -464,6 +546,15 @@ function coalesceNotebooks(chapters: Record<string, Chapter>, notes: Record<stri
       if (n.note != null && mergedAway.has(n.note)) n.note = keep.id;
     });
   }
+
+  // 总图节点挂的 note 引用也一起重指：总图里的卡同样可能指着被并掉的那本。
+  // 不重指的话，末尾的 sweepOverviewRefs 会把它当死链删掉（总图上凭空少一张卡）。
+  if (overview) {
+    for (const n of overview.nodes) {
+      if (typeof n.note === "string" && mergedAway.has(n.note)) n.note = keep.id;
+    }
+  }
+  return { keepId: keep.id, mergedAway };
 }
 
 // ─────────────────────────── 章 / 学科 ───────────────────────────
@@ -499,21 +590,27 @@ function normalizeChapter(id: string, input: unknown): Chapter | null {
     }
   }
 
-  let subMapOrder = Array.isArray(c.subMapOrder)
-    ? c.subMapOrder.filter((f) => typeof f === "string" && hasRecord(subMaps, f))
-    : [];
+  const subMapOrder: string[] = [];
+  if (Array.isArray(c.subMapOrder)) {
+    for (const f of c.subMapOrder) {
+      if (typeof f === "string" && hasRecord(subMaps, f) && !subMapOrder.includes(f)) {
+        subMapOrder.push(f);
+      }
+    }
+  }
   // 补齐漏登记的子图
   for (const fid of Object.keys(subMaps)) {
     if (!subMapOrder.includes(fid)) subMapOrder.push(fid);
   }
 
-  return {
-    id: id as Chapter["id"],
-    name: toStringValue(c.name) || "未命名章节",
-    map: normalizeMap(c.map),
-    subMaps,
-    subMapOrder,
-  };
+  // 只补字段、不删字段（节点层同口径）：不认识的扩展字段原样留着
+  const out = { ...(c as Record<string, unknown>) } as unknown as Chapter;
+  out.id = id as Chapter["id"];
+  out.name = toStringValue(c.name) || "未命名章节";
+  out.map = normalizeMap(c.map);
+  out.subMaps = subMaps;
+  out.subMapOrder = subMapOrder;
+  return out;
 }
 
 /**
@@ -624,7 +721,11 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
       if (note) notes[nid] = note;
     }
   }
-  coalesceNotebooks(chapters, notes);
+  // 总图先归一：旧多本并成一本时，总图节点挂的 note 引用要跟着重指 ——
+  // 这件事交给 coalesceNotebooks 一起做，函数自己收尾，不留给调用方补。
+  const overview =
+    s.overview != null && typeof s.overview === "object" ? normalizeMap(s.overview) : undefined;
+  coalesceNotebooks(chapters, notes, overview);
 
   const readerPages: Record<string, ReaderPage> = {};
   if (s.readerPages != null && typeof s.readerPages === "object") {
@@ -637,33 +738,51 @@ function normalizeSubject(id: string, input: unknown): Subject | null {
 
   // ★ 悬空引用清洗：节点上挂的 note / child 指向已不存在的东西 → 删掉引用
   //   （child 指向的是「本章内的子图」，所以清洗必须按章做，见 sweepChapter）
+  //   活卡集合一科只建一次：每章重建一遍就是 O(章数 × 总卡数)
+  const aliveCards = collectAliveNotes(Object.values(notes)).cardIds;
   for (const ch of Object.values(chapters)) {
-    sweepChapter(ch, notes);
+    sweepChapter(ch, notes, aliveCards);
   }
+
+  // 总图单独一份：它跨章（还能跨学科），死引用的清洗要等全库拼好再做，
+  // 见 normalizeDB 末尾的 sweepOverviewRefs —— 这里手上一科，判不了别学科的引用死活
+  // 只补字段、不删字段（节点层同口径）：不认识的扩展字段原样留着，
+  // 免得「给学科加字段」这个计划被旧版 app 一读一写就抹掉
+  const subject = { ...(s as Record<string, unknown>) } as unknown as Subject;
+  subject.id = id as Subject["id"];
+  subject.name = toStringValue(s.name) || "未命名学科";
+  subject.order = [];
+  subject.chapters = chapters;
+  subject.notes = notes;
+  subject.readerPages = readerPages;
+  if (overview) subject.overview = overview;
+  else delete subject.overview;
 
   let order = Array.isArray(s.order)
     ? s.order.filter((cid) => typeof cid === "string" && hasRecord(chapters, cid))
     : [];
+  order = [...new Set(order)];
+  const orderSet = new Set(order);
   for (const cid of Object.keys(chapters)) {
-    if (!order.includes(cid)) order.push(cid);
+    if (!orderSet.has(cid)) order.push(cid);
   }
+  subject.order = order;
 
-  return {
-    id: id as Subject["id"],
-    name: toStringValue(s.name) || "未命名学科",
-    order,
-    chapters,
-    notes,
-    readerPages,
-  };
+  return subject;
 }
 
 /** 清洗一章里所有图（主图 + 子图）的悬空引用 */
-function sweepChapter(chapter: Chapter, notes: Record<string, Note>): void {
+function sweepChapter(
+  chapter: Chapter,
+  notes: Record<string, Note>,
+  aliveCards?: Set<string>,
+): void {
   const aliveFiles = new Set(Object.keys(chapter.subMaps));
-  const aliveCards = new Set<string>();
+  const alive = aliveCards ?? new Set<string>();
+  if (!aliveCards) {
   for (const note of Object.values(notes)) {
-    for (const card of note.cards) aliveCards.add(card.id);
+    for (const card of note.cards) alive.add(card.id);
+  }
   }
 
   const sweep = (map: MapDoc): void => {
@@ -671,7 +790,7 @@ function sweepChapter(chapter: Chapter, notes: Record<string, Note>): void {
       if (n.note != null && !hasRecord(notes, n.note)) delete n.note;
       if (n.child != null && !aliveFiles.has(n.child)) delete n.child;
       if (n.cards) {
-        const kept = n.cards.filter((id) => aliveCards.has(id));
+        const kept = n.cards.filter((id) => alive.has(id));
         if (kept.length === 0) delete n.cards;
         else n.cards = kept;
       }
@@ -707,7 +826,11 @@ export function isDBLike(input: unknown): boolean {
 export function isFutureVersion(input: unknown): boolean {
   if (input == null || typeof input !== "object" || Array.isArray(input)) return false;
   const v = (input as { schemaVersion?: unknown }).schemaVersion;
-  return typeof v === "number" && Number.isFinite(v) && v > SCHEMA_VERSION;
+  // 没有版本号 = 1.x 老档，正常升级；有版本号却不是能比较的数字（"3" / NaN / {}）= 认不出来源，
+  // 一律按「更高版本」挡下留底，别让白名单静默剥字段
+  if (v === undefined) return false;
+  if (typeof v !== "number" || !Number.isFinite(v)) return true;
+  return v > SCHEMA_VERSION;
 }
 
 /**
@@ -718,6 +841,9 @@ export function isFutureVersion(input: unknown): boolean {
  */
 export function normalizeDB(input: unknown): DB {
   if (input == null || typeof input !== "object") return emptyDB();
+  if (isFutureVersion(input)) {
+    throw new Error("存档来自更高版本或版本号无法识别，拒绝规范化以免丢失字段");
+  }
 
   const raw = input as Partial<DB>;
   const db = emptyDB();
@@ -731,12 +857,20 @@ export function normalizeDB(input: unknown): DB {
   }
 
   let subjectOrder: string[] = Array.isArray(raw.subjectOrder)
-    ? raw.subjectOrder.filter((sid) => typeof sid === "string" && hasRecord(db.subjects, sid))
+    ? [...new Set(raw.subjectOrder.filter((sid) => typeof sid === "string" && hasRecord(db.subjects, sid)))]
     : [];
   for (const sid of Object.keys(db.subjects)) {
     if (!subjectOrder.includes(sid)) subjectOrder.push(sid);
   }
   db.subjectOrder = subjectOrder as DB["subjectOrder"];
+
+  // 总图的引用能指到别的学科：全库拼好后再清一遍，删科 / 删章 / 删卡留下的死引用才认得出。
+  // 节点索引缓存整趟共用：每个源学科只建一次，别每张引用各扫一遍全科
+  const indexCache: RefIndexCache = new Map();
+  for (const sid of db.subjectOrder) {
+    const subject = db.subjects[sid];
+    if (subject?.overview) sweepOverviewRefs(subject, db, indexCache);
+  }
 
   return db;
 }
@@ -763,7 +897,10 @@ export function collectLegacyCollapsed(input: unknown): Record<string, true> {
     for (const item of nodes) {
       if (item == null || typeof item !== "object") continue;
       const n = item as Record<string, unknown>;
-      if (n.foldable && n.isCollapsed && typeof n.id === "string" && !isUnsafeKey(n.id)) {
+      // 只看 isCollapsed，不要求 foldable：
+      // 折叠判定早就统一看「有没有孩子」（collapse.ts 的 isFoldedIn），foldable 只是个
+      // 老版本的兼容标记。有些旧档把折叠写上了却没带 foldable，要求它就等于把折叠态丢了。
+      if (n.isCollapsed && typeof n.id === "string" && !isUnsafeKey(n.id)) {
         out[n.id] = true;
       }
     }
@@ -880,23 +1017,29 @@ export function normalizeViewState(input: unknown): ViewState {
     }
   }
 
+  const current: ViewState["current"] = {
+    subjectId: idOrNull(rawCurrent.subjectId),
+    chapterId: idOrNull(rawCurrent.chapterId),
+    subMapId: idOrNull(rawCurrent.subMapId),
+    // 总图是学科级的一层，认不出来的值一律当「不在总图」
+    ...(rawCurrent.overview === 1 ? { overview: 1 as const } : {}),
+  };
+  const mode = pickEnum<ViewState["layoutMode"]>(
+    raw.layoutMode,
+    ["radial", "right", "down", "timeline"],
+    d.layoutMode,
+  );
   return {
-    current: {
-      subjectId: idOrNull(rawCurrent.subjectId),
-      chapterId: idOrNull(rawCurrent.chapterId),
-      subMapId: idOrNull(rawCurrent.subMapId),
-    },
+    current,
     collapsed,
     selectedNodeId: idOrNull(raw.selectedNodeId),
     notesView: pickEnum<ViewState["notesView"]>(raw.notesView, ["home", "book"], d.notesView),
+    noteChapter: idOrNull(raw.noteChapter),
     mode: pickEnum<ViewState["mode"]>(raw.mode, ["edit", "review"], d.mode),
     pane: pickEnum<ViewState["pane"]>(raw.pane, ["map", "note"], d.pane),
     railOpen: typeof raw.railOpen === "boolean" ? raw.railOpen : d.railOpen,
-    layoutMode: pickEnum<ViewState["layoutMode"]>(
-      raw.layoutMode,
-      ["radial", "right", "down"],
-      d.layoutMode,
-    ),
+    // 时间线是总图专属档：章视图 / 子图里不认 timeline，回落成从左到右
+    layoutMode: current.overview === 1 || mode !== "timeline" ? mode : "right",
   };
 }
 
@@ -907,19 +1050,8 @@ export function normalizeViewState(input: unknown): ViewState {
  * 死键只会越积越多。按整库的存活节点扫一遍，顺手把历史遗留的也带掉。
  */
 export function pruneViewCollapsed(db: DB, collapsed: Record<string, boolean>): void {
-  const alive = new Set<string>();
-  const walk = (nodes: { id: string }[]): void => {
-    for (const n of nodes) alive.add(n.id);
-  };
-  for (const subject of Object.values(db.subjects)) {
-    for (const chapter of Object.values(subject.chapters)) {
-      walk(chapter.map.nodes);
-      for (const sub of Object.values(chapter.subMaps)) walk(sub.nodes);
-    }
-  }
+  const alive = collectAliveNodeIds(db);
   for (const id of Object.keys(collapsed)) {
     if (!alive.has(id)) delete collapsed[id];
   }
 }
-
-

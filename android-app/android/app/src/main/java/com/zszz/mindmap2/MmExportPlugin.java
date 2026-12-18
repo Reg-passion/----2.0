@@ -22,9 +22,16 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * 导出备份的落盘通道。
@@ -43,8 +50,26 @@ import java.util.concurrent.Executors;
 public class MmExportPlugin extends Plugin {
 
     private static final String WRITE_ALIAS = "downloads";
+    /**
+     * 超过这个「UTF-16 单元数」直接拒收。
+     *
+     * ★ 这里拦不住「过桥分配」——字符串已经穿过桥才到这行，分配早就发生了。
+     *   真正拦得住的是 JS 侧过桥前的检查（exportFile.ts 的 MAX_EXPORT_UNITS，
+     *   两边同一个数）；这行只是兜底，防止有人绕过 JS 直接调插件。
+     *   按 UTF-8 算，中文/emoji 一个单元最多 3 字节 → 400 万单元 ≈ 12MB。
+     */
+    private static final int MAX_EXPORT_CHARS = 4 * 1024 * 1024;
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    /** 还没回结果的 call：插件销毁时统一 reject，别让页面的 Promise 永远悬着 */
+    private final Set<PluginCall> pending = ConcurrentHashMap.newKeySet();
+    /**
+     * 等存储权限时先存下已校验的参数，回调里不再从桥对象重读一遍大字符串。
+     *
+     * ★ 按 call 分槽，不能用插件级的两个字段：两次导出并发时
+     *   后一个会把前一个的参数冲掉，第一份文件写出的是第二次的内容。
+     */
+    private final Map<String, String[]> pendingExports = new ConcurrentHashMap<>();
 
     @PluginMethod
     public void saveJson(final PluginCall call) {
@@ -54,8 +79,13 @@ public class MmExportPlugin extends Plugin {
             call.reject("没有内容可保存");
             return;
         }
+        if (text.length() > MAX_EXPORT_CHARS) {
+            call.reject("导出内容过大，已拒绝保存");
+            return;
+        }
 
         if (needsLegacyStoragePermission() && getPermissionState(WRITE_ALIAS) != PermissionState.GRANTED) {
+            pendingExports.put(call.getCallbackId(), new String[] { name, text });
             requestPermissionForAlias(WRITE_ALIAS, call, "afterWritePermission");
             return;
         }
@@ -66,12 +96,13 @@ public class MmExportPlugin extends Plugin {
     @PermissionCallback
     private void afterWritePermission(final PluginCall call) {
         if (call == null) return;
+        final String[] slot = pendingExports.remove(call.getCallbackId());
+        final String name = (slot == null || slot[0] == null) ? "复习数据.json" : slot[0];
+        final String text = slot == null ? null : slot[1];
         if (getPermissionState(WRITE_ALIAS) != PermissionState.GRANTED) {
             call.reject("没给存储权限，写不进「下载」目录");
             return;
         }
-        final String name = safeName(call.getString("name", "复习数据.json"));
-        final String text = call.getString("text");
         if (text == null || text.isEmpty()) {
             call.reject("没有内容可保存");
             return;
@@ -80,24 +111,40 @@ public class MmExportPlugin extends Plugin {
     }
 
     private void writeText(final PluginCall call, final String name, final String text) {
-        io.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String written = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                        ? writeToMediaStore(name, text)
-                        : writeToPublicDir(name, text);
-                    JSObject ret = new JSObject();
-                    // 同名文件 MediaStore 会自动改名，所以回真实名字，别回请求的名字
-                    ret.put("dir", "下载");
-                    ret.put("name", written);
-                    call.resolve(ret);
-                } catch (Exception e) {
-                    String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                    call.reject(why);
+        pending.add(call);
+        try {
+            io.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        String written = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? writeToMediaStore(name, text)
+                            : writeToPublicDir(name, text);
+                        if (!pending.remove(call)) return;
+                        JSObject ret = new JSObject();
+                        // 同名文件 MediaStore 会自动改名，所以回真实名字，别回请求的名字
+                        ret.put("dir", "下载");
+                        ret.put("name", written);
+                        call.resolve(ret);
+                    } catch (Throwable e) {
+                        if (!pending.remove(call)) return;
+                        // OutOfMemoryError 不属于 Exception，这里也要兜住并 reject，别让 Promise 永远悬着
+                        String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                        call.reject(why);
+                    }
                 }
-            }
-        });
+            });
+        } catch (RejectedExecutionException e) {
+            // 插件已销毁，线程池不再收任务：立刻 reject，别让 JS 侧一直等
+            if (pending.remove(call)) call.reject("页面已关闭，导出已取消");
+        }
+    }
+
+    /** 逐块把字符串编码成 UTF-8 写出，不先分配一份整串大小的 byte[] */
+    private static void writeUtf8(OutputStream out, String text) throws Exception {
+        Writer w = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+        w.write(text);
+        w.flush();
     }
 
     private static boolean needsLegacyStoragePermission() {
@@ -116,21 +163,51 @@ public class MmExportPlugin extends Plugin {
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
         if (uri == null) throw new Exception("系统拒绝在「下载」目录建文件");
 
-        OutputStream out = resolver.openOutputStream(uri);
-        if (out == null) throw new Exception("「下载」目录打不开");
+        boolean committed = false;
         try {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
-            out.flush();
+            OutputStream out = resolver.openOutputStream(uri);
+            if (out == null) throw new Exception("「下载」目录打不开");
+            try {
+                writeUtf8(out, text);
+            } finally {
+                out.close();
+            }
+
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            int updated = resolver.update(uri, done, null, null);
+            if (updated == 0) throw new Exception("文件写入状态更新失败");
+            committed = true;
+
+            String shown = queryDisplayName(uri);
+            return shown == null ? name : shown;
         } finally {
-            out.close();
+            if (!committed) {
+                // 失败时清掉 pending 行，否则会留下一条文件管理器里看不见、删不掉的僵尸记录
+                try {
+                    resolver.delete(uri, null, null);
+                } catch (Exception ignored) {
+                    // 清理失败不盖住原始异常
+                }
+            }
         }
+    }
 
-        values.clear();
-        values.put(MediaStore.Downloads.IS_PENDING, 0);
-        resolver.update(uri, values, null, null);
-
-        String shown = queryDisplayName(uri);
-        return shown == null ? name : shown;
+    @Override
+    protected void handleOnDestroy() {
+        io.shutdownNow();
+        pendingExports.clear();
+        // 已排队 / 正在跑的导出逐个 settle，别让页面的 Promise 永远悬着
+        for (PluginCall call : new ArrayList<>(pending)) {
+            if (pending.remove(call)) {
+                try {
+                    call.reject("页面已关闭，导出已取消");
+                } catch (Exception ignored) {
+                    // 回调桥已经拆了就不管了
+                }
+            }
+        }
+        super.handleOnDestroy();
     }
 
     private String writeToPublicDir(String name, String text) throws Exception {
@@ -139,8 +216,7 @@ public class MmExportPlugin extends Plugin {
         File file = new File(dir, name);
         FileOutputStream out = new FileOutputStream(file);
         try {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
-            out.flush();
+            writeUtf8(out, text);
         } finally {
             out.close();
         }

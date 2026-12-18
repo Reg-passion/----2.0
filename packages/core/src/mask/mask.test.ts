@@ -1,4 +1,4 @@
-﻿import {
+import {
   activateMask,
   computeMaskMap,
   createMaskState,
@@ -197,6 +197,40 @@ describe("maskProgress", () => {
   });
 });
 
+describe("时间轴上的时期卡", () => {
+  /** 关联总图：两段时期，各挂一个知识点 */
+  function timeline(): MapDoc {
+    return {
+      nodes: [node("t1", { axis: 1 }), node("k1"), node("t2", { axis: 1 }), node("k2")],
+      links: [
+        { from: "t1", to: "k1" },
+        { from: "t2", to: "k2" },
+      ],
+    };
+  }
+
+  it("时期名永远露着：它是题干的时间坐标，不是要背的内容", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const map = timeline();
+    expect(isNodeVisible(s, map.nodes[0]!)).toBe(true);
+    const vis = computeMaskMap(s, map, null);
+    expect(vis.get("t1")).toBe(true);
+    expect(vis.get("t2")).toBe(true);
+    expect(vis.get("k1")).toBe(false);
+    expect(vis.get("k2")).toBe(false);
+  });
+
+  it("进度只数知识点，不数时期", () => {
+    const s = createMaskState();
+    activateMask(s);
+    const map = timeline();
+    expect(maskProgress(s, map, null)).toEqual({ revealed: 0, total: 2 });
+    revealBranch(s, map, "t1");
+    expect(maskProgress(s, map, null)).toEqual({ revealed: 1, total: 2 });
+  });
+});
+
 describe("findCenterId", () => {
   it("优先 raw 标记", () => {
     expect(findCenterId(makeMap())).toBe("root");
@@ -235,6 +269,19 @@ describe("findCenterId", () => {
     };
     expect(findCenterId(map)).toBe("small");
   });
+
+  it("同一张图就地改了：中心跟着变，不吃上一趟的缓存", () => {
+    const map: MapDoc = {
+      nodes: [node("x"), node("y")],
+      links: [{ from: "x", to: "y" }],
+    };
+    expect(findCenterId(map)).toBe("x");
+
+    // 就地加一棵更大的树：中心该换人
+    map.nodes.push(node("big"), node("big1"), node("big2"));
+    map.links.push({ from: "big", to: "big1" }, { from: "big1", to: "big2" });
+    expect(findCenterId(map)).toBe("big");
+  });
 });
 
 describe("边界情况", () => {
@@ -259,4 +306,3 @@ describe("边界情况", () => {
     expect(s.revealed.has("y")).toBe(true);
   });
 });
-

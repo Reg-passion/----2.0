@@ -21,6 +21,8 @@
 
 /** 挖空判据和渲染共用同一套（超长的（……）不算挖空），别在这儿另写一份正则 */
 import { countHoles } from "../cloze/parse.ts";
+import type { Card } from "../model/db.ts";
+import { createCard } from "../notes/notes.ts";
 
 /** 一段原文切出来的一个块 */
 export interface ParsedBlock {
@@ -29,6 +31,81 @@ export interface ParsedBlock {
   isHeading: boolean;
   /** 这一块有几个挖空 */
   holeCount: number;
+  /** 「一行一卡」模式下的正面（可空，空 = 整行当题干/原文） */
+  question?: string;
+  /** 「一行一卡」模式下的背面 */
+  answer?: string;
+  /** 「一行一卡」模式下这一行被分成了几列（≥2 才是 正面 | 背面） */
+  columns?: number;
+}
+
+/** 粘贴模式：自动分块（默认）/ 一行一卡 */
+export type PasteMode = "blocks" | "lines";
+
+/**
+ * 把一行切成列：按 |、全角 ｜、制表符切，去首尾空白、丢空列
+ *
+ * 兼容「| 正面 | 背面 |」这种带前导/尾随竖线的 Markdown 表格行。
+ */
+export function splitColumns(line: string): string[] {
+  return line
+    .split(/[|\t｜]/)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+}
+
+/** 「一行一卡」：每行一张卡 */
+export function parseLineBlocks(raw: string): ParsedBlock[] {
+  if (!raw || !raw.trim()) return [];
+  const text = raw.replace(/\r\n?/g, "\n");
+  const out: ParsedBlock[] = [];
+  for (const rawLine of text.split("\n")) {
+    if (!rawLine.trim()) continue;
+    const cols = splitColumns(rawLine);
+    if (cols.length === 0) continue;
+    if (cols.length >= 2) {
+      const question = cols.slice(0, -1).join(" · ");
+      const answer = cols[cols.length - 1]!;
+      out.push({
+        text: rawLine.trim(),
+        isHeading: false,
+        holeCount: countHoles(answer),
+        question,
+        answer,
+        columns: cols.length,
+      });
+    } else {
+      const answer = cols[0]!;
+      out.push({
+        text: rawLine.trim(),
+        isHeading: false,
+        holeCount: countHoles(answer),
+        question: "",
+        answer,
+        columns: 1,
+      });
+    }
+  }
+  return out;
+}
+
+/** 按模式解析粘贴内容 */
+export function parsePastedTextWithMode(raw: string, mode: PasteMode): ParsedBlock[] {
+  return mode === "lines" ? parseLineBlocks(raw) : parsePastedText(raw);
+}
+
+/**
+ * 「一行一卡」的块 → 卡片
+ *
+ *   背面含（…）挖空      → 挖空卡，正面列只作语境提示（可空）
+ *   否则                  → 问答卡；单列时把整行当题干、背面留空
+ */
+export function lineBlockToCard(block: ParsedBlock): Card {
+  const question = (block.question ?? "").trim();
+  const answer = (block.answer ?? block.text).trim();
+  if (countHoles(answer) > 0) return createCard(question, answer, "cloze");
+  if (!question) return createCard(answer, "", "basic");
+  return createCard(question, answer, "basic");
 }
 
 /** 编号开头的模式 */
@@ -41,11 +118,70 @@ const SENTENCE_END_RX = /[。！？；]$/;
 /** 单个块的最大长度（超过就按句号再切） */
 const MAX_BLOCK_LEN = 300;
 
+/**
+ * 码点长度
+ *
+ * ★ emoji 这类非 BMP 字符在 UTF-16 里占 2 个单元：按 `.length` 算，
+ *   200 个 emoji 是 400，会被当成超长段落拦腰切开。按码点算才是「用户看到几个字」。
+ */
+function cpLen(s: string): number {
+  let n = 0;
+  for (const _ of s) n += 1;
+  return n;
+}
+
+/**
+ * 前 n 个码点结束处的 UTF-16 下标
+ *
+ * 硬切时用它定位，保证不会切在代理对中间（把一个 emoji 劈成两半）。
+ */
+function cpCut(s: string, n: number): number {
+  let i = 0;
+  let count = 0;
+  for (const ch of s) {
+    if (count >= n) break;
+    count += 1;
+    i += ch.length;
+  }
+  return i;
+}
+
+/**
+ * 按句末标点切，保留标点
+ *
+ * ★ 不用 lookbehind（`(?<=...)`）：老版本 WebView 的正则引擎不认这种写法，
+ *   解析到就抛 SyntaxError —— 整个模块连带应用都起不来（不是「切错」，是「打不开」）。
+ *   这里改成手写扫描，线性、不回溯。
+ * ★ 英文句点后必须跟空白或文本结束才算一句结束，否则 3.14 / e.g. 会被拦腰切开。
+ */
+function splitBySentenceEnd(text: string): string[] {
+  const out: string[] = [];
+  let buf = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    buf += ch;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "；" || ch === "!" || ch === "?" || ch === ";") {
+      out.push(buf);
+      buf = "";
+      continue;
+    }
+    if (ch === ".") {
+      const next = text[i + 1];
+      if (next === undefined || /\s/.test(next)) {
+        out.push(buf);
+        buf = "";
+      }
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
 /** 标题行判定：短、无句号 */
 function isHeadingLine(line: string): boolean {
   const t = line.trim();
   if (!t) return false;
-  if (t.length > 40) return false;
+  if (cpLen(t) > 40) return false;
   if (SENTENCE_END_RX.test(t)) return false;
   // 有逗号说明是句子片段，不是标题
   if (/[，,]/.test(t)) return false;
@@ -58,31 +194,34 @@ function isHeadingLine(line: string): boolean {
  * 只在「没有任何编号」的纯长段上调用，避免把正常段落切碎。
  */
 function splitLongParagraph(text: string): string[] {
-  if (text.length <= MAX_BLOCK_LEN) return [text];
+  if (cpLen(text) <= MAX_BLOCK_LEN) return [text];
 
-  // 按句号/问号/感叹号切，保留标点
-  const parts = text.split(/(?<=[。！？])/);
+  // 按句末标点（中文全角 + 英文半角）切，保留标点
+  const parts = splitBySentenceEnd(text);
   const out: string[] = [];
   let buf = "";
+  let bufLen = 0; // buf 的码点数
 
   // 单句本身超过上限（OCR 丢标点）时也要硬切，不能整段留成一张巨卡
   const flush = (): void => {
     let rest = buf;
-    while (rest.length > MAX_BLOCK_LEN) {
-      let cut = MAX_BLOCK_LEN;
-      const code = rest.charCodeAt(cut - 1);
-      if (code >= 0xd800 && code <= 0xdbff) cut--; // 不切在代理对中间
+    while (cpLen(rest) > MAX_BLOCK_LEN) {
+      // 按码点切，emoji 不会被劈成半个代理对
+      const cut = cpCut(rest, MAX_BLOCK_LEN);
       out.push(rest.slice(0, cut));
       rest = rest.slice(cut);
     }
     if (rest.trim()) out.push(rest);
     buf = "";
+    bufLen = 0;
   };
 
   for (const p of parts) {
     if (!p.trim()) continue;
-    if (buf.length + p.length > MAX_BLOCK_LEN && buf) flush();
+    const plen = cpLen(p);
+    if (buf && bufLen + plen > MAX_BLOCK_LEN) flush();
     buf += p;
+    bufLen += plen;
   }
   if (buf) flush();
 

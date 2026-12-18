@@ -205,6 +205,29 @@ describe("超长段落", () => {
       expect(/^[\uDC00-\uDFFF]$/.test(b.text[0] ?? "")).toBe(false);
     }
   });
+
+  it("纯英文长段按句号切，不会拦腰截断", () => {
+    const sentence = "This is a plain english sentence about nothing in particular. ";
+    const text = sentence.repeat(8); // 8 句，每句 61 字符
+    const blocks = parsePastedText(text);
+    expect(blocks.length).toBeGreaterThan(1);
+    for (const b of blocks) {
+      // 每块都停在句号上，没有半句被砍断
+      expect(b.text.trim().endsWith(".")).toBe(true);
+    }
+  });
+
+  it("小数点不会被当成句末标点", () => {
+    const blocks = parsePastedText("The value of pi is 3.14 exactly as everyone knows. ");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.text).toContain("3.14");
+  });
+
+  it("emoji 按码点算长度：200 个 emoji 不会被切成两张卡", () => {
+    const blocks = parsePastedText("😀".repeat(200));
+    expect(blocks).toHaveLength(1);
+    expect([...blocks[0]!.text].length).toBe(200);
+  });
 });
 
 describe("summarizeBlocks", () => {

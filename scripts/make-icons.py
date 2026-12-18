@@ -15,7 +15,10 @@
 from pathlib import Path
 import sys
 
-from PIL import Image, ImageDraw
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    sys.exit("缺少 Pillow：python -m pip install pillow")
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -122,6 +125,12 @@ def render_sizes(master: Image.Image, sizes: list) -> list:
 
 
 def main() -> None:
+    global RES
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--out":
+        RES = Path(args[1]).resolve()
+    elif len(args) > 0:
+        sys.exit("用法：python scripts/make-icons.py [--out <res目录>]")
     square_master = compose_tile(MASTER)
     round_master = compose_tile(MASTER, round_=True)
     fg = glyph_layer(MASTER, ADAPTIVE_SCALE)
@@ -155,7 +164,9 @@ def main() -> None:
 
     OUT.mkdir(parents=True, exist_ok=True)
     square_master.resize((MARK_MASTER, MARK_MASTER), Image.LANCZOS).save(OUT / "app-mark.png", optimize=True)
-    print(f"[make-icons] 写出 {written} 个图标 PNG + 1 张透明方块母版")
+    mark_path = (OUT / "app-mark.png").resolve()
+    print(f"[make-icons] 写出 {written} 个图标 PNG 到 {RES.resolve()}")
+    print(f"[make-icons] 母版：{mark_path}")
 
 
 if __name__ == "__main__":

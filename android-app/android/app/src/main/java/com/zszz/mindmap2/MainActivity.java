@@ -1,6 +1,8 @@
 package com.zszz.mindmap2;
 
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.splashscreen.SplashScreen;
@@ -16,6 +18,18 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
 
     private OnBackPressedCallback backCallback;
+    private boolean backInFlight = false;
+    /** 页面没回话时的兜底：evaluateJavascript 的回调可能永远不来（页面卡死、WebView 被回收） */
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final long BACK_TIMEOUT_MS = 3000L;
+    private final Runnable backTimeout = new Runnable() {
+        @Override
+        public void run() {
+            // 3 秒还没回话就解锁：否则 backInFlight 永远 true，
+            // 返回键从此彻底不动（安卓侧兜底是「直接退出应用」）。
+            backInFlight = false;
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -30,6 +44,7 @@ public class MainActivity extends BridgeActivity {
         backCallback = new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                if (backInFlight) return;
                 WebView wv = (bridge != null) ? bridge.getWebView() : null;
                 if (wv == null) {
                     passThrough();
@@ -37,10 +52,19 @@ public class MainActivity extends BridgeActivity {
                 }
                 // 抽屉/工作表/对话框都是 JS 里的临时态，原生看不见，只能问页面。
                 // 页面没加载时 __mmBack 还不存在，表达式给 false，行为退回「直接退出」。
+                backInFlight = true;
+                mainHandler.removeCallbacks(backTimeout);
+                mainHandler.postDelayed(backTimeout, BACK_TIMEOUT_MS);
                 wv.evaluateJavascript("window.__mmBack?window.__mmBack():false", handled -> {
+                    mainHandler.removeCallbacks(backTimeout);
+                    backInFlight = false;
                     if ("true".equals(handled)) return;
-                    if (wv.canGoBack()) {
-                        wv.goBack();
+                    // ★ 回调可能晚于 Activity / WebView 的销毁才到：这时候再碰 UI 会炸，
+                    //   canGoBack() 也会在已销毁的 WebView 上抛异常。
+                    if (isFinishing() || isDestroyed()) return;
+                    WebView cur = (bridge != null) ? bridge.getWebView() : null;
+                    if (cur != null && !cur.isDestroyed() && cur.canGoBack()) {
+                        cur.goBack();
                         return;
                     }
                     passThrough();
@@ -52,8 +76,16 @@ public class MainActivity extends BridgeActivity {
 
     /** 页面没消费这一下：先把自己摘掉再重放一次，让系统按默认行为处理（退出应用） */
     private void passThrough() {
+        if (isFinishing() || isDestroyed()) return;
         backCallback.setEnabled(false);
         getOnBackPressedDispatcher().onBackPressed();
         backCallback.setEnabled(true);
+    }
+
+    @Override
+    protected void onDestroy() {
+        // 别让超时回调活着：Activity 都没了，再去改 backInFlight 毫无意义
+        mainHandler.removeCallbacks(backTimeout);
+        super.onDestroy();
     }
 }

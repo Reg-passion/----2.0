@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { bundle } from "./bundle.mjs";
+import { contentFingerprint, sourceFingerprint } from "./build-info.mjs";
 
 /**
  * 把 CSS 和 HTML 拷进 dist/web（tsc 只管 .ts）
@@ -40,7 +41,16 @@ function copy(src, dest) {
 // 前三份的先后是层叠顺序，不能动；之后新增的按文件名排在后面，漏登记也不会悄悄丢样式。
 const STYLE_DIR = "packages/ui/src/styles";
 const CSS_ORDER = ["main.css", "overlay.css", "notes.css"];
-const presentCss = readdirSync(join(ROOT, STYLE_DIR)).filter((f) => f.endsWith(".css"));
+let presentCss = [];
+try {
+  presentCss = readdirSync(join(ROOT, STYLE_DIR)).filter((f) => f.endsWith(".css"));
+} catch (e) {
+  // 目录不见了 = 仓库不完整（clone 没全 / 被人删了）。说清楚再退，
+  // 别让 readdirSync 的 ENOENT 栈直接糊在脸上
+  console.error(`[build] 读不到样式目录 ${join(ROOT, STYLE_DIR)}：${e.message}`);
+  console.error("        先确认仓库完整（重新 clone 或 git checkout），再跑构建。");
+  process.exit(1);
+}
 const missingCss = CSS_ORDER.filter((f) => !presentCss.includes(f));
 if (missingCss.length > 0) {
   console.error(`[build] 样式清单里的文件不见了：${missingCss.join("、")}`);
@@ -56,6 +66,39 @@ for (const css of cssFiles) {
 const styleLinks = cssFiles
   .map((f) => `    <link rel="stylesheet" href="./${STYLE_DIR}/${f}" />`)
   .join("\n");
+
+/**
+ * 把注释与模板字符串遮掉，只留「真的代码」
+ *
+ * 模块清单是从产物源码里扫 import/export 扫出来的。
+ * 不遮罩的话，注释里贴的示例代码、错误提示里写的路径都会被当成真的依赖，
+ * 把不存在的模块写进 modulepreload 清单（浏览器会去 404）。
+ */
+function stripNonCode(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/`(?:\\[\s\S]|[^`\\])*`/g, " ")
+    .replace(/(^|[^:"'\\])\/\/[^\n]*/g, "$1 ");
+}
+
+/**
+ * 把字符串字面量换成占位符
+ *
+ * 注释和模板字符串已经遮过一轮，但普通字符串（'...' / "..."）里也可能写着
+ * `import x from "./fake.js"` 这种样例 —— 扫 import 时会把它当成真的依赖，
+ * 把不存在的模块写进 modulepreload 清单（浏览器会去 404）。
+ *
+ * 先把字面量的**内容**换成 `\u0000序号\u0000`（引号留着，扫描规则不用改），
+ * 扫完再按序号换回原字符串。
+ */
+function maskStrings(src) {
+  const literals = [];
+  const masked = src.replace(/"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'/g, (m) => {
+    literals.push(m);
+    return `"\u0000${literals.length - 1}\u0000"`;
+  });
+  return { masked, literals };
+}
 
 /**
  * 首屏模块预加载
@@ -76,9 +119,16 @@ function collectModules(entryRel) {
     const abs = join(ROOT, "dist/web", rel);
     if (!existsSync(abs)) continue;
     seen.add(rel);
-    const src = readFileSync(abs, "utf8");
-    for (const m of src.matchAll(/(?:^|\W)(?:import|export)\s[^;]*?from\s*["'](\.[^"']+)["']/g)) {
-      const target = posix.normalize(posix.join(posix.dirname(rel), m[1]));
+    // 先遮字符串再遮注释：反过来会把字符串里的 "//" 当成注释起点，把引号吃掉
+    const { masked, literals } = maskStrings(readFileSync(abs, "utf8"));
+    const src = stripNonCode(masked);
+    // 说明符已经被换成占位符：这里只能按序号取回原文
+    for (const m of src.matchAll(/(?:^|\W)(?:import|export)\s[^;]*?from\s*"\u0000(\d+)\u0000"/g)) {
+      const literal = literals[Number(m[1])];
+      if (typeof literal !== "string") continue;
+      const spec = literal.slice(1, -1); // 去掉引号
+      if (!spec.startsWith(".")) continue;
+      const target = posix.normalize(posix.join(posix.dirname(rel), spec));
       if (target.endsWith(".js") && !seen.has(target)) queue.push(target);
     }
   }
@@ -107,7 +157,8 @@ if (USE_ESM) {
   scriptTags = [`    <script type="module" src="./${ENTRY}"><\/script>`];
   extraPreloads = [modulePreloads];
 } else {
-  const { code, order } = bundle();
+  // 构建流程刚跑完 tsc，这里不要求旧 build.json 存在；源码新鲜度仍由 mtime 校验把关
+  const { code, order } = bundle({ verifyManifest: false });
   mkdirSync(join(ROOT, "dist/web"), { recursive: true });
   writeFileSync(join(ROOT, "dist/web/bundle.js"), code, "utf8");
   // 标记：让 sync-android 知道「散落的 ESM 文件已经没人引用，别拷进 APK」。
@@ -120,10 +171,19 @@ if (USE_ESM) {
 }
 const preloadBlock = extraPreloads.filter(Boolean).join("\n");
 
+// 内容指纹：所有产物（bundle.js / 散模块 / CSS）算一个 id，页面里嵌一份、build.json 里放一份，
+// 页面启动时拿两者的 id 对比，不一致就说明自己是被缓存的旧页面。
+const DIST = join(ROOT, "dist/web");
+const sourceHash = sourceFingerprint(ROOT);
+const builtAt = new Date().toISOString();
+const buildId = contentFingerprint(DIST).slice(0, 12);
+
 const html = `<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
+    <meta name="mm-build" content="${buildId}" />
+    <meta name="mm-build-at" content="${builtAt}" />
     <!-- viewport-fit=cover：不给它 env(safe-area-inset-*) 恒为 0，底部操作条会被全面屏的手势条压住。
          user-scalable=no：画布自己处理双指缩放，留着页面级缩放会和拖图打架。 -->
     <meta
@@ -141,4 +201,9 @@ ${scriptTags.join("\n")}
 `;
 mkdirSync(join(ROOT, "dist/web"), { recursive: true });
 writeFileSync(join(ROOT, "dist/web/index.html"), html, "utf8");
-console.log("[build] 生成 dist/web/index.html");
+writeFileSync(
+  join(DIST, "build.json"),
+  `${JSON.stringify({ schema: 1, id: buildId, builtAt, sourceHash }, null, 2)}\n`,
+  "utf8",
+);
+console.log(`[build] 生成 dist/web/index.html（构建指纹 ${buildId}）`);

@@ -30,3 +30,11 @@ export function dropIndexForFilteredRow(
   if (prevIdx < 0) return from;
   return prevIdx > from ? prevIdx : prevIdx + 1;
 }
+
+/**
+ * moveCardTo 的下标按「摘掉自己之后」算，没有合法落点时它会把任何负数夹成 0。
+ * 调用方拿到 -1（卡不在模型里）时不该传下去，改用这个判断。
+ */
+export function hasDropTarget(index: number): boolean {
+  return index >= 0;
+}

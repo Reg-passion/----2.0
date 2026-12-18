@@ -15,8 +15,10 @@ import type {
   MapDoc,
   Node,
   NodeId,
+  Note,
   Subject,
 } from "../model/db.ts";
+import { cardIndexOf } from "../model/traverse.ts";
 
 /** 一个关联位置：节点 + 它在哪一章 / 哪张子图 */
 export interface CardLinkSite {
@@ -31,8 +33,14 @@ export interface CardLinkSite {
   fileName: string;
 }
 
-/** 遍历本科所有图的节点（主图 + 子图） */
-export function walkSubjectNodes(
+/**
+ * 遍历本科所有图的节点（章主图 + 子图 + 学科级关联总图）
+ *
+ * 名字里带 CardLink：它和 model/traverse.ts 里的 walkSubjectNodes 是两回事 ——
+ * 那一个只回节点，这个每个节点还带「它在哪一章 / 哪张子图」。同名会让
+ * 「import 哪个 walkSubjectNodes」变成猜谜，所以这里改名区分。
+ */
+export function walkCardLinkSites(
   subject: Subject,
   fn: (node: Node, site: CardLinkSite) => void,
 ): void {
@@ -48,6 +56,15 @@ export function walkSubjectNodes(
     for (const sub of Object.values(chapter.subMaps)) {
       walk(sub, { ...base, fileId: sub.id, fileName: sub.name });
     }
+  }
+  // 总图不属于任何一章：章 id 留空，名字就是它自己
+  if (subject.overview) {
+    walk(subject.overview, {
+      chapterId: "",
+      chapterName: "关联总图",
+      fileId: null,
+      fileName: "关联总图",
+    });
   }
 }
 
@@ -89,7 +106,7 @@ export function setNodeCards(node: Node, cardIds: string[]): boolean {
 /** 删卡后扫全科，把这张卡的引用摘干净；返回摘掉了几处 */
 export function dropCardRefs(subject: Subject, cardId: string): number {
   let dropped = 0;
-  walkSubjectNodes(subject, (node) => {
+  walkCardLinkSites(subject, (node) => {
     if (unlinkCard(node, cardId)) dropped++;
   });
   return dropped;
@@ -98,19 +115,23 @@ export function dropCardRefs(subject: Subject, cardId: string): number {
 /** 这张卡被哪些节点引用（卡库反向入口用） */
 export function cardUsage(subject: Subject, cardId: string): CardLinkSite[] {
   const sites: CardLinkSite[] = [];
-  walkSubjectNodes(subject, (node, site) => {
+  walkCardLinkSites(subject, (node, site) => {
     if (node.cards?.includes(cardId)) sites.push(site);
   });
   return sites;
 }
 
 /** 节点上挂的卡（按挂载顺序；悬空 id 自动跳过） */
-export function cardsOfNode(subject: Subject, node: Node): Card[] {
+export function cardsOfNode(
+  subject: Subject,
+  node: Node,
+  cardIndex?: Map<string, Card>,
+): Card[] {
   const ids = cardIdsOf(node);
   if (ids.length === 0) return [];
-  const byId = new Map<string, Card>();
-  for (const note of Object.values(subject.notes)) {
-    for (const card of note.cards) byId.set(card.id, card);
+  let byId = cardIndex;
+  if (!byId) {
+    byId = cardIndexOfNotes(subject.notes);
   }
   const out: Card[] = [];
   for (const id of ids) {
@@ -118,4 +139,21 @@ export function cardsOfNode(subject: Subject, node: Node): Card[] {
     if (card) out.push(card);
   }
   return out;
+}
+
+/**
+ * 全科卡索引缓存
+ *
+ * cardsOfNode 不传索引时要扫全科每张卡建一张表 —— 点一次卡片徽标就建一次，
+ * 卡一多就白烧。写库是写时复制（整库克隆），notes 这张表的引用每次写库都会换，
+ * 缓存跟着换键自动作废，拿不到旧卡。
+ */
+const noteCardIndexCache = new WeakMap<Record<string, Note>, Map<string, Card>>();
+
+function cardIndexOfNotes(notes: Record<string, Note>): Map<string, Card> {
+  const hit = noteCardIndexCache.get(notes);
+  if (hit) return hit;
+  const idx = cardIndexOf(Object.values(notes));
+  noteCardIndexCache.set(notes, idx);
+  return idx;
 }

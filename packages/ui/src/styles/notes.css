@@ -139,6 +139,20 @@
   transition: border-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
 }
 
+.mm-deck-top.mm-deck-top-row2 {
+  padding-top: var(--s-2);
+}
+
+/* 造卡台的章芯片：新卡落进这一章；比科目芯片矮一档，可截断 */
+.mm-deck-chapter {
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  font-size: var(--fs-small);
+  font-weight: 500;
+  color: var(--dim);
+}
+
 .mm-deck-chip:hover {
   border-color: var(--accent-line);
 }
@@ -747,6 +761,14 @@
   display: none;
 }
 
+/* 桌面鼠标没有横向滑动的手势：芯片换行铺开，后段章节才点得到 */
+@media (hover: hover) and (pointer: fine) {
+  .mm-chapter-scroll {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}
+
 .mm-chapter-chip {
   display: inline-flex;
   align-items: stretch;
@@ -916,6 +938,60 @@
 
 .mm-chapter-target-row input {
   accent-color: var(--accent);
+}
+
+/* 「复制 / 移到其他科目」弹框：科目单选 + 模式单选 */
+.mm-transfer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.mm-transfer-subjects {
+  max-height: 38vh;
+}
+
+.mm-transfer-modes {
+  max-height: none;
+}
+
+.mm-transfer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-transfer-meta {
+  flex: 0 0 auto;
+  color: var(--dim);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mm-transfer-divider {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--line);
+}
+
+.mm-transfer-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mm-transfer-mode-label {
+  color: var(--ink);
+}
+
+.mm-transfer-mode-desc {
+  color: var(--dim);
+  font-size: var(--fs-small);
+  line-height: 1.35;
 }
 
 .mm-note-card-list {
@@ -1125,6 +1201,12 @@
   border-radius: 2px;
 }
 
+/* 隐藏标记〖〗 编辑态：和关键词同一块底色，不另加字重/字距，否则和 textarea 错位 */
+.mm-kw-edit.hide {
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+}
+
 /* 括号隐形但占位，保证折行与 textarea 完全一致 */
 .mm-kw-bracket {
   visibility: hidden;
@@ -1134,7 +1216,9 @@
   position: fixed;
   z-index: 60;
   display: none;
+  gap: 4px;
   box-shadow: var(--el-2);
+  border-radius: var(--r-2, 8px);
 }
 
 .mm-kw-float.on {
@@ -1528,6 +1612,21 @@
   opacity: 1;
 }
 
+/* 隐藏标记〖〗：落态和关键词共用底色；收成 ▢ 时用虚线底边提示「点一下能看」 */
+.mm-kw.hide {
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+}
+
+.mm-kw.hide.masked {
+  background: transparent;
+  border-bottom: 1px dashed var(--kw-ink);
+  color: var(--kw-ink);
+  opacity: 0.6;
+  font-weight: 500;
+  letter-spacing: 2px;
+}
+
 /* ─────────────────────────── 小按钮 / 状态 ─────────────────────────── */
 
 .mm-btn-sm {
@@ -1769,11 +1868,24 @@
     display: none;
   }
 
+  /* 手机卡库：一屏一张的翻页容器接管（桌面基线 .mm-lib-feed{display:none} 在下面，
+     所以这里必须把特异性抬到 .mm-notes-pane.feeding 才不被同特异性后写盖掉） */
+  .mm-notes-pane.feeding .mm-lib-feed {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
+
   /* ── 造卡台：顶部芯片、底部按钮都按 44 走 ── */
   .mm-deck-chip,
   .mm-deck-lib {
     height: 44px;
     font-size: var(--fs-body);
+  }
+
+  .mm-deck-chapter {
+    height: 36px;
   }
 
   .mm-deck-foot {
@@ -1798,6 +1910,12 @@
   /* 手机块的后规则会盖掉基座的 fs-lead，标题字号要再钉回来 */
   .mm-deck-question {
     font-size: var(--fs-lead);
+    /* 问题框默认给两行（行高 1.4）：长问句一上来就看得全，不必等它自己长高；
+       仍然自适应，内容超过两行照旧往下长。box-sizing 是 border-box（全局 *），
+       所以除文字外还要扣掉上下 padding 与底边线。 */
+    min-height: calc(2.8em + var(--s-1) + var(--s-2) + 1px);
+    padding-top: 10px;
+    padding-bottom: 10px;
   }
 
   /* ── 科目弹层：行高照 44，底部让过手势条 ── */
@@ -1992,6 +2110,312 @@
   .mm-pick-text {
     font-size: var(--fs-body);
   }
+
+  /* ── 手机卡库：一屏一张的竖向翻页 ──
+     桌面：翻页容器整块不出现，原来的长列表照常（.mm-note-card-list）。
+     手机：反过来 —— 长列表收掉，翻页容器接管。 */
+  .mm-notes-pane.feeding .mm-note-card-list {
+    display: none;
+  }
+
+  /* 翻页模式下页头只留一行：‹ | 科目名 ▾ | 🔍 | ☑ | ▶ 背诵。
+     搜索框默认收起（点 🔍 才露），统计 / 导入 / 新建章节在这里都收掉；
+     章节条只留一排芯片。这里是「一屏一张」的地盘，屏高被 chrome 吃掉就不是一张了。
+     heading 用 display:contents 拆开，让它的孩子直接进 head 的网格。 */
+  .mm-notes-pane.feeding .mm-note-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--s-1);
+    row-gap: 0;
+    padding: var(--s-1) 0 var(--s-2);
+  }
+
+  .mm-notes-pane.feeding .mm-note-heading {
+    display: contents;
+  }
+
+  .mm-notes-pane.feeding .mm-note-kicker-row {
+    display: contents;
+  }
+
+  .mm-notes-pane.feeding .mm-note-kicker,
+  .mm-notes-pane.feeding .mm-note-meta,
+  .mm-notes-pane.feeding .mm-note-back-text,
+  .mm-notes-pane.feeding .mm-note-title-row .mm-card-icon-btn {
+    display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-note-back {
+    grid-column: 1;
+    min-width: 40px;
+    height: 40px;
+    margin-bottom: 0;
+    padding: 0;
+    font-size: 24px;
+    line-height: 1;
+  }
+
+  .mm-notes-pane.feeding .mm-note-title-row {
+    grid-column: 2;
+    min-width: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  /* 科目名一行放完：名字太长就省略，不把页头撑成两行 */
+  .mm-notes-pane.feeding .mm-note-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-lead);
+  }
+
+  .mm-notes-pane.feeding .mm-note-head-actions {
+    grid-column: 3;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: var(--s-1);
+    width: auto;
+    padding: 0;
+  }
+
+  /* 粘贴导入 / 新建章节在翻页里没有位置：导入在造卡台，章节由「☑」那条路管 */
+  .mm-notes-pane.feeding .mm-note-head-actions > .mm-btn {
+    display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-note-head-actions > .mm-btn.primary {
+    display: inline-flex;
+    align-items: center;
+    height: 40px;
+    padding: 0 var(--s-3);
+    white-space: nowrap;
+  }
+
+  /* 页头那两颗只在翻页里出现的工具：搜（收放搜索框）、勾选归章 */
+  .mm-feed-tools {
+    display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-feed-tools {
+    display: flex;
+    align-items: center;
+    gap: 0;
+  }
+
+  .mm-notes-pane.feeding .mm-feed-tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    font-size: var(--fs-lead);
+  }
+
+  /* 勾选归章时页头那两颗让位：那一排已经是操作行了 */
+  .mm-notes-pane.feeding:has(.mm-chapter-bar.picking) .mm-feed-tools {
+    display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-note-title-switch {
+    display: inline;
+    margin-left: 2px;
+    font-size: var(--fs-ui);
+    color: var(--dim);
+  }
+
+  .mm-notes-pane.feeding .mm-note-toolbar {
+    display: none;
+  }
+
+  /* 搜索框默认收起：页头那颗 🔍 点开才露（.searching 由脚本切） */
+  .mm-notes-pane.feeding .mm-lib-search {
+    display: none;
+    padding: 0 0 var(--s-2);
+  }
+
+  .mm-notes-pane.feeding.searching .mm-lib-search {
+    display: flex;
+  }
+
+  .mm-notes-pane.feeding .mm-chapter-bar {
+    padding: 0 0 var(--s-2);
+  }
+
+  /* 「☑ 选择」收成页头那颗图标；章节芯片只有当前章留 ⋯（重命名 / 删除） */
+  .mm-notes-pane.feeding .mm-chapter-select {
+    display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-chapter-chip:not(:has(.mm-chapter-pick.on)) .mm-chapter-more {
+    display: none;
+  }
+
+  .mm-lib-feed-bar {
+    padding: 0 0 var(--s-2);
+  }
+
+  /* 短视频那一条线：--feed-p 由 #syncFeedCount 写进来 */
+  .mm-lib-feed-progress {
+    height: 3px;
+    border-radius: var(--r-full);
+    background: var(--line-soft);
+    overflow: hidden;
+  }
+
+  .mm-lib-feed-progress > span {
+    display: block;
+    height: 100%;
+    width: calc(var(--feed-p, 0) * 100%);
+    border-radius: inherit;
+    background: var(--accent);
+    transition: width var(--d-2) var(--ease);
+  }
+
+  /* 怎么翻：只在第一张出现，翻过一次就看不见（占位留着，卡片高度不跳） */
+  .mm-lib-feed-hint {
+    flex: 0 0 auto;
+    height: 22px;
+    line-height: 22px;
+    text-align: center;
+    font-size: var(--fs-micro);
+    color: var(--dim);
+  }
+
+  .mm-lib-feed-hint.gone {
+    visibility: hidden;
+  }
+
+  /* 滚动区：一屏一张，滑到位就吸住（scroll-snap） */
+  .mm-lib-feed-scroller {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scroll-snap-type: y mandatory;
+    scroll-behavior: smooth;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .mm-lib-feed-scroller::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* 一屏一张：整页 = 滚动区可视高，多出来的答案在卡片内部滚（不把页撑高） */
+  .mm-lib-feed-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    padding-bottom: var(--s-3);
+  }
+
+  .mm-lib-feed-page > .mm-note-card {
+    flex: 1 1 auto;
+  }
+
+  /* 手机卡库一屏一张：每张卡撑满剩下的那一屏，多出的答案在卡片内部滚 */
+  .mm-lib-feed .mm-note-card {
+    min-height: 0;
+    overflow: auto;
+  }
+
+  /* 编辑行里的拖拽手柄在翻页里没有意义：行的父节点是一页（只有这一行），
+     拖不出顺序来，白占一个 44px 的位置 */
+  .mm-lib-feed .mm-card-grip {
+    display: none;
+  }
+
+  /* ── 阅读卡：默认只读 ──
+     手指在长答案上滑动只是滚字，不会像编辑行那样一碰就弹键盘、把半张卡顶出屏幕。 */
+  .mm-lib-feed .mm-feed-reader {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-3);
+    overflow: hidden;
+  }
+
+  .mm-feed-reader .mm-note-card-head {
+    flex: 0 0 auto;
+    margin-bottom: 0;
+  }
+
+  .mm-feed-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    scrollbar-width: none;
+  }
+
+  .mm-feed-body::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* 内容短就居中站着，长了先缩字号（--fit，脚本量出来写进 style），
+     缩到下限还放不下才顶到头在卡内滚。
+     auto 外边距不吃掉负空间（flex 的 safe 行为），开头不会被滚丢。 */
+  .mm-feed-inner {
+    --fit: 1;
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--s-4) * var(--fit, 1));
+  }
+
+  .mm-feed-q {
+    font: 600 var(--fs-study) / var(--lh-body) var(--font-display);
+    font-size: calc(var(--fs-study) * var(--fit, 1));
+    letter-spacing: 0.01em;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .mm-feed-a {
+    font-size: calc(var(--fs-lead) * var(--fit, 1));
+    line-height: var(--lh-body);
+    color: var(--ink-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* 问题在上、答案在下，中间一条细线把两段分开 */
+  .mm-feed-q + .mm-feed-a {
+    padding-top: calc(var(--s-4) * var(--fit, 1));
+    border-top: 1px solid var(--line-soft);
+  }
+
+  /* 挖空卡的「材料」一段：上下文，不是要背的东西 */
+  .mm-feed-context {
+    font-size: calc(var(--fs-ui) * var(--fit, 1));
+    line-height: var(--lh-ui);
+    color: var(--dim);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .mm-feed-empty {
+    font-size: var(--fs-body);
+    font-weight: 400;
+    color: var(--dim);
+  }
+}
+
+/* 桌面：翻页容器不出现（手机断点内才 display:flex） */
+.mm-lib-feed {
+  display: none;
+}
+
+/* 手机卡库：科目名旁边的换科箭头（造卡台那颗芯片在卡库页够不着） */
+.mm-note-title-switch {
+  display: none;
 }
 
 /* ─────────────────── 节点 ↔ 笔记卡：选卡弹层 ─────────────────── */
@@ -2007,10 +2431,28 @@
   width: 100%;
 }
 
+/* 章筛选和卡库页头那排芯片同一口径：触屏横滑一行，别堆成四行把列表挤没 */
 .mm-card-picker-filters {
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mm-card-picker-filters::-webkit-scrollbar {
+  display: none;
+}
+
+.mm-card-picker-filters .mm-btn {
+  flex: 0 0 auto;
+}
+
+/* 桌面鼠标没有横向滑动的手势：芯片换行铺开，后段章节才点得到 */
+@media (hover: hover) and (pointer: fine) {
+  .mm-card-picker-filters {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
 }
 
 .mm-card-picker-list {

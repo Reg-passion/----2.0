@@ -19,6 +19,10 @@ export interface AskTextOptions {
   okText?: string;
 }
 
+import { closeTopModal, createModalLayer, type ModalLayer } from "./modal.ts";
+
+let dialogSeq = 0;
+
 export interface ConfirmOptions {
   title: string;
   /** 支持 \n 换行（用 pre-line 渲染） */
@@ -51,34 +55,28 @@ interface MountSpec {
 }
 
 /**
- * 当前开着的对话框，按打开顺序压栈。
- *
- * 安卓返回键要知道「最上面那层能不能退」，而 mount 里的 finish 是闭包，外面拿不到，
- * 所以在这里留一个栈，closeTopDialog 负责从最上层往下退一格。
+ * 关掉最上面的弹层（等价于按取消 / Esc）；没开就返回 false，让调用方继续往下退。
+ * 栈在 modal.ts 里，对话框和粘贴导入共用。
  */
-const openDialogs: Array<() => void> = [];
-
-/** 关掉最上面的对话框（等价于按取消 / Esc）。没开就返回 false，让调用方继续往下退。 */
 export function closeTopDialog(): boolean {
-  const close = openDialogs[openDialogs.length - 1];
-  if (!close) return false;
-  close();
-  return true;
+  return closeTopModal();
 }
 
 function mount(spec: MountSpec): void {
   const opener = document.activeElement as HTMLElement | null;
 
-  const mask = document.createElement("div");
-  mask.className = "mm-modal-mask";
-
   const panel = document.createElement("div");
   panel.className = "mm-modal mm-modal-prompt";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
 
   const head = document.createElement("div");
   head.className = "mm-modal-head";
   const heading = document.createElement("div");
   heading.textContent = spec.title;
+  const headingId = `mm-dialog-title-${++dialogSeq}`;
+  heading.id = headingId;
+  panel.setAttribute("aria-labelledby", headingId);
   head.append(heading);
 
   const foot = document.createElement("div");
@@ -119,35 +117,20 @@ function mount(spec: MountSpec): void {
   foot.append(ok);
 
   panel.append(head, spec.body, foot);
-  mask.append(panel);
-  document.body.append(mask);
 
   let done = false;
+  let layer: ModalLayer | null = null;
   const dismiss = (): void => finish(spec.onCancel);
   const finish = (fn: () => void): void => {
     if (done) return;
     done = true;
-    const at = openDialogs.indexOf(dismiss);
-    if (at >= 0) openDialogs.splice(at, 1);
-    document.removeEventListener("keydown", onKey);
-    mask.remove();
-    if (opener?.isConnected) opener.focus();
+    layer?.close();
     fn();
   };
-  openDialogs.push(dismiss);
 
   const onKey = (e: KeyboardEvent): void => {
-    // 只认栈顶那一层：叠了框时，底下那层的监听器先注册、会先跑，
-    // 不加这道判据，按一次 Esc 关掉的是压在下面的框。
-    if (openDialogs[openDialogs.length - 1] !== dismiss) return;
     // 回车落在按钮上时交给按钮自己的默认动作：否则 Tab 到「取消」再回车会被当成确认
     if (e.key === "Enter" && e.target instanceof HTMLElement && e.target.closest("button")) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      finish(spec.onCancel);
-      return;
-    }
     if (e.key === "Enter" && spec.enterSubmits !== "never") {
       if (spec.enterSubmits === "modifier" && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -156,7 +139,8 @@ function mount(spec: MountSpec): void {
     }
   };
 
-  document.addEventListener("keydown", onKey);
+  layer = createModalLayer({ panel, opener, onDismiss: dismiss, onKey });
+  const mask = layer.mask;
   cancel?.addEventListener("click", () => finish(spec.onCancel));
   if (alt && spec.onAlt) alt.addEventListener("click", () => finish(spec.onAlt!));
   ok.addEventListener("click", () => finish(spec.onOk));

@@ -82,14 +82,27 @@ export function isCardType(v: unknown): v is CardType {
  * 一张卡在两次按键之间根本没变，重算纯属白烧。缓存键取原文，所以卡被就地改过也会自动失效；
  * 卡对象换了新引用（store 的写时复制）就自然丢掉旧缓存，不用手动清。
  */
-const haystackCache = new WeakMap<Card, { q: string; a: string; hay: string }>();
+const haystackCache = new WeakMap<Card, { q: string; a: string; hay: string; qPlain: string }>();
 
 export function cardHaystack(card: Card): string {
   const hit = haystackCache.get(card);
   if (hit && hit.q === card.question && hit.a === card.answer) return hit.hay;
-  const hay = `${plainForSearch(card.question)}\n${plainForSearch(card.answer)}`;
-  haystackCache.set(card, { q: card.question, a: card.answer, hay });
+  const qPlain = plainForSearch(card.question);
+  const hay = `${qPlain}\n${plainForSearch(card.answer)}`;
+  haystackCache.set(card, { q: card.question, a: card.answer, hay, qPlain });
   return hay;
+}
+
+/**
+ * 卡面（问题）的检索形态（去【】、小写）
+ *
+ * 搜索要单判「命中在不在问题里」（决定排序分 2 还是 1）。跟 cardHaystack
+ * 共用同一份缓存：问题没变就不重算一遍正则。
+ */
+export function cardQuestionPlain(card: Card): string {
+  const hit = haystackCache.get(card);
+  if (hit && hit.q === card.question) return hit.qPlain;
+  return plainForSearch(card.question);
 }
 
 /** 搜索词归一化；返回空串表示没在搜 */
@@ -98,7 +111,7 @@ export function normalizeQuery(raw: string): string {
 }
 
 function plainForSearch(text: string): string {
-  return toPlainText(text).replace(/[【】]/g, "").toLowerCase();
+  return toPlainText(text).replace(/[【】〖〗]/g, "").toLowerCase();
 }
 
 /** 往随身记里加一张卡 */
@@ -151,14 +164,79 @@ export function setCardType(note: Note, cardId: string, type: CardType): boolean
   return true;
 }
 
-/** 切换卡的星标 */
+/**
+ * 切换卡的星标
+ *
+ * 加星时卡会自己往上挪：落到它上面最近的那张星标卡的下面；
+ * 上面一张星标卡都没有，就落到卡库最顶上。
+ * 星标卡因此在顶上堆成一摞，一眼能看见「最近标了哪几张」。
+ *
+ * 取消星标把卡送回原位：加星时记下它当时排第几（starHome）、紧跟在谁后面
+ * （starAfter），取消时照着送回去 —— 加星上去、取消下来，一来一回回到原样。
+ * 老数据没有这两个字段 → 不知道原位，取消星标就原地不动，不乱搬用户排好的顺序。
+ */
 export function toggleCardStar(note: Note, cardId: string): boolean {
-  const card = note.cards.find((c) => c.id === cardId);
-  if (!card) return false;
-  if (card.star) delete card.star;
-  else card.star = 1;
+  const idx = note.cards.findIndex((c) => c.id === cardId);
+  if (idx < 0) return false;
+  const card = note.cards[idx]!;
+  if (card.star) {
+    delete card.star;
+    restoreStarHome(note.cards, idx, card);
+    delete card.starHome;
+    delete card.starAfter;
+    note.updatedAt = Date.now();
+    return true;
+  }
+  card.star = 1;
+  // 记下原位（挪动之前的位置），取消星标时好送回去
+  card.starHome = idx;
+  const above = note.cards[idx - 1];
+  if (above) card.starAfter = above.id;
+  const to = starSlot(note.cards, idx);
+  if (to !== idx) {
+    const [moved] = note.cards.splice(idx, 1);
+    note.cards.splice(to, 0, moved!);
+  }
   note.updatedAt = Date.now();
   return true;
+}
+
+/**
+ * 把取消星标的卡送回它加星前的原位
+ *
+ * 优先认「原位上头那张卡」（starAfter）：它还在就回到它下面 ——
+ * 中间别的卡被删了、被插了，这个锚点照样指得准。
+ * 锚点没了（那张卡被删）→ 退回用记下的下标 starHome，超出列表长度就搁末尾。
+ */
+function restoreStarHome(cards: Card[], idx: number, card: Card): void {
+  const home = card.starHome;
+  if (home === undefined) return; // 老数据：不知道原位，原地不动
+  cards.splice(idx, 1);
+  const anchor = card.starAfter
+    ? cards.findIndex((c) => c.id === card.starAfter)
+    : -1;
+  let to =
+    anchor >= 0
+      ? anchor + 1
+      : Math.max(0, Math.min(home, cards.length));
+  // 锚点后来也加了星：它已经在顶部星标区里，别把取消星标的卡塞进星标区中间
+  let starEnd = 0;
+  while (starEnd < cards.length && cards[starEnd]!.star) starEnd++;
+  if (to < starEnd) to = starEnd;
+  cards.splice(Math.min(to, cards.length), 0, card);
+}
+
+/**
+ * 加星的卡该落到哪个下标：上一张星标卡的下面；上面没星标卡就是最顶（0）
+ *
+ * cards 是「把要挪的卡摘出去之前」的顺序。锚点在 idx 上面，摘掉 idx
+ * 不会让锚点的下标变化，所以这个下标可以直接拿来插。
+ */
+function starSlot(cards: Card[], idx: number): number {
+  for (let i = idx - 1; i >= 0; i--) {
+    if (cards[i]!.star) return i + 1;
+  }
+  return 0;
 }
 
 /** 移动卡的位置（上移 / 下移） */
@@ -183,6 +261,8 @@ export function moveCard(note: Note, cardId: string, direction: -1 | 1): boolean
 export function moveCardTo(note: Note, cardId: string, toIndex: number): boolean {
   const idx = note.cards.findIndex((c) => c.id === cardId);
   if (idx < 0) return false;
+  // NaN / Infinity 不是有效落点：直接不动，别被 Math.trunc 夹到 0 把卡悄悄挪走
+  if (!Number.isFinite(toIndex)) return false;
 
   const last = note.cards.length - 1;
   const target = Math.max(0, Math.min(last, Math.trunc(toIndex)));
@@ -276,6 +356,55 @@ export function cardsInChapter(note: Note, chapterId: string): Card[] {
   return note.cards.filter((card) => card.chapterId === chapterId);
 }
 
+// ─────────────────────────── 跨科目复制 / 转移 ───────────────────────────
+
+/** 跨本子的卡：章节归属只在本科有意义，换了本子一律回到未分章 */
+function cardForTransfer(card: Card): Card {
+  const out: Card = { id: card.id, question: card.question, answer: card.answer };
+  if (card.type) out.type = card.type;
+  if (card.star) out.star = card.star;
+  // ★ 加星前的原位也要带过去：搬过去的加星卡取消星标时得能回到原位，
+  //   丢了 starHome / starAfter 就只能留在星标区里（restoreStarHome 直接返回）。
+  if (card.starHome !== undefined) out.starHome = card.starHome;
+  if (card.starAfter) out.starAfter = card.starAfter;
+  return out;
+}
+
+/**
+ * 把卡从一本随身记复制或搬到另一本
+ *
+ *   copy：目标库里放独立副本（新 id），源库原样保留 —— 两边各改各的
+ *   move：卡整体搬过去（保留 id），源库删除
+ *
+ * 两种都不带 chapterId：章节是本科的分组，章 id 到别的本子里对不上。
+ * 返回真正处理的卡数；同一本、没选中、选中 id 都已不在库里都返回 0。
+ */
+export function transferCards(
+  source: Note,
+  target: Note,
+  cardIds: Iterable<string>,
+  mode: "copy" | "move",
+): number {
+  if (source === target) return 0;
+  const ids = new Set(cardIds);
+  const picked = source.cards.filter((card) => ids.has(card.id));
+  if (picked.length === 0) return 0;
+
+  const now = Date.now();
+  if (mode === "move") {
+    source.cards = source.cards.filter((card) => !ids.has(card.id));
+    source.updatedAt = now;
+    target.cards.push(...picked.map(cardForTransfer));
+  } else {
+    // copy 不改源笔记：源内容一字未动，updatedAt 也不该动
+    target.cards.push(
+      ...picked.map((card) => ({ ...cardForTransfer(card), id: makeBlockId() })),
+    );
+  }
+  target.updatedAt = now;
+  return picked.length;
+}
+
 // ─────────────────────────── 快捷成卡 ───────────────────────────
 
 /**
@@ -294,15 +423,26 @@ export function cardFromText(text: string, isHeading = false): Card {
     .map((line) => line.trim())
     .filter(Boolean);
   const first = lines[0] ?? "";
-  const looksLikeQuestion =
-    /[？?]$/.test(first) ||
-    isHeading ||
-    /^(简述|为什么|如何|怎样|谈谈|试述|说明|分析|论述)/.test(first);
+  const looksLikeQuestion = isHeading || looksLikeQuestionText(first);
 
   if (looksLikeQuestion) {
     return createCard(first, lines.slice(1).join("\n"), "basic");
   }
   return createCard("", t, "basic");
+}
+
+/**
+ * 一行字像不像问句 —— 「首行当问题、其余当答案」的唯一判定
+ *
+ * ★ 以前有两份：快捷成卡 / 粘贴导入用一份（认「分析|论述」），
+ *   旧结构迁移用另一份（少这两个词，还多一个 40 字上限），
+ *   同一段「分析社会主义本质是什么？」从快捷输入进来是问答卡，从旧档迁移进来是答案卡。
+ */
+export function looksLikeQuestionText(first: string): boolean {
+  const t = first.trim();
+  if (!t) return false;
+  if (/[？?]$/.test(t)) return true;
+  return /^(简述|为什么|如何|怎样|谈谈|试述|说明|分析|论述)/.test(t);
 }
 
 // ─────────────────────────── 统计 ───────────────────────────
@@ -320,12 +460,26 @@ export function noteStats(note: Note): NoteStats {
   const stats: NoteStats = { cards: 0, basic: 0, cloze: 0, holes: 0, starred: 0 };
   for (const card of note.cards) {
     stats.cards++;
-    if (cardType(card) === "cloze") stats.cloze++;
-    else stats.basic++;
+    if (cardType(card) === "cloze") {
+      stats.cloze++;
+      // basic 答案里的普通括号不是挖空，只有挖空卡才计洞
+      stats.holes += holesOfAnswer(card.answer);
+    } else stats.basic++;
     if (card.star) stats.starred++;
-    stats.holes += countHoles(card.answer);
   }
   return stats;
+}
+
+/** 挖空数只取决于答案文本：同一段答案反复统计时不必重跑正则（上限防止无限增长） */
+const holesCache = new Map<string, number>();
+function holesOfAnswer(answer: string): number {
+  let n = holesCache.get(answer);
+  if (n === undefined) {
+    n = countHoles(answer);
+    if (holesCache.size >= 2000) holesCache.clear();
+    holesCache.set(answer, n);
+  }
+  return n;
 }
 
 export interface StudyOrderOptions {

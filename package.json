@@ -10,8 +10,8 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-assets.mjs",
     "sync:android": "node scripts/sync-android.mjs",
-    "icons": "python scripts/make-icons.py",
-    "splash": "python scripts/make-splash.py",
+    "icons": "node scripts/python.mjs scripts/make-icons.py",
+    "splash": "node scripts/python.mjs scripts/make-splash.py",
     "app-images": "npm run icons && npm run splash",
     "serve": "node scripts/serve.mjs"
   },

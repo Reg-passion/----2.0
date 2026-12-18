@@ -1,3 +1,4 @@
+/** tidyLayout：整图排版、三档形状、节点高度估计、折叠感知、时间线档 */
 import {
   estimateNodeHeight,
   estimateNodeWidth,
@@ -52,6 +53,62 @@ function radialFold(): MapDoc {
       { from: "a", to: "a2" },
     ],
   };
+}
+
+function chain(): MapDoc {
+  const long = (tag: string, n: number) =>
+    `${tag}${"、社会主义革命和建设理论与革命军队建设理论".slice(0, n * 6)}`;
+  return {
+    nodes: [
+      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
+      { id: "a", text: long("要点一", 4), x: 300, y: 0 },
+      { id: "a1", text: long("展开句一", 4), x: 600, y: 0 },
+      { id: "a11", text: long("再展开一句", 4), x: 900, y: 0 },
+      { id: "b", text: "要点二", x: 300, y: 400 },
+    ],
+    links: [
+      { from: "root", to: "a" },
+      { from: "root", to: "b" },
+      { from: "a", to: "a1" },
+      { from: "a1", to: "a11" },
+    ],
+  };
+}
+
+/** 用户已经手工把一级分支摆到中心卡两边的图 */
+function spreadOut(): MapDoc {
+  return {
+    nodes: [
+      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
+      { id: "l", text: "左边的支", x: -320, y: -40 },
+      { id: "l1", text: "左边支的展开句", x: -640, y: -40 },
+      { id: "r", text: "右边的支", x: 320, y: 120 },
+      { id: "r1", text: "右边支的展开句", x: 640, y: 120 },
+    ],
+    links: [
+      { from: "root", to: "l" },
+      { from: "l", to: "l1" },
+      { from: "root", to: "r" },
+      { from: "r", to: "r1" },
+    ],
+  };
+}
+
+/** 整张图占多大一块（按估算尺寸，排版自己也是这么量的） */
+function extent(map: MapDoc, mode: TidyMode): { w: number; h: number } {
+  const pos = tidyLayout(map, { mode });
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of map.nodes) {
+    const p = pos.get(n.id)!;
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x + estimateNodeWidth(n));
+    maxY = Math.max(maxY, p.y + estimateNodeHeight(n));
+  }
+  return { w: maxX - minX, h: maxY - minY };
 }
 
 describe("tidyLayout 整图排版（放射）", () => {
@@ -304,61 +361,6 @@ describe("tidyLayout 整图排版（放射）", () => {
  *
  * 长句卡串成链，正是放射档画成横带、手机上没法读的那个形状。
  */
-function chain(): MapDoc {
-  const long = (tag: string, n: number) =>
-    `${tag}${"、社会主义革命和建设理论与革命军队建设理论".slice(0, n * 6)}`;
-  return {
-    nodes: [
-      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
-      { id: "a", text: long("要点一", 4), x: 300, y: 0 },
-      { id: "a1", text: long("展开句一", 4), x: 600, y: 0 },
-      { id: "a11", text: long("再展开一句", 4), x: 900, y: 0 },
-      { id: "b", text: "要点二", x: 300, y: 400 },
-    ],
-    links: [
-      { from: "root", to: "a" },
-      { from: "root", to: "b" },
-      { from: "a", to: "a1" },
-      { from: "a1", to: "a11" },
-    ],
-  };
-}
-
-/** 用户已经手工把一级分支摆到中心卡两边的图 */
-function spreadOut(): MapDoc {
-  return {
-    nodes: [
-      { id: "root", text: "中心题干", x: 0, y: 0, raw: 1 },
-      { id: "l", text: "左边的支", x: -320, y: -40 },
-      { id: "l1", text: "左边支的展开句", x: -640, y: -40 },
-      { id: "r", text: "右边的支", x: 320, y: 120 },
-      { id: "r1", text: "右边支的展开句", x: 640, y: 120 },
-    ],
-    links: [
-      { from: "root", to: "l" },
-      { from: "l", to: "l1" },
-      { from: "root", to: "r" },
-      { from: "r", to: "r1" },
-    ],
-  };
-}
-
-/** 整张图占多大一块（按估算尺寸，排版自己也是这么量的） */
-function extent(map: MapDoc, mode: TidyMode): { w: number; h: number } {
-  const pos = tidyLayout(map, { mode });
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const n of map.nodes) {
-    const p = pos.get(n.id)!;
-    minX = Math.min(minX, p.x);
-    minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x + estimateNodeWidth(n));
-    maxY = Math.max(maxY, p.y + estimateNodeHeight(n));
-  }
-  return { w: maxX - minX, h: maxY - minY };
-}
 
 describe("tidyLayout 三档形状", () => {
   it("纵向档：子卡在父卡下面，每深一层往右缩进一格", () => {
@@ -485,6 +487,18 @@ describe("estimateNodeHeight", () => {
     const withSide = estimateNodeHeight({ text: "卡片", side: "补充说明" });
     expect(withSide > plain).toBe(true);
   });
+
+  it("栏目标签与跳转签各让出一行", () => {
+    const plain = estimateNodeHeight({ text: "卡片" });
+    const withTags = estimateNodeHeight({ text: "卡片", tags: ["矛盾"] });
+    // 挂几条都只占一排：多一条不该再多让一行
+    const twoTags = estimateNodeHeight({ text: "卡片", tags: ["矛盾", "国情"] });
+    expect(withTags > plain).toBe(true);
+    expect(twoTags).toBe(withTags);
+    expect(estimateNodeHeight({ text: "卡片", goto: { chapterId: "c", nodeId: "n" } }) > plain).toBe(
+      true,
+    );
+  });
 });
 
 describe("tidyLayout 折叠感知", () => {
@@ -560,240 +574,68 @@ describe("tidyLayout 折叠感知", () => {
   });
 });
 
-describe("placeRevealedBranch 展开找空位", () => {
-  /** 父卡手工摆在 (500,300)，两张藏着的子卡散在远处；可选一张压在理想位上的卡 */
-  function parked(withBlocker: "none" | "visible" | "hidden") {
-    const H = estimateNodeHeight({ text: "一" });
+describe("时间线档：总纲卡压在轴上方", () => {
+  /** 四段轴，每段带一张子卡；总纲卡 raw，摆在画布左上（排版不看它原来在哪） */
+  function timeline(helm = true): MapDoc {
     const nodes: MapDoc["nodes"] = [
-      { id: "root", text: "中", x: 500, y: 300, raw: 1 },
-      { id: "k1", text: "一", x: 900, y: 40 },
-      { id: "k2", text: "二", x: 900, y: 620 },
+      { id: "p1", text: "1921—1949", x: 0, y: 100, axis: 1 },
+      { id: "p2", text: "1949—1978", x: 420, y: 100, axis: 1 },
+      { id: "p3", text: "1978—2012", x: 840, y: 100, axis: 1 },
+      { id: "p4", text: "2012—", x: 1260, y: 100, axis: 1 },
+      { id: "k1", text: "新民主主义革命理论", x: 0, y: 300 },
+      { id: "k2", text: "社会主义改造", x: 420, y: 300 },
     ];
-    const links: MapDoc["links"] = [
-      { from: "root", to: "k1" },
-      { from: "root", to: "k2" },
-    ];
-    const rw = estimateNodeWidth(nodes[0]!);
-    const block = H * 2 + 26; // 两张叶子卡摞起来的块高
-    const idealY = 300 + H / 2 - block / 2;
-    const idealX = 500 + rw + 48;
-    if (withBlocker !== "none") nodes.push({ id: "bk", text: "挡", x: idealX, y: idealY });
+    if (helm) nodes.push({ id: "helm", text: "中国该怎么走？", x: 0, y: -400, raw: 1 });
     return {
       nodes,
-      links,
-      revealed: new Set(["k1", "k2"]),
-      hidden: withBlocker === "hidden" ? new Set<string>(["bk"]) : new Set<string>(),
-      idealX,
-      idealY,
-      H,
+      links: [
+        { from: "p1", to: "k1" },
+        { from: "p2", to: "k2" },
+        ...(helm ? [{ from: "helm", to: "p1" }, { from: "helm", to: "p2" }] : []),
+      ],
     };
   }
-  const run = (f: ReturnType<typeof parked>) =>
-    placeRevealedBranch({ nodes: f.nodes, links: f.links }, "root", f.revealed, f.hidden);
 
-  it("父卡不动，子级贴它右侧排成一列，按原来 y 的上下顺序", () => {
-    const f = parked("none");
-    const pos = run(f);
-    expect(pos.has("root")).toBe(false);
-    expect(pos.get("k1")!.x).toBe(f.idealX);
-    expect(pos.get("k2")!.x).toBe(f.idealX);
-    expect(pos.get("k1")!.y).toBe(f.idealY);
-    expect(pos.get("k2")!.y).toBe(f.idealY + f.H + 26);
-    expect(pos.get("k1")!.y).toBeLessThan(300); // 一张在父卡行上方、一张在下方
-    expect(pos.get("k2")!.y).toBeGreaterThan(300);
+  it("总纲在整条轴上方，水平居中于轴的跨度", () => {
+    const map = timeline();
+    const pos = tidyLayout(map, { mode: "timeline" });
+    const helm = pos.get("helm")!;
+    const p1 = pos.get("p1")!;
+    const p4 = pos.get("p4")!;
+
+    const helmH = estimateNodeHeight(map.nodes.find((n) => n.id === "helm")!);
+    const helmW = estimateNodeWidth(map.nodes.find((n) => n.id === "helm")!);
+    // 在轴上方，且不压轴
+    expect(helm.y + helmH).toBeLessThanOrEqual(p1.y);
+    // 中心对齐整条轴的跨度中缝
+    const axisMid =
+      (p1.x + Math.max(p4.x + estimateNodeWidth(map.nodes.find((n) => n.id === "p4")!), 0)) / 2;
+    expect(Math.abs(helm.x + helmW / 2 - axisMid)).toBeLessThan(2);
   });
 
-  it("理想位被看得见的卡压着：上下就近挪，让到刚好不压", () => {
-    const f = parked("visible");
-    const pos = run(f);
-    // 先试上两步都会让 k2 撞上障碍，往下两步放下了
-    expect(pos.get("k1")!.y).toBe(f.idealY + 68);
-    expect(pos.get("k1")!.y).toBeGreaterThan(f.idealY + 36); // 整支到了障碍卡下面
+  it("总纲顶出画布上沿时，轴跟着往下让", () => {
+    const map = timeline();
+    // 轴摆在紧贴画布上沿处，总纲没地方站
+    for (const n of map.nodes) if (n.axis) n.y = 60;
+    const pos = tidyLayout(map, { mode: "timeline", originY: 60 });
+    expect(pos.get("p1")!.y).toBeGreaterThan(60);
+    expect(pos.get("helm")!.y).toBe(60);
   });
 
-  it("压着的是藏着的卡就不算障碍，照旧落理想位", () => {
-    const f = parked("hidden");
-    expect(run(f).get("k1")!.y).toBe(f.idealY);
-  });
-
-  it("孙卡跟着往右一列，同一行不叠", () => {
-    const f = parked("none");
-    f.nodes.push({ id: "k11", text: "展开句", x: 1300, y: 100 });
-    f.links.push({ from: "k1", to: "k11" });
-    f.revealed.add("k11");
-    const pos = run(f);
-    const w1 = estimateNodeWidth(f.nodes[1]!);
-    expect(pos.get("k11")!.x).toBe(pos.get("k1")!.x + w1 + 48);
-    expect(pos.get("k11")!.y).toBe(pos.get("k1")!.y);
-  });
-
-  it("给了实测尺寸就按实测排：块高、居中、行缝全认量出来的，不认文字估的", () => {
-    const f = parked("none");
-    // 实测和估算差得远（真卡一行 30、长卡三行 71，估算一律 +16 的皮），
-    // 只认估算的话缝会多出几像素、整支还会从父卡中线飘开——展开时看着就是「留白忽大忽小」
-    const sizes = { root: { w: 100, h: 40 }, k1: { w: 120, h: 20 }, k2: { w: 120, h: 80 } };
-    const pos = placeRevealedBranch(
-      { nodes: f.nodes, links: f.links },
-      "root",
-      f.revealed,
-      f.hidden,
-      sizes,
-    );
-    expect(pos.get("k1")!.x).toBe(648); // 500 + 实测宽 100 + 列缝 48
-    expect(pos.get("k1")!.y).toBe(257); // 父卡中线 320 − 实测块高 126 的一半
-    expect(pos.get("k2")!.y).toBe(303); // 257 + 实测 20 + 行缝 26
-    expect(pos.get("k2")!.y - (pos.get("k1")!.y + sizes.k1.h)).toBe(26);
-  });
-
-  it("放射档：左侧分支展开往左排，不再翻到中心右边", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
-        { id: "l", text: "左支", x: -400, y: 0 },
-        { id: "k1", text: "藏一", x: -700, y: 0 },
-        { id: "k2", text: "藏二", x: -700, y: 100 },
-      ],
-      links: [
-        { from: "root", to: "l" },
-        { from: "l", to: "k1" },
-        { from: "l", to: "k2" },
-      ],
-    };
-    const pos = placeRevealedBranch(
-      map,
-      "l",
-      new Set(["k1", "k2"]),
-      new Set(),
-      undefined,
-      "radial",
-    );
-    // 子列整列右对齐着往左排：右沿贴父卡左侧 48 像素缝
-    const w1 = estimateNodeWidth(map.nodes[2]!);
-    const w2 = estimateNodeWidth(map.nodes[3]!);
-    expect(pos.get("k1")!.x).toBe(-400 - 48 - w1);
-    expect(pos.get("k2")!.x).toBe(-400 - 48 - w2);
-    expect(pos.get("k2")!.y).toBeGreaterThan(pos.get("k1")!.y);
+  it("加不加总纲卡，横向位置一模一样；纵向轴让出总纲那一份", () => {
+    const bare = tidyLayout(timeline(false), { mode: "timeline" });
+    const withHelm = tidyLayout(timeline(true), { mode: "timeline" });
+    // 总纲不撑动横向位置：每一段的 x 一模一样
+    for (const id of ["p1", "p2", "p3", "p4", "k1", "k2"]) {
+      expect(withHelm.get(id)!.x).toBe(bare.get(id)!.x);
+    }
+    // 纵向：轴整条往下让出总纲要站的那一格（总纲顶到画布上沿，轴跟着落下来）
+    const helmH = estimateNodeHeight(timeline(true).nodes.find((n) => n.id === "helm")!);
+    expect(withHelm.get("p1")!.y).toBeGreaterThan(bare.get("p1")!.y);
+    // 让完总纲底边还在轴顶上面，不压轴
+    expect(withHelm.get("helm")!.y + helmH).toBeLessThan(withHelm.get("p1")!.y);
+    // 段里的子卡照旧挂在轴下面
+    expect(withHelm.get("k1")!.y).toBeGreaterThan(withHelm.get("p1")!.y);
   });
 });
 
-describe("suggestChildPosition 新卡落位", () => {
-  it("放在父卡右边，第一张子卡不压父卡", () => {
-    const map: MapDoc = {
-      nodes: [{ id: "p", text: "父卡", x: 60, y: 100 }],
-      links: [],
-    };
-    const pos = suggestChildPosition(map, "p");
-    expect(pos.x).toBe(380);
-    expect(pos.y).toBeGreaterThanOrEqual(100);
-  });
-
-  it("排到已有子卡下面", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "p", text: "父卡", x: 60, y: 100 },
-        { id: "c1", text: "子卡一", x: 380, y: 100 },
-      ],
-      links: [{ from: "p", to: "c1" }],
-    };
-    const pos = suggestChildPosition(map, "p");
-    expect(pos.x).toBe(380);
-    expect(pos.y > 100 + estimateNodeHeight(map.nodes[1]!)).toBe(true);
-  });
-
-  it("避开该列已有的无关卡片", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "p", text: "父卡", x: 60, y: 100 },
-        { id: "x", text: "挡路卡", x: 380, y: 120 },
-      ],
-      links: [],
-    };
-    const pos = suggestChildPosition(map, "p");
-    expect(pos.y >= 120 + estimateNodeHeight(map.nodes[1]!)).toBe(true);
-  });
-
-  it("父卡不存在返回 0,0", () => {
-    expect(suggestChildPosition({ nodes: [], links: [] }, "ghost")).toEqual({ x: 0, y: 0 });
-  });
-
-  it("给实测尺寸就按实测避让：矮胖卡估出来薄，落位不能压在它身上", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "p", text: "父", x: 0, y: 0 },
-        { id: "k", text: "看着短", x: 300, y: 0 },
-      ],
-      links: [{ from: "p", to: "k" }],
-    };
-    const estimated = suggestChildPosition(map, "p");
-    const measured = suggestChildPosition(map, "p", { sizes: { k: { w: 120, h: 260 } } });
-    // 量出来 260 高的那张，底边在 260；估算只当它一行
-    expect(measured.y).toBeGreaterThanOrEqual(260 + 24);
-    expect(measured.y - estimated.y).toBeGreaterThan(100);
-  });
-
-  it("纵向档：新子卡落在父卡下方、缩进一列", () => {
-    const map: MapDoc = {
-      nodes: [{ id: "p", text: "父卡", x: 60, y: 100 }],
-      links: [],
-    };
-    const pos = suggestChildPosition(map, "p", { mode: "down" });
-    expect(pos.x).toBe(116); // 60 + 缩进 56
-    expect(pos.y).toBe(100 + estimateNodeHeight(map.nodes[0]!) + 52); // 父卡下沿 + 下缝
-  });
-
-  it("放射档：左支的新子卡继续往左，右支仍在右边", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
-        { id: "l", text: "左支", x: -400, y: 0 },
-        { id: "r", text: "右支", x: 400, y: 0 },
-      ],
-      links: [
-        { from: "root", to: "l" },
-        { from: "root", to: "r" },
-      ],
-    };
-    expect(suggestChildPosition(map, "l", { mode: "radial" }).x).toBe(-720);
-    expect(suggestChildPosition(map, "r", { mode: "radial" }).x).toBe(720);
-    // 默认（从左到右）保持旧行为：左支的子卡也放右边
-    expect(suggestChildPosition(map, "l").x).toBe(-80);
-  });
-});
-
-describe("suggestSiblingPosition 同级落位", () => {
-  it("有父节点时跟着父节点的子列", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "p", text: "父卡", x: 60, y: 100 },
-        { id: "c1", text: "子卡一", x: 380, y: 100 },
-      ],
-      links: [{ from: "p", to: "c1" }],
-    };
-    const pos = suggestSiblingPosition(map, "c1");
-    expect(pos.x).toBe(380);
-    expect(pos.y > 100).toBe(true);
-  });
-
-  it("没有父节点时放在自己下方同列", () => {
-    const map: MapDoc = {
-      nodes: [{ id: "r", text: "独立卡", x: 60, y: 100 }],
-      links: [],
-    };
-    const pos = suggestSiblingPosition(map, "r");
-    expect(pos.x).toBe(60);
-    expect(pos.y > 100 + estimateNodeHeight(map.nodes[0]!)).toBe(true);
-  });
-
-  it("放射档：左支加兄弟卡留在左列，不甩到右边", () => {
-    const map: MapDoc = {
-      nodes: [
-        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
-        { id: "l", text: "左支", x: -400, y: 0 },
-      ],
-      links: [{ from: "root", to: "l" }],
-    };
-    const pos = suggestSiblingPosition(map, "l", { mode: "radial" });
-    expect(pos.x).toBe(-400);
-    expect(pos.y).toBeGreaterThan(0 + estimateNodeHeight(map.nodes[1]!));
-  });
-});

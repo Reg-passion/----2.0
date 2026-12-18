@@ -2,6 +2,9 @@ import {
   SNAPSHOT_HEAP_RATIO,
   UNDO_BUDGET_BYTES,
   UNDO_STEPS,
+  type DbSizeState,
+  freshDbBytes,
+  markDbChanged,
   trimUndoStack,
 } from "./undo.ts";
 
@@ -52,5 +55,58 @@ describe("trimUndoStack", () => {
     const one = [1];
     trimUndoStack(one, 100 * 1024 * 1024);
     expect(one).toEqual([1]);
+  });
+});
+
+describe("库大小的新鲜度（撤销预算按改完的尺寸算）", () => {
+  it("库没改过：直接用上次量的值，不再量一遍", () => {
+    const state: DbSizeState = { bytes: 1000, stale: false };
+    let calls = 0;
+    const bytes = freshDbBytes(state, () => {
+      calls += 1;
+      return 9999;
+    });
+    expect(bytes).toBe(1000);
+    expect(calls).toBe(0);
+  });
+
+  it("库改过了：现量一次，按改完的尺寸算", () => {
+    const state: DbSizeState = { bytes: 1000, stale: false };
+    markDbChanged(state);
+    let calls = 0;
+    const bytes = freshDbBytes(state, () => {
+      calls += 1;
+      return 4000;
+    });
+    expect(bytes).toBe(4000);
+    expect(calls).toBe(1);
+    expect(state.stale).toBe(false);
+  });
+
+  it("量过之后不重复量（没再改过就一直用这个值）", () => {
+    const state: DbSizeState = { bytes: 1000, stale: false };
+    markDbChanged(state);
+    expect(freshDbBytes(state, () => 4000)).toBe(4000);
+    let calls = 0;
+    expect(
+      freshDbBytes(state, () => {
+        calls += 1;
+        return 9999;
+      }),
+    ).toBe(4000);
+    expect(calls).toBe(0);
+  });
+
+  it("库胀大之后裁剪按新尺寸收口：用旧尺寸会多留几步", () => {
+    const state: DbSizeState = { bytes: 1024 * 1024, stale: false };
+    const oldStack = Array.from({ length: 40 }, (_, i) => i);
+    trimUndoStack(oldStack, state.bytes); // 按旧尺寸：1MB JSON ≈ 2.5MB 堆/步
+    markDbChanged(state);
+    const newStack = Array.from({ length: 40 }, (_, i) => i);
+    trimUndoStack(newStack, freshDbBytes(state, () => 8 * 1024 * 1024)); // 改完是 8MB
+    expect(newStack.length).toBeLessThan(oldStack.length);
+    expect(oldStack.length).toBe(
+      Math.floor(UNDO_BUDGET_BYTES / (1024 * 1024 * SNAPSHOT_HEAP_RATIO)),
+    );
   });
 });

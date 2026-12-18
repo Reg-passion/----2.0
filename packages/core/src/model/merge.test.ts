@@ -326,6 +326,99 @@ describe("mergeIntoDB 只加不改", () => {
     expect(current.subjects["s_pol"]!.chapters["c1"]!.name).toBe("导论");
   });
 
+  it("新章节点挂的 note 跟着随身记并到目标本上，不留悬空引用", () => {
+    const current = baseDB();
+    const incoming = emptyDB();
+    const pol = emptySubject("s_pol", "政治");
+    const c3 = emptyChapter("c3", "新章");
+    c3.map.nodes = [{ id: "n3", text: "题", x: 0, y: 0, note: "nt2" }];
+    pol.order = ["c3"];
+    pol.chapters = { c3 };
+    pol.notes = {
+      nt2: {
+        id: "nt2",
+        title: "随身记",
+        cards: [{ id: "b9", question: "新卡", answer: "a" }],
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    };
+    incoming.subjects = { s_pol: pol };
+    incoming.subjectOrder = ["s_pol"];
+
+    mergeIntoDB(current, incoming);
+
+    const node = current.subjects["s_pol"]!.chapters["c3"]!.map.nodes[0]!;
+    expect(node.note).toBe("nt1");
+    expect(current.subjects["s_pol"]!.notes["nt1"]).toBeDefined();
+  });
+
+  it("接过来的总图是独立副本，改当前库不会改到备份", () => {
+    const current = baseDB();
+    const incoming = emptyDB();
+    const pol = emptySubject("s_pol", "政治");
+    pol.overview = {
+      nodes: [
+        { id: "ax", text: "轴", x: 0, y: 0, axis: 1 },
+        { id: "r1", text: "引用", x: 0, y: 100, ref: { chapterId: "c1", nodeId: "n1" } },
+      ],
+      links: [{ from: "ax", to: "r1" }],
+    };
+    incoming.subjects = { s_pol: pol };
+    incoming.subjectOrder = ["s_pol"];
+
+    mergeIntoDB(current, incoming);
+
+    const ov = current.subjects["s_pol"]!.overview!;
+    expect(ov).not.toBe(pol.overview);
+    ov.nodes[1]!.text = "改当前库";
+    expect(pol.overview.nodes[1]!.text).toBe("引用");
+  });
+
+  it("合并后总图节点上指向被弃章的引用被摘掉，指向并进来的卡跟着重指", () => {
+    const current = baseDB();
+    current.subjects["s_pol"]!.notes["nt1"]!.cards = [
+      { id: "b1", question: "老卡", answer: "a" },
+    ];
+    const incoming = emptyDB();
+    const pol = emptySubject("s_pol", "政治");
+    // 备份总图里既引用被剔掉的章，又挂了一张重复卡
+    pol.chapters = {};
+    pol.order = [];
+    const c1 = emptyChapter("c1", "被剔的章");
+    c1.map.nodes = [{ id: "nx", text: "x", x: 0, y: 0 }];
+    pol.chapters["c1"] = c1;
+    pol.order = ["c1"];
+    pol.notes = {
+      nt2: {
+        id: "nt2",
+        title: "随身记",
+        cards: [
+          { id: "b1", question: "老卡", answer: "a" },
+          { id: "b9", question: "新卡", answer: "z" },
+        ],
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    };
+    pol.overview = {
+      nodes: [
+        { id: "dead", text: "死引用", x: 0, y: 0, ref: { chapterId: "c1", nodeId: "nx" } },
+        { id: "kept", text: "旧快照", x: 0, y: 100, cards: ["b1"] },
+      ],
+      links: [],
+    };
+    incoming.subjects = { s_pol: pol };
+    incoming.subjectOrder = ["s_pol"];
+
+    mergeIntoDB(current, incoming);
+
+    const ov = current.subjects["s_pol"]!.overview!;
+    expect(ov.nodes[0]!.ref).toBeUndefined();
+    expect(ov.nodes[0]!.text).toBe("死引用");
+    expect(ov.nodes[1]!.cards).toEqual(["b1"]);
+  });
+
   it("新学科里的章 ID 也算占用，后来的学科不能再带同 ID 章", () => {
     const current = baseDB();
     const incoming = emptyDB();
@@ -347,5 +440,39 @@ describe("mergeIntoDB 只加不改", () => {
     expect(result.chapters).toBe(1);
     expect(result.same).toBe(1);
     expect(current.subjects["s_geo"]!.chapters["h1"]).toBeUndefined();
+  });
+
+  it("并进来的备份不被就地改写：调用方手里那份还是原样", () => {
+    const current = baseDB();
+    current.subjects["s_pol"]!.notes["nt1"]!.cards = [
+      { id: "b1", question: "老卡", answer: "a" },
+    ];
+    const incoming = emptyDB();
+    const pol = emptySubject("s_pol", "政治");
+    const c3 = emptyChapter("c3", "新章");
+    c3.map.nodes = [{ id: "n3", text: "题", x: 0, y: 0, cards: ["b1"] }];
+    pol.order = ["c3"];
+    pol.chapters = { c3 };
+    pol.notes = {
+      nt2: {
+        id: "nt2",
+        title: "随身记",
+        cards: [{ id: "b1", question: "同名不同卡", answer: "z" }],
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    };
+    incoming.subjects = { s_pol: pol };
+    incoming.subjectOrder = ["s_pol"];
+
+    mergeIntoDB(current, incoming);
+
+    // 备份里的卡 id 没被改（合并时重发 id 只发生在并进来的副本上）
+    expect(incoming.subjects["s_pol"]!.notes["nt2"]!.cards[0]!.id).toBe("b1");
+    // 备份里的节点引用也没被改指
+    expect(incoming.subjects["s_pol"]!.chapters["c3"]!.map.nodes[0]!.cards).toEqual(["b1"]);
+    // 并进来的卡是独立的一份，不是备份那张
+    const merged = current.subjects["s_pol"]!.notes["nt1"]!.cards[1]!;
+    expect(merged).not.toBe(incoming.subjects["s_pol"]!.notes["nt2"]!.cards[0]);
   });
 });

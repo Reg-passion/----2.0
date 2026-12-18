@@ -16,5 +16,11 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["test-globals.d.ts", "packages/*/src/**/*.ts", "apps/*/src/**/*.ts"]
+  "include": [
+    "test-globals.d.ts",
+    "test-node.d.ts",
+    "packages/*/src/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "scripts/**/*.test.ts"
+  ]
 }

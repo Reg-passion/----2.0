@@ -73,6 +73,22 @@
   --branch-2: #8b9097;
   --branch-3: #9ba0a7;
 
+  /* 来源章色：只在关联总图的来源角签与引用卡左轨上出现。
+     整站是纸与墨，这六档压到同一个低彩度、同一档明度上 ——
+     够分出「这张卡来自哪一章」，又不会把总图画成一张彩图。 */
+  --tone-0: #4c5aa8;
+  --tone-1: #2f7d63;
+  --tone-2: #9a6413;
+  --tone-3: #a1466b;
+  --tone-4: #3d718f;
+  --tone-5: #6b5a9c;
+  --tone-soft-0: #eceefa;
+  --tone-soft-1: #e7f2ec;
+  --tone-soft-2: #f7efdf;
+  --tone-soft-3: #f8ebf1;
+  --tone-soft-4: #e8f1f6;
+  --tone-soft-5: #f0ecf8;
+
   /* ── 卡片层级：一律纸面，层级差只走字号字重，底色不动 ── */
   --lv0-bg: var(--paper);
   --lv0-border: var(--ink);
@@ -289,6 +305,20 @@
   --branch-1: #8b8d93;
   --branch-2: #7c7e84;
   --branch-3: #6f7177;
+
+  /* 来源章色：墨底上提亮一档、彩度再压一点，六个色相仍分得开 */
+  --tone-0: #9aa8ee;
+  --tone-1: #7cc7a8;
+  --tone-2: #dfb267;
+  --tone-3: #e79bba;
+  --tone-4: #86bcd9;
+  --tone-5: #b9a6e8;
+  --tone-soft-0: #232741;
+  --tone-soft-1: #1c2f28;
+  --tone-soft-2: #33280f;
+  --tone-soft-3: #33202a;
+  --tone-soft-4: #1b2b34;
+  --tone-soft-5: #2a2438;
 
   /* 卡片层级：分离靠明度差，不靠阴影 */
   --lv2-bg: #222327;
@@ -511,23 +541,54 @@ body[data-pane="note"] .mm-crumb {
   display: none;
 }
 
-.mm-crumb strong {
+/* 路径里的每一节：能点的做成按钮，当前这一节只是文字 */
+.mm-crumb-seg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+button.mm-crumb-seg {
+  margin: 0 -4px;
+  padding: 2px 4px;
+  border-radius: var(--r-1);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition:
+    color var(--d-1) var(--ease),
+    background var(--d-1) var(--ease);
+}
+
+button.mm-crumb-seg:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.mm-crumb-seg[aria-current="page"] {
   color: var(--ink-2);
   font-weight: 600;
 }
 
-/* 路径与末节之间要有可见的层级符，光靠间距会糊成一串 */
-.mm-crumb strong::before {
-  content: "/";
+/* 层级符：光靠间距会糊成一串 */
+.mm-crumb-sep {
+  flex: none;
   margin: 0 var(--s-2);
   color: var(--faint);
-  font-weight: 400;
 }
 
-.mm-crumb span {
+/* 末节：当前选中的那张卡 */
+.mm-crumb-leaf {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  color: var(--ink-2);
+  font-weight: 600;
 }
 
 /* 写不进本机存储时的常驻徽标：平时整颗不出现，出现就不能消失到写成功为止 */
@@ -649,11 +710,15 @@ body[data-pane="note"] .mm-crumb {
   min-width: 0;
 }
 
-.mm-field-label {
+/* 只有顶栏「字号」用这个标签：笔记页的字段标签也叫 .mm-field-label（定义在 notes.css）。
+   以前两边同名同权重，notes.css 后加载 → 顶栏标签被改成笔记页那套字号和上下留白。
+   这里把顶栏这份限定在 .mm-tool-group 里，两边各管各的。 */
+.mm-tool-group .mm-field-label {
   color: var(--dim);
   font-size: var(--fs-badge);
   letter-spacing: var(--tr-label);
   white-space: nowrap;
+  margin: 0;
 }
 
 .mm-header-sep {
@@ -1149,6 +1214,11 @@ body[data-pane="note"] .mm-rail-map-only {
   transform: scale(0.96);
 }
 
+/* 章里回总图的第二个出口：叠在「章主图」下面，同一条导轨的延伸 */
+.mm-map-bus {
+  top: calc(var(--s-2) + 34px + 6px);
+}
+
 @keyframes mm-up-in {
   from {
     opacity: 0;
@@ -1231,7 +1301,8 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-note-content::-webkit-scrollbar,
 .mm-flip-face::-webkit-scrollbar,
 .mm-paste-preview::-webkit-scrollbar,
-.mm-rail-scroll::-webkit-scrollbar {
+.mm-rail-scroll::-webkit-scrollbar,
+.mm-card-picker-list::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
@@ -1241,7 +1312,8 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-note-content::-webkit-scrollbar-thumb,
 .mm-flip-face::-webkit-scrollbar-thumb,
 .mm-paste-preview::-webkit-scrollbar-thumb,
-.mm-rail-scroll::-webkit-scrollbar-thumb {
+.mm-rail-scroll::-webkit-scrollbar-thumb,
+.mm-card-picker-list::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: var(--r-2);
   background: var(--thumb);
@@ -1253,7 +1325,8 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-note-content::-webkit-scrollbar-thumb:hover,
 .mm-flip-face::-webkit-scrollbar-thumb:hover,
 .mm-paste-preview::-webkit-scrollbar-thumb:hover,
-.mm-rail-scroll::-webkit-scrollbar-thumb:hover {
+.mm-rail-scroll::-webkit-scrollbar-thumb:hover,
+.mm-card-picker-list::-webkit-scrollbar-thumb:hover {
   background: var(--thumb-hover);
   background-clip: padding-box;
 }
@@ -1262,7 +1335,8 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-subjects-list::-webkit-scrollbar-button,
 .mm-note-content::-webkit-scrollbar-button,
 .mm-flip-face::-webkit-scrollbar-button,
-.mm-rail-scroll::-webkit-scrollbar-button {
+.mm-rail-scroll::-webkit-scrollbar-button,
+.mm-card-picker-list::-webkit-scrollbar-button {
   display: none;
 }
 
@@ -1299,6 +1373,8 @@ body[data-pane="note"] .mm-rail-map-only {
   top: 0;
   pointer-events: none;
   transform-origin: 0 0;
+  /* 独立层叠上下文：节点内部 z-index（选中/编辑态 3+）不能盖过连线标签层（2） */
+  z-index: 1;
 }
 
 /* ★ 内容层只用 transform 动画，但不再常驻 will-change：
@@ -1595,6 +1671,8 @@ body[data-pane="note"] .mm-rail-map-only {
   min-width: 16px;
   height: 15px;
   padding: 0 4px;
+  /* <button>：字体跟正文走，别让浏览器默认字体掺进来 */
+  font-family: inherit;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-1);
   background: var(--kw-bg);
@@ -1653,6 +1731,13 @@ body[data-pane="note"] .mm-rail-map-only {
 /* 遮字时整块答案（含展开按钮）都不出现，避免提前露答案 */
 .mm-node.masked .mm-node-detail {
   display: none;
+}
+
+/* 总图里进入复习模式时，参考卡上的章节来源 / 「回总图」签会泄露这是哪一章的东西：
+   整卡保持同高（visibility 占位），连线与遮字盒不抖 */
+.mm-canvas.masking .mm-node.masked .mm-node-source,
+.mm-canvas.masking .mm-node.masked .mm-node-submap {
+  visibility: hidden;
 }
 
 /* 补充文字：展开后在卡片下方显示 */
@@ -1757,6 +1842,9 @@ body[data-pane="note"] .mm-rail-map-only {
   min-width: 22px;
   height: 14px;
   padding: 0 5px;
+  /* 这个签现在是 <button>：去掉浏览器自带的按钮外观，字体跟着正文走 */
+  appearance: none;
+  font-family: inherit;
   border: 1px solid var(--line);
   border-color: inherit;
   border-radius: 0 var(--r-1) var(--r-1) 0;
@@ -1875,6 +1963,9 @@ body[data-pane="note"] .mm-rail-map-only {
   width: 9px;
   height: 9px;
   margin-top: -4px;
+  padding: 0;
+  box-sizing: border-box;
+  appearance: none;
   border-radius: 50%;
   border: 1.5px solid var(--line-strong);
   background: var(--canvas);
@@ -1888,6 +1979,14 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-node:hover .mm-link-handle,
 .mm-node.sel .mm-link-handle,
 .mm-node.link-source .mm-link-handle {
+  opacity: 1;
+}
+
+/* 键盘 Tab 到这两个控件上时它们得看得见：
+   圆点平时是透明的（只在悬停/选中时显），折叠签展开态也是透明的 ——
+   焦点停在一个看不见的东西上，键盘用户等于卡住了。 */
+.mm-node .mm-link-handle:focus-visible,
+.mm-node .mm-fold-btn:focus-visible {
   opacity: 1;
 }
 
@@ -1964,6 +2063,9 @@ body[data-pane="note"] .mm-rail-map-only {
   display: flex;
   align-items: center;
   gap: var(--s-2);
+  /* 绝对定位 + left:50% 的自适应宽度只有半个画布宽，窄屏会把一行挤成三行；
+     宽度按内容算，再由 max-width 收在画布内 */
+  width: max-content;
   max-width: calc(100% - 32px);
   padding: 6px var(--s-2) 6px var(--s-3);
   border-radius: var(--r-3);
@@ -2066,6 +2168,346 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-empty-text span {
   color: var(--dim);
   font-size: var(--fs-small);
+}
+
+/* ─────────────────────────── 关联总图：时间轴 · 引用卡 ───────────────────────────
+   总图回答的是「这一科各章之间怎么串」，所以画面上的重音换了位置：
+   时期卡是墨块（一眼能认出主轴），知识点仍是纸卡，来源只占一截小签。 */
+
+/* 主轴：一段一条直线，末段带箭头。线宽跟屏幕走，缩到两成仍看得见这条轴 */
+.mm-axis-line {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: calc(2px * var(--z-inv, 1));
+  stroke-linecap: round;
+}
+
+.mm-axis-head {
+  fill: var(--line-strong);
+}
+
+/* 时期卡：整张总图唯一的重音，和顶栏实心按钮同一块墨 */
+.mm-node.axis {
+  max-width: 300px;
+  padding: var(--s-2) var(--s-3);
+  border: 1.5px solid var(--primary-fill);
+  border-radius: var(--r-3);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+  font: 700 var(--fs-body) / var(--lh-ui) var(--font);
+  box-shadow: var(--el-2);
+}
+
+.mm-node.axis:hover {
+  border-color: var(--primary-fill-hi);
+  background: var(--primary-fill-hi);
+}
+
+.mm-node.axis.sel {
+  border-color: var(--accent);
+  box-shadow: var(--el-2), 0 0 0 2px var(--canvas), 0 0 0 3.5px var(--accent);
+}
+
+.mm-node.axis .mm-node-editor {
+  color: var(--primary-ink);
+}
+
+.mm-node.axis .mm-node-editor::placeholder {
+  color: var(--primary-ink);
+  opacity: 0.55;
+}
+
+/* 引用卡：左轨换成来源章色，卡面仍是纸 —— 内容归源章，位置归总图 */
+.mm-node.ref {
+  padding-left: var(--s-3);
+}
+
+.mm-node.ref::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  border-radius: var(--r-2) 0 0 var(--r-2);
+  background: var(--tone, var(--line-strong));
+}
+
+.mm-node.ref[data-tone="0"] { --tone: var(--tone-0); --tone-soft: var(--tone-soft-0); }
+.mm-node.ref[data-tone="1"] { --tone: var(--tone-1); --tone-soft: var(--tone-soft-1); }
+.mm-node.ref[data-tone="2"] { --tone: var(--tone-2); --tone-soft: var(--tone-soft-2); }
+.mm-node.ref[data-tone="3"] { --tone: var(--tone-3); --tone-soft: var(--tone-soft-3); }
+.mm-node.ref[data-tone="4"] { --tone: var(--tone-4); --tone-soft: var(--tone-soft-4); }
+.mm-node.ref[data-tone="5"] { --tone: var(--tone-5); --tone-soft: var(--tone-soft-5); }
+
+/* 来源签：卡内顶上一枚章名小签，点它跳回源章。
+   ★ 不做成卡外角签（子图签那样 right:100%）：时间线上每段的第一张卡都带签，
+     挂在卡外会横向压到上一段的卡上，而排版量的是卡片盒子、量不到卡外的签。
+     放进卡内就进排版流，卡高自然把它算进去，任何形状 / 任何缩放都不会撞。 */
+.mm-node-source {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin-bottom: 3px;
+  padding: 1px 5px 1px 6px;
+  border: 1px solid var(--tone, var(--line-strong));
+  border-radius: var(--r-1);
+  background: var(--tone-soft, var(--surface));
+  color: var(--tone, var(--ink-2));
+  font-family: inherit;
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 15px;
+  cursor: pointer;
+  user-select: none;
+  transition: filter var(--d-1) var(--ease);
+}
+
+.mm-node-source-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-node-source::after {
+  content: "›";
+  margin-left: 3px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.mm-node-source:hover {
+  filter: brightness(0.96) saturate(1.15);
+}
+
+/* 源卡已被删：签退成灰、卡面画虚线，一眼看出「这张现在是总图自己的卡」 */
+.mm-node.ref-dead {
+  border-style: dashed;
+  --tone: var(--faint);
+  --tone-soft: var(--surface);
+}
+
+.mm-node.ref-dead .mm-node-source::after {
+  content: "×";
+}
+
+/* 反向签：这张卡在关联总图上挂着（只有章里才有）。
+   和来源签一样留在卡片自己的排版流里，挂到卡外会压到隔壁卡、也量不到尺寸。 */
+.mm-node-back {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 1px 6px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-1);
+  background: var(--surface);
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-badge);
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 15px;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--d-1) var(--ease),
+    border-color var(--d-1) var(--ease),
+    background var(--d-1) var(--ease);
+}
+
+.mm-node-back:hover {
+  border-color: var(--ink-2);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+/* 卡上的栏目小签：比正文小一号、比来源章签更轻，只示意「这张卡还挂在横带上」 */
+.mm-node-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.mm-node-tag {
+  padding: 0 4px;
+  border-radius: var(--r-1);
+  background: var(--accent-soft);
+  color: var(--dim);
+  font-size: var(--fs-badge);
+  line-height: 13px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+/* 卡底的跳转签：和「↩ 在总图」反着来 —— 那枚是往回走，这枚是往下钻 */
+.mm-node-jump {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-1);
+  background: var(--paper);
+  color: var(--dim);
+  font-family: inherit;
+  font-size: var(--fs-badge);
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--d-1) var(--ease),
+    border-color var(--d-1) var(--ease);
+}
+
+.mm-node-jump:hover {
+  border-color: var(--ink-2);
+  color: var(--ink);
+}
+
+.mm-node-jump.dead {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  color: var(--faint);
+}
+
+/* 挑选器里当前选中的那一行（跳转是单选，勾了要一眼看出来） */
+.mm-jump-picker-row.picked {
+  background: var(--accent-soft);
+}
+
+/* ── 总图操作条：这条图怎么长起来，常驻在画布下方 ── */
+.mm-overview-bar {
+  position: absolute;
+  left: 50%;
+  bottom: var(--s-5);
+  transform: translateX(-50%);
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 6px var(--s-3) 6px var(--s-2);
+  border-radius: var(--r-3);
+  background: var(--scrim);
+  color: var(--on-dark);
+  box-shadow: var(--el-3);
+  backdrop-filter: blur(6px);
+  animation: mm-float-in var(--d-2) var(--ease-pop);
+}
+
+.mm-overview-bar .mm-btn {
+  height: 32px;
+  border-color: var(--inkbar-line);
+  background: var(--inkbar-bg);
+  color: var(--on-dark);
+}
+
+.mm-overview-bar .mm-btn:hover {
+  border-color: var(--inkbar-line-hi);
+  background: var(--inkbar-bg-hi);
+}
+
+.mm-overview-bar .mm-btn.primary {
+  border-color: var(--on-dark);
+  background: var(--on-dark);
+  color: var(--ink);
+}
+
+/* 栏目开关：按下 = 横带正显示着。样子跟这条暗底操作条里的主要按钮一致，
+   不能只改 aria 不改样子——用户在暗底上看不出「开」还是「关」 */
+.mm-overview-bar .mm-btn[aria-pressed="true"],
+.mm-overview-bar .mm-btn[aria-pressed="true"]:hover {
+  border-color: var(--on-dark);
+  background: var(--on-dark);
+  color: var(--ink);
+}
+
+.mm-overview-bar .mm-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mm-overview-hint {
+  padding-left: var(--s-1);
+  color: var(--on-dark-dim);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+
+/* ── 导轨里的总图行：和章行同级，左侧一道墨轨说明「这是学科级的另一张图」 ── */
+.mm-rail-overview .mm-rail-text {
+  font-weight: 600;
+}
+
+.mm-rail-overview .mm-rail-pick::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 2px;
+  margin-right: 6px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  vertical-align: middle;
+}
+
+.mm-rail-overview.active .mm-rail-pick::before {
+  background: var(--accent);
+}
+
+/* ── 跨章挑知识点弹层 ── */
+.mm-ref-picker-target {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
+.mm-ref-picker-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.mm-ref-picker-list {
+  max-height: min(46vh, 380px);
+}
+
+.mm-ref-picker-group {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: var(--s-2) var(--s-2) 4px;
+  background: var(--paper);
+  color: var(--tone, var(--dim));
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  letter-spacing: var(--tr-tight);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.mm-ref-picker-group[data-tone="0"] { --tone: var(--tone-0); }
+.mm-ref-picker-group[data-tone="1"] { --tone: var(--tone-1); }
+.mm-ref-picker-group[data-tone="2"] { --tone: var(--tone-2); }
+.mm-ref-picker-group[data-tone="3"] { --tone: var(--tone-3); }
+.mm-ref-picker-group[data-tone="4"] { --tone: var(--tone-4); }
+.mm-ref-picker-group[data-tone="5"] { --tone: var(--tone-5); }
+
+.mm-ref-picker-row.in-map {
+  opacity: 0.55;
 }
 
 /* ─────────────────────────── 响应式 ─────────────────────────── */
@@ -2222,9 +2664,25 @@ body[data-pane="note"] .mm-rail-map-only {
     display: none;
   }
 
+  /* 路径要真的吃到剩余宽度：flex-basis 必须是 0。窗口 400 时「品牌 22 + 页签 116 +
+     搜索 33 + 复习 72 + 构建 93 + 列间距 ×5」已经占满，basis:auto 会把路径压到 0 宽，
+     路径只剩几个 ›（2026-12-18 真机截图）。构建指纹让出省下的空间，缩成一枚小圆点
+     挂在右上角，title / aria-label 里保留完整指纹。 */
   .mm-crumb {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-width: 0;
+  }
+
+  .mm-build-badge {
+    position: absolute;
+    top: 48px;
+    right: 4px;
+    font-size: 9px;
+    line-height: 1;
+    max-width: 44px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .mm-module-tabs {
@@ -2267,6 +2725,13 @@ body[data-pane="note"] .mm-rail-map-only {
      撤销/重做也是导图的历史），留着只是把卡片压矮 64px。
      背诵只发生在笔记页；切到导图时笔记页只是藏起来，底栏必须回来。 */
   body[data-pane="note"]:has(.mm-notes-pane.studying) .mm-mobile-bar {
+    display: none;
+  }
+
+  /* 卡库翻页同理：整屏给一张卡。撤销/重做是导图的历史，目录开的是导图的抽屉，
+     「更多」里的字号/主题在造卡台和导图里都能点。.feeding 只在卡库真的画在屏上时
+     才挂（造卡台后台重画的那份不算），所以造卡台和空卡库不受影响。 */
+  body[data-pane="note"]:has(.mm-notes-pane.feeding) .mm-mobile-bar {
     display: none;
   }
 
@@ -2731,6 +3196,48 @@ body[data-pane="note"] .mm-rail-map-only {
     font-size: var(--fs-small);
   }
 
+  /* 总图操作条同档处理：复习时它是隐藏的，两条不会叠在一起 */
+  .mm-overview-bar {
+    bottom: var(--s-3);
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--s-1) var(--s-2);
+    padding: 5px var(--s-2);
+  }
+
+  .mm-overview-bar .mm-btn {
+    height: 40px;
+    padding: 0 var(--s-3);
+    font-size: var(--fs-small);
+  }
+
+  /* 这行是键盘提示，窄屏挤不下也没意义 */
+  .mm-overview-hint {
+    display: none;
+  }
+
+  /* 来源签在卡内，不能靠扩命中圈（会抢走下面正文的点击）：直接把签本身做高 */
+  .mm-node-source {
+    margin-bottom: 4px;
+    padding: 4px 8px;
+    font-size: var(--fs-micro);
+    line-height: 18px;
+  }
+
+  /* 挑知识点：章筛选换行，列表在窄屏留出更多高度 */
+  .mm-ref-picker-list {
+    max-height: 42vh;
+  }
+
+  .mm-ref-picker-target {
+    flex-wrap: wrap;
+  }
+
+  .mm-ref-picker-select {
+    flex: 1 1 100%;
+    height: 40px;
+  }
+
   /* 键盘快捷键提示在触屏上没有意义，会横向撑出屏幕；改成可点的操作行 */
   .mm-node-edit-hint {
     display: none;
@@ -2776,6 +3283,22 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 }
 
+/* 触屏档：连线圆点必须常显。
+   桌面档它靠 :hover / .sel 才出现，命中圈（::after 的透明圆）却一直挂着 ——
+   触屏没有悬停，于是「看不见的圆点照样能点中」：手指落在卡片右上角就起了一笔拖线，
+   拖过死区松手还在空白处长出一张空卡（CanvasView 的 #finishLinkDrag → onCreateChildAt）。
+   这条规则放在窄屏那档之后：窄屏档把命中圈放大到 inset:-12px（比视觉大 3 倍多），
+   触屏上更容易抢走旁边卡片的点击，这里收回桌面那一档。 */
+@media (hover: none) {
+  .mm-node .mm-link-handle {
+    opacity: 1;
+  }
+
+  .mm-link-handle::after {
+    inset: -5px;
+  }
+}
+
 @media (max-width: 760px) and (max-height: 420px) {
   /* 横屏：竖向只剩三百多像素，操作条收一档，抽屉给画布让位 */
   :root {
@@ -2808,4 +3331,46 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-node:hover {
     transform: none;
   }
+}
+
+/* ─────────────────────────── 构建指纹 ─────────────────────────── */
+
+.mm-build-badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--muted, #888);
+  opacity: 0.7;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.mm-build-stale {
+  position: fixed;
+  left: 50%;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--panel, #fff);
+  color: var(--ink, #222);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
+  font-size: 13px;
+}
+
+.mm-build-refresh {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }

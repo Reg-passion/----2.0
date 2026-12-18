@@ -1,12 +1,7 @@
 {
   "appId": "com.zszz.mindmap2",
   "appName": "思维导图 2.0",
-  "webDir": "app",
-  "plugins": {
-    "CapacitorHttp": {
-      "enabled": true
-    }
-  },
+  "webDir": "../dist/web",
   "android": {
     "allowMixedContent": false
   },

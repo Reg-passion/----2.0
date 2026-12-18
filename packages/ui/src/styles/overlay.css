@@ -285,6 +285,40 @@
   box-shadow: var(--ring);
 }
 
+/* ── 粘贴导入：模式切换（自动分块 / 一行一卡） ── */
+.mm-paste-mode {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.mm-paste-mode-btn {
+  height: var(--ctl-h);
+  padding: 0 12px;
+  font-size: var(--fs-small);
+}
+
+.mm-paste-mode-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.mm-paste-q {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.mm-paste-a {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  word-break: break-word;
+}
+
 .mm-paste-summary {
   margin: var(--s-3) 0 var(--s-2);
   font-size: var(--fs-ui);
@@ -365,6 +399,168 @@
   white-space: pre-line;
 }
 
+/* ── 全局搜索弹层 ── */
+.mm-global-search {
+  max-width: 640px;
+  padding: var(--s-4);
+  gap: 0;
+}
+
+.mm-search-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mm-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--r-2);
+  outline: none;
+  background: transparent;
+  font: 500 16px/1.4 var(--font);
+  color: var(--ink);
+}
+
+.mm-search-input:focus-visible {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.mm-search-input::placeholder {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.mm-search-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding: 8px 2px 6px;
+  min-height: 30px;
+}
+
+.mm-search-count {
+  font-size: var(--fs-small);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.mm-search-hint {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  margin-left: auto;
+}
+
+.mm-search-list {
+  flex: 1;
+  min-height: 80px;
+  max-height: 52vh;
+  overflow: auto;
+  padding: 2px;
+}
+
+.mm-search-empty {
+  padding: var(--s-5) var(--s-2);
+  text-align: center;
+  font-size: var(--fs-small);
+  color: var(--dim);
+}
+
+.mm-search-group {
+  padding-bottom: 4px;
+}
+
+.mm-search-group-title {
+  padding: 6px 6px 4px;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  letter-spacing: 0.04em;
+}
+
+.mm-search-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--r-2);
+  cursor: pointer;
+  font-size: var(--fs-small);
+  line-height: var(--lh-ui);
+  border: 1px solid transparent;
+}
+
+.mm-search-row.sel {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.mm-search-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: var(--fs-micro);
+  color: var(--accent-strong);
+  background: var(--surface);
+}
+
+.mm-search-tag.card {
+  color: var(--ink-2);
+}
+
+.mm-search-main {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.mm-search-sub {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  font-size: var(--fs-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-search-answer {
+  color: var(--dim);
+}
+
+.mm-search-row mark {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+/* 卡库定位到卡片：淡出一圈强调边，告诉人「就是这张」 */
+.mm-note-card-list > .mm-note-card.flash,
+.mm-note-card-list > .mm-card-row.flash,
+.mm-lib-feed-page > .mm-note-card.flash {
+  animation: mm-flash-ring 1.6s var(--ease) 1;
+}
+
+@keyframes mm-flash-ring {
+  0%,
+  100% {
+    box-shadow: none;
+  }
+  20%,
+  60% {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+}
+
 /* ── 手机端弹窗：整宽贴底，和菜单弹层同一个落点，必须在基础样式之后覆盖 ── */
 @media (max-width: 760px) {
   .mm-modal-mask {
@@ -413,5 +609,19 @@
     flex: 1;
     height: 44px;
     font-size: var(--fs-body);
+  }
+
+  .mm-paste-mode-btn {
+    height: 40px;
+  }
+
+  /* 手机上搜索弹层用整宽贴底那条样式，输入框给到 16px 防 iOS 聚焦放大 */
+  .mm-search-input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .mm-search-row {
+    padding: 10px 8px;
   }
 }

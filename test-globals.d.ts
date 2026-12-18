@@ -3,7 +3,7 @@
 // 改用 run-tests.mjs 提供的全局 describe / it / expect。
 declare global {
   function describe(name: string, fn: () => void): void;
-  function it(name: string, fn: () => void): void;
+  function it(name: string, fn: () => void | Promise<void>): void;
   function expect(actual: unknown): {
     toBe(expected: unknown): void;
     toEqual(expected: unknown): void;

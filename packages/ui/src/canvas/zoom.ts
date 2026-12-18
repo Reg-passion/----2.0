@@ -88,7 +88,13 @@ export function computeSpace(
   let ccx: number;
   let ccy: number;
 
-  if (box && Number.isFinite(box.minX)) {
+  if (
+    box &&
+    Number.isFinite(box.minX) &&
+    Number.isFinite(box.minY) &&
+    Number.isFinite(box.maxX) &&
+    Number.isFinite(box.maxY)
+  ) {
     cw = box.maxX - box.minX;
     ch = box.maxY - box.minY;
     ccx = (box.minX + box.maxX) / 2;
@@ -108,12 +114,17 @@ export function computeSpace(
   const width = Math.max(
     DEFAULT_SPACE_W,
     vw > 0 ? Math.ceil(vw / z) : DEFAULT_SPACE_W,
-    Math.ceil(cw + CONTENT_PADDING),
+    // ★ 四周各留 CONTENT_PADDING（不是各留一半）：
+    //   SVG 图层（连线 / 文字层）的包络是「内容 ＋ 两侧各一个 CONTENT_PADDING」
+    //   （见 CanvasView #applySpace 的 originX/envW）。画布空间要是比它窄，
+    //   多出来的那一圈会被 .mm-canvas 的 overflow 裁掉 —— 大图右侧 / 底部的
+    //   连线与文字就这样被切掉一截。这里给同样的宽度，两层包络才对得上。
+    Math.ceil(cw + CONTENT_PADDING * 2),
   );
   const height = Math.max(
     DEFAULT_SPACE_H,
     vh > 0 ? Math.ceil(vh / z) : DEFAULT_SPACE_H,
-    Math.ceil(ch + CONTENT_PADDING),
+    Math.ceil(ch + CONTENT_PADDING * 2),
   );
 
   return {

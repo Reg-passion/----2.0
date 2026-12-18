@@ -16,6 +16,7 @@ import type {
   DB,
   MapDoc,
   Node,
+  NodeRef,
   Note,
   Settings,
   Subject,
@@ -43,6 +44,7 @@ import {
   normalizeSettings,
   normalizeViewState,
   pruneViewCollapsed,
+  splitTags,
 } from "../../../packages/core/src/model/normalize.ts";
 import {
   countContent,
@@ -57,7 +59,12 @@ import {
 } from "../../../packages/core/src/model/export.ts";
 import { mergeIntoDB, type MergeResult } from "../../../packages/core/src/model/merge.ts";
 import { createStore } from "../../../packages/core/src/store/createStore.ts";
-import { trimUndoStack } from "../../../packages/core/src/store/undo.ts";
+import {
+  type DbSizeState,
+  freshDbBytes,
+  markDbChanged,
+  trimUndoStack,
+} from "../../../packages/core/src/store/undo.ts";
 import {
   KEYS,
   createDebouncedSaver,
@@ -92,6 +99,24 @@ import {
   withCollapsedView,
 } from "../../../packages/core/src/graph/collapse.ts";
 import {
+  addRefNode,
+  axisNodes,
+  ensureOverview,
+  findRefNode,
+  JUMP_DEAD,
+  refBackLabels,
+  refKey,
+  refSite,
+  refSource,
+  resolveOverview,
+  seedChapterAxis,
+  sweepOverviewRefs,
+  syncOverviewSnapshots,
+  type RefBack,
+  type RefIndexCache,
+  type ResolvedOverview,
+} from "../../../packages/core/src/graph/overview.ts";
+import {
   activateMask,
   computeMaskMap,
   createMaskState,
@@ -107,6 +132,7 @@ import {
   addCard,
   assignToChapter,
   cardFromText,
+  chaptersOf,
   createCard,
   createChapter,
   createNote,
@@ -120,6 +146,7 @@ import {
   renameChapter,
   setCardType,
   toggleCardStar,
+  transferCards,
   updateCardAnswer,
   updateCardQuestion,
 } from "../../../packages/core/src/notes/notes.ts";
@@ -129,7 +156,12 @@ import {
   dropCardRefs,
   setNodeCards,
 } from "../../../packages/core/src/notes/links.ts";
-import type { ParsedBlock } from "../../../packages/core/src/import/paste.ts";
+import {
+  lineBlockToCard,
+  type ParsedBlock,
+  type PasteMode,
+} from "../../../packages/core/src/import/paste.ts";
+import { searchAll, type SearchResult } from "../../../packages/core/src/search/search.ts";
 import { CanvasView } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import type {
   CanvasViewSnapshot,
@@ -139,18 +171,33 @@ import type {
 } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import { CardPeek } from "../../../packages/ui/src/note/CardPeek.ts";
 import { openCardPicker } from "../../../packages/ui/src/note/CardPicker.ts";
+import {
+  openRefPicker,
+  type RefPickSource,
+} from "../../../packages/ui/src/canvas/RefPicker.ts";
+import { pickJumpTarget } from "../../../packages/ui/src/canvas/JumpPicker.ts";
 import { NoteView } from "../../../packages/ui/src/note/NoteView.ts";
 import { ContextMenu, type MenuItem } from "../../../packages/ui/src/ui/ContextMenu.ts";
 import { PasteImport } from "../../../packages/ui/src/ui/PasteImport.ts";
+import { GlobalSearch } from "../../../packages/ui/src/ui/GlobalSearch.ts";
+import { focusableIn } from "../../../packages/ui/src/ui/a11y.ts";
+import { closeTopLayer, pushLayer, removeLayer } from "../../../packages/ui/src/ui/layerStack.ts";
 import {
   alertDialog,
   askText,
   choiceDialog,
-  closeTopDialog,
   confirmDialog,
   showTextDialog,
 } from "../../../packages/ui/src/ui/dialogs.ts";
 import { copyText, saveTextFile } from "../../../packages/ui/src/ui/exportFile.ts";
+import {
+  enterChapterScope,
+  layoutFor,
+  rememberLayout,
+  setScope,
+  type ScopeTarget,
+} from "./scope.ts";
+import { addChapterToSubject } from "./newChapter.ts";
 
 // ─────────────────────────── 图标 ───────────────────────────
 
@@ -168,7 +215,8 @@ type IconName =
   | "rail"
   | "center"
   | "sun"
-  | "moon";
+  | "moon"
+  | "search";
 
 const ICONS: Record<IconName, string[]> = {
   undo: ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"],
@@ -210,6 +258,7 @@ const ICONS: Record<IconName, string[]> = {
   moon: ["M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"],
   rail: ["M3.5 6.5A2.5 2.5 0 0 1 6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z", "M9.5 4v16"],
   center: ["M12 3.5V6", "M12 18v2.5", "M3.5 12H6", "M18 12h2.5", "M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Z"],
+  search: ["M10.5 4.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z", "m15 15 4.5 4.5"],
 };
 
 /**
@@ -235,6 +284,13 @@ const LAYOUT_MODES: Array<{
   { value: "radial", name: "放射", hint: "一级分支摊到左右两侧，每深一层往右加一列" },
   { value: "down", name: "从上到下", hint: "子卡缩进排在父卡下面，长句卡多时图不会拉成横带" },
 ];
+
+/** 第四档只在关联总图上出现：章主图没有时间轴，给了也用不上 */
+const TIMELINE_MODE: (typeof LAYOUT_MODES)[number] = {
+  value: "timeline",
+  name: "时间线",
+  hint: "时间节点横排成一条主轴，各段知识点垂在自己下面",
+};
 
 function icon(name: IconName): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -402,10 +458,18 @@ function boot(): void {
   };
 
   let initialDB: DB;
-  if (loaded.value == null) {
+  if (loaded.absent) {
+    // 键根本不存在：第一次打开，回示例库
     initialDB = demoDB();
+  } else if (!loaded.ok) {
+    // 解析失败：loadJSON 已经把原始字节留底（.broken-…）并给出原因，这里只负责退回示例库。
+    // 原字节没丢 —— 它在留底键里；下次导入前先从那儿捞回来。
+    initialDB = demoDB();
+  } else if (loaded.parsedNull) {
+    // 存了 JSON 字面量 null：不是「没存档」，当坏档留底，别让首次保存把原字节覆盖
+    initialDB = stashUnreadable("存档内容为空（null）");
   } else if (isFutureVersion(loaded.value)) {
-    // 比当前 app 更高版本的存档：normalizeDB 会把新字段剥光、第一次落盘就打残它
+    // 比当前 app 更高版本的存档：当前版本读不懂它，写回去就是降级覆盖
     initialDB = stashUnreadable("这份存档来自更高版本的应用，当前版本打不开");
   } else if (isDBLike(loaded.value)) {
     initialDB = normalizeDB(loaded.value);
@@ -415,6 +479,7 @@ function boot(): void {
   }
 
   const loadedView = loadJSON<unknown>(storage, KEYS.view);
+  if (!loadedView.ok && loadedView.error) queueAlert(loadedView.error, "视图存档读不出来");
   const initialView = normalizeViewState(loadedView.ok ? loadedView.value : null);
   // 旧档把折叠写在节点上，而 normalizeDB 的白名单里没有 isCollapsed（剥掉了就不再落盘）。
   // 导入那条路早就捞了一次，boot 没捞：view 键里没记到的节点会全展开，第一次存盘把底抹平。
@@ -439,8 +504,32 @@ function boot(): void {
     cloneNested: (value) => ({ ...(value as Record<string, unknown>) }),
   });
 
-  // 设置是独立存档：读坏了不该弹「存档读不出来」，认不出的值默默回默认
-  const initialSettings = normalizeSettings(loadJSON<unknown>(storage, KEYS.settings).value);
+  /**
+   * 每章各记一份排版形状
+   *
+   * 之前只用一个 chapterLayoutMode 变量：A 章设成 down，切到 B 章也跟着 down。
+   * 现在按 `学科|章` 分开放，没来过的章用默认 right（时间线是总图专属档，不进这张表）。
+   */
+  const chapterLayoutModes = new Map<string, ViewState["layoutMode"]>();
+  function rememberChapterLayout(c: ViewState["current"], mode: ViewState["layoutMode"]): void {
+    rememberLayout(chapterLayoutModes, c, mode);
+  }
+  function chapterLayoutFor(c: ViewState["current"]): ViewState["layoutMode"] {
+    return layoutFor(chapterLayoutModes, c);
+  }
+  if (initialView.current.overview !== 1) {
+    rememberChapterLayout(initialView.current, initialView.layoutMode);
+  }
+
+  // 设置是独立存档：值认不出来就默默回默认（主题字号而已），但**读不出来要说一声** ——
+  // db / view 两档都有告警，只有设置是哑的，用户只会以为设置被谁改了。
+  const loadedSettings = loadJSON<unknown>(storage, KEYS.settings);
+  if (!loadedSettings.ok && loadedSettings.error) {
+    queueAlert(loadedSettings.error, "设置读不出来");
+  } else if (loadedSettings.parsedNull) {
+    queueAlert("设置存档内容为空（null），已回默认设置。", "设置读不出来");
+  }
+  const initialSettings = normalizeSettings(loadedSettings.ok ? loadedSettings.value : null);
   const settingsStore = createStore<Settings>(initialSettings);
 
   let saveFailureNotified = false;
@@ -457,14 +546,29 @@ function boot(): void {
    *   预算那条永不触发，所以不会误删撤销栈；真值在第一次写库时由 saveJSONMeasured 带回，
    *   导入 / 整库替换另有 refreshDbBytes() 立即补量。
    */
-  let dbBytes = 0;
+  /**
+   * ★ stale：库改了，这个尺寸就作数。
+   *
+   *   存盘有 400ms 防抖，大改动之后到下次存盘之间，量到的还是改之前的尺寸 ——
+   *   库已经胀了一倍，撤销预算却还按老尺寸放行，历史栈就会超出堆预算
+   *   （一步是一份整库对象图，手机上超预算就是 OOM）。
+   *   标成过期后，裁剪前现量一次（见 trimUndo）。
+   */
+  const dbSize: DbSizeState = { bytes: 0, stale: false };
   const saver = createDebouncedSaver((dirtyKeys: ReadonlySet<SaveKey>) => {
     try {
       // 只写这一趟脏的键：点一下卡片只该写 view 那几十字节，不该把整库重序列化一遍。
       // 三个键仍然各写各的，绝不混库（见 persist.ts 顶部铁律）。
       if (dirtyKeys.has("db")) {
         // 只有真要写库时才量长度，量一次顺手把真值交给撤销预算
-        dbBytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
+        dbSize.bytes = saveJSONMeasured(storage, KEYS.db, dbStore.get());
+        // 刚量的就是最新的：预算不用再现量
+        dbSize.stale = false;
+        // 预算按刚量到的真值收紧两栈（redo 之前不受控，大库重做链会一路吃内存）
+        trimUndoStack(undoStacks.map, dbSize.bytes);
+        trimUndoStack(redoStacks.map, dbSize.bytes);
+        trimUndoStack(undoStacks.note, dbSize.bytes);
+        trimUndoStack(redoStacks.note, dbSize.bytes);
       }
       if (dirtyKeys.has("view")) saveJSON(storage, KEYS.view, viewStore.get());
       if (dirtyKeys.has("settings")) saveJSON(storage, KEYS.settings, settingsStore.get());
@@ -487,10 +591,19 @@ function boot(): void {
   }, 400);
 
   // ── 撤销 / 重做（内容级快照；逐字符改卡不进历史，批量导入进） ──
-  const undoStack: HistoryStep[] = [];
-  const redoStack: HistoryStep[] = [];
+  // 导图与笔记各一条栈：在笔记页按 Ctrl+Z 不该把上一次导图操作退掉
+  type UndoScope = "map" | "note";
+  const undoStacks: Record<UndoScope, HistoryStep[]> = { map: [], note: [] };
+  const redoStacks: Record<UndoScope, HistoryStep[]> = { map: [], note: [] };
+  const activeUndoScope = (): UndoScope => (viewStore.get().pane === "note" ? "note" : "map");
 
   // ── 当前定位 ──
+  /** 切到某科时造卡台默认落到哪一章：第一枚章；没章 → null（界面引导建章） */
+  function defaultDeckChapter(subject: Subject): string | null {
+    const book = notebookOf(subject);
+    return book ? chaptersOf(book)[0]?.id ?? null : subject.order[0] ?? null;
+  }
+
   function subjectNow(db: DB = dbStore.get()): Subject | null {
     const id = viewStore.get().current.subjectId;
     return id ? db.subjects[id] ?? null : null;
@@ -509,11 +622,62 @@ function boot(): void {
     return chapter && id ? chapter.subMaps[id] ?? null : null;
   }
 
+  /**
+   * 正在看学科级关联总图
+   *
+   * 总图是第四个作用域（学科 / 章主图 / 子图之外），chapterId 仍记着来路，
+   * 退出时回那一章 —— 所以判定只看这个标记，不看 chapterId 是否为空。
+   */
+  function overviewNow(): boolean {
+    return viewStore.get().current.overview === 1;
+  }
+
   function mapNow(db: DB = dbStore.get()): MapDoc | null {
+    if (overviewNow()) return subjectNow(db)?.overview ?? null;
     const chapter = chapterNow(db);
     if (!chapter) return null;
     const subId = viewStore.get().current.subMapId;
     return (subId ? chapter.subMaps[subId] : null) ?? chapter.map;
+  }
+
+  /**
+   * 内容该写进哪张卡
+   *
+   * 总图上的引用节点是源卡的一个视图：改字 / 改答案 / 改加粗都落到源卡，
+   * 两边才是同一份内容。位置、折叠、是不是时间节点仍是总图自己的事。
+   * 源卡已经被删（sweep 还没跑到）时就写它自己，那张卡此刻已是普通卡。
+   * 本地快照不用在这儿管：mutateDB 收尾时统一刷。
+   */
+  function contentNode(db: DB, id: string): Node | null {
+    const node = mapNow(db)?.nodes.find((n) => n.id === id) ?? null;
+    if (!node?.ref) return node;
+    // 当前学科就是「引用方」：ref 指向别的学科时 ownerOf 会拿 db 去查源学科，
+    // 指向本学科时就是它自己（overview.ts 的 ownerOf）
+    const subject = subjectNow(db);
+    // db 要传：总图能引用别的学科的卡，只拿本学科去查会把跨科引用当成死引用
+    return (subject ? refSource(subject, node.ref, db) : null) ?? node;
+  }
+
+  /** 读内容用的那张卡：引用节点读源卡，菜单上的加粗 / 答案 / 卡片数才不会是旧快照 */
+  function liveNode(id: string): Node | null {
+    return contentNode(dbStore.get(), id);
+  }
+
+  /**
+   * 节点内容所在的那一科
+   *
+   * 总图上的引用节点内容来自源卡，卡片挂在源卡所属那一科的卡库里；
+   * 拿当前正在看的那一科去查卡库，跨科引用就查不到卡。
+   * 源卡已经不在时内容退回本地快照，仍算当前这一科。
+   */
+  function subjectOfNode(id: string, db: DB = dbStore.get()): Subject | null {
+    const cur = subjectNow(db);
+    const node = mapNow(db)?.nodes.find((n) => n.id === id) ?? null;
+    if (node?.ref?.subjectId && cur && node.ref.subjectId !== cur.id) {
+      const owner = db.subjects[node.ref.subjectId] ?? null;
+      if (owner && refSource(cur, node.ref, db)) return owner;
+    }
+    return cur;
   }
 
   /** 当前科目的卡库（每科恰好一本；没记过 = null） */
@@ -557,7 +721,10 @@ function boot(): void {
     // 子图可能被删掉、也可能停在另一章的子图上，两种都要退回章主图
     const fid =
       v.current.subMapId && chapter?.subMaps[v.current.subMapId] ? v.current.subMapId : null;
-    const doc = fid && chapter ? chapter.subMaps[fid] : chapter?.map;
+    // 总图是惰性建的：撤销回到「还没画过总图」的那一步时，这个标记要跟着退掉，
+    // 否则画面停在一份不存在的图上，加节点也会被当成「还没有章」。
+    const over = v.current.overview === 1 && subject?.overview ? 1 : null;
+    const doc = over ? subject!.overview! : fid && chapter ? chapter.subMaps[fid] : chapter?.map;
     const sel = v.selectedNodeId;
     const selOk = sel && doc?.nodes.some((n) => n.id === sel) ? sel : null;
 
@@ -565,12 +732,32 @@ function boot(): void {
       sid !== v.current.subjectId ||
       cid !== v.current.chapterId ||
       fid !== v.current.subMapId ||
+      over !== (v.current.overview ?? null) ||
       selOk !== v.selectedNodeId
     ) {
       viewStore.update((draft) => {
+        const scopeChanged =
+          sid !== draft.current.subjectId ||
+          cid !== draft.current.chapterId ||
+          fid !== draft.current.subMapId ||
+          over !== (draft.current.overview ?? null);
+        if (scopeChanged) rememberChapterLayout(draft.current, draft.layoutMode);
         // 浅拷贝模式下嵌套对象必须整个换新，不能原地改（见 createStore 的 CloneMode）
-        draft.current = { subjectId: sid, chapterId: cid, subMapId: fid };
-        draft.selectedNodeId = selOk;
+        const nextCurrent: ViewState["current"] = {
+          subjectId: sid,
+          chapterId: cid,
+          subMapId: over ? null : fid,
+          ...(over ? { overview: 1 as const } : {}),
+        };
+        if (scopeChanged) {
+          setScope(draft, nextCurrent, chapterLayoutModes, {
+            overview: over === 1,
+            focusNodeId: selOk,
+          });
+        } else {
+          draft.current = nextCurrent;
+          draft.selectedNodeId = selOk;
+        }
       });
     }
   }
@@ -630,9 +817,6 @@ function boot(): void {
   // 当前路径：只在导轨收起时出现，导轨开着就由导轨自己表态
   const crumb = document.createElement("div");
   crumb.className = "mm-crumb";
-  const crumbPath = document.createElement("span");
-  const crumbLeaf = document.createElement("strong");
-  crumb.append(crumbPath, crumbLeaf);
 
   // 故障徽标：平时不出现，只有存不住 / 没得存 / 界面抛错时才常驻
   const saveState = document.createElement("span");
@@ -677,6 +861,21 @@ function boot(): void {
     paintSaveState();
   }
 
+  /**
+   * 收掉「出错了」这一档徽标
+   *
+   * 徽标三档里只有「出错了」是过去式（存不进去 / 没在存 是眼下还在发生的状态，
+   * 清掉等于骗人），所以只有这一档会在这里收起来。收起来的时机有两处：
+   *   - 真画成功一趟（renderNow 跑到底）→ 上一屏的问题已经过去了
+   *   - 用户点开徽标看完详情 → 他已经知道了
+   */
+  function clearLastError(): void {
+    if (!lastError) return;
+    lastError = null;
+    lastErrorDetail = "";
+    paintSaveState();
+  }
+
   saveState.addEventListener("click", () => {
     void alertDialog(
       saveFailed
@@ -685,11 +884,26 @@ function boot(): void {
           ? "这个窗口不让用本地存储，本次改动关掉页面就没了。\n请换普通窗口打开，或清理浏览器的存储空间。"
           : `${lastError}：${lastErrorDetail}\n\n界面可能有一半没画对。数据已经写进本机存储，刷新页面就能恢复。`,
       saveFailed ? "保存失败" : !durable ? "改动无法保存" : "出错了",
-    );
+    ).then(() => {
+      // 用户点开看过详情 = 已知晓：「出错了」这一档收到这里
+      // （存盘那两档不受影响：paintSaveState 里它们各有各的档位，不靠 lastError 显示）
+      clearLastError();
+    });
   });
 
   const spacer = document.createElement("div");
   spacer.className = "mm-spacer";
+
+  const searchBtn = document.createElement("button");
+  searchBtn.type = "button";
+  searchBtn.className = "mm-btn mm-search-btn";
+  searchBtn.title = "搜索节点和卡片（Ctrl+K）";
+  searchBtn.setAttribute("aria-label", "全局搜索");
+  const searchBtnLabel = document.createElement("span");
+  searchBtnLabel.className = "mm-btn-label";
+  searchBtnLabel.textContent = "搜索";
+  searchBtn.append(icon("search"), searchBtnLabel);
+  searchBtn.addEventListener("click", () => openGlobalSearch());
 
   const reviewBtn = document.createElement("button");
   reviewBtn.type = "button";
@@ -806,7 +1020,7 @@ function boot(): void {
   appearance.append(themeBtn, fontField);
 
   tools.append(mapTools, historyGroup, appearance);
-  topbar.append(railToggle, brand, tabs, crumb, saveState, spacer, reviewBtn, tools);
+  topbar.append(railToggle, brand, tabs, crumb, saveState, spacer, searchBtn, reviewBtn, tools);
 
   const main = document.createElement("div");
   main.className = "mm-main";
@@ -876,6 +1090,48 @@ function boot(): void {
 
   maskToolbar.append(maskAllBtn, revealAllBtn, maskInfo, maskHint);
 
+  // 关联总图的常驻操作条：这条图怎么长起来，得一眼看得见，不能埋在右键菜单里。
+  // 复习时整条收掉 —— 抽背现场不该同时是编辑现场（和手机上那颗 ＋ 同一套口径）。
+  const overviewBar = document.createElement("div");
+  overviewBar.className = "mm-overview-bar";
+  overviewBar.style.display = "none";
+
+  const axisAddBtn = document.createElement("button");
+  axisAddBtn.type = "button";
+  axisAddBtn.className = "mm-btn";
+  axisAddBtn.append(icon("plus"));
+  const axisAddLabel = document.createElement("span");
+  axisAddLabel.textContent = "时间节点";
+  axisAddBtn.append(axisAddLabel);
+  axisAddBtn.title = "在时间轴最右边加一段时期";
+  axisAddBtn.addEventListener("click", () => beginAxisEditor());
+
+  const refPickBtn = document.createElement("button");
+  refPickBtn.type = "button";
+  refPickBtn.className = "mm-btn primary";
+  refPickBtn.textContent = "挑知识点";
+  refPickBtn.title = "从各章的导图里挑知识点，挂到某一段时期下面";
+  refPickBtn.addEventListener("click", () => {
+    // 选中一段时期就默认挂它下面，没选就让挑选器里再挑
+    const sel = viewStore.get().selectedNodeId;
+    const map = mapNow();
+    const node = sel ? map?.nodes.find((n) => n.id === sel) : null;
+    void pickRefsForOverview(node?.axis ? node.id : null);
+  });
+
+  const seedAxisBtn = document.createElement("button");
+  seedAxisBtn.type = "button";
+  seedAxisBtn.className = "mm-btn";
+  seedAxisBtn.textContent = "按章节铺时间线";
+  seedAxisBtn.title = "一章一段先铺出一条轴，再把时期名改成真正的阶段";
+  seedAxisBtn.addEventListener("click", () => seedTimeline());
+
+  const overviewHint = document.createElement("span");
+  overviewHint.className = "mm-overview-hint";
+  overviewHint.textContent = "拖时期卡换先后 · 点卡片上的章名回到源章";
+
+  overviewBar.append(axisAddBtn, refPickBtn, seedAxisBtn, overviewHint);
+
   const emptyHint = document.createElement("div");
   emptyHint.className = "mm-map-empty-hint";
   const emptyMark = document.createElement("span");
@@ -890,7 +1146,7 @@ function boot(): void {
   emptyText.append(emptyTitle, emptySub);
   emptyHint.append(emptyMark, emptyText);
 
-  mapPane.append(maskToolbar, emptyHint);
+  mapPane.append(maskToolbar, overviewBar, emptyHint);
   main.append(rail, mapPane);
 
   // ── 手机端：底部操作条 + 导轨抽屉遮罩 ──
@@ -946,7 +1202,7 @@ function boot(): void {
   );
   mapPane.append(phoneNav);
 
-  // 进子图后的常驻出口：回章主图不再需要翻目录。
+  // 进子图 / 关联总图后的常驻出口：回上一层不再需要翻目录。
   // 桌面上导轨可能收着、手机上是抽屉，都得先翻出来再点「章主图」，把一次返回拆成三步。
   const mapUpBtn = document.createElement("button");
   mapUpBtn.type = "button";
@@ -957,14 +1213,67 @@ function boot(): void {
   mapUpLabel.textContent = "章主图";
   mapUpBtn.append(icon("back"), mapUpLabel);
   mapUpBtn.style.display = "none";
-  mapUpBtn.addEventListener("click", () => openSubMap(null));
+  mapUpBtn.addEventListener("click", () => {
+    if (overviewNow()) exitOverview();
+    else openSubMap(null);
+  });
   mapPane.append(mapUpBtn);
+
+  // 章 / 子图里回总图的第二个出口：点一下就回总线，不必翻导轨找学科行
+  const mapBusBtn = document.createElement("button");
+  mapBusBtn.type = "button";
+  mapBusBtn.className = "mm-map-up mm-map-bus";
+  mapBusBtn.title = "回到关联总图";
+  mapBusBtn.setAttribute("aria-label", "回到关联总图");
+  const mapBusLabel = document.createElement("span");
+  mapBusLabel.textContent = "总图";
+  mapBusBtn.append(icon("back"), mapBusLabel);
+  mapBusBtn.style.display = "none";
+  mapBusBtn.addEventListener("click", () => openOverview());
+  mapPane.append(mapBusBtn);
 
   const railScrim = document.createElement("div");
   railScrim.className = "mm-rail-scrim";
   railScrim.setAttribute("aria-hidden", "true");
 
   document.body.append(topbar, main, railScrim, mobileBar);
+
+  // 构建指纹：界面上看得见当前这一版是哪次构建；页面自己再拿 build.json 比对一次，
+  // 发现服务器已有更新的构建就提示刷新（只认指纹，不看版本号）。
+  const buildId = document.querySelector<HTMLMetaElement>('meta[name="mm-build"]')?.content ?? "";
+  if (buildId) {
+    const buildBadge = document.createElement("span");
+    buildBadge.className = "mm-build-badge";
+    buildBadge.textContent = `构建 ${buildId}`;
+    // 手机上它缩成一个小圆点（CSS 里 text-indent 把字挪出视口），完整指纹从 title 与
+    // aria-label 读 —— 所以 aria-label 不能丢，否则读屏只剩一个空 span。
+    buildBadge.title = `构建 ${buildId}`;
+    buildBadge.setAttribute("aria-label", `构建 ${buildId}`);
+    topbar.append(buildBadge);
+    void fetch(`./build.json?t=${Date.now()}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info: unknown) => {
+        const latest =
+          info && typeof info === "object" && typeof (info as { id?: unknown }).id === "string"
+            ? (info as { id: string }).id
+            : "";
+        if (!latest || latest === buildId || document.querySelector(".mm-build-stale")) return;
+        const bar = document.createElement("div");
+        bar.className = "mm-build-stale";
+        bar.setAttribute("role", "alert");
+        bar.textContent = `页面是旧构建 ${buildId}，最新构建是 ${latest}。`;
+        const refresh = document.createElement("button");
+        refresh.type = "button";
+        refresh.className = "mm-build-refresh";
+        refresh.textContent = "刷新页面";
+        refresh.addEventListener("click", () => location.reload());
+        bar.append(refresh);
+        document.body.append(bar);
+      })
+      .catch(() => {
+        // 本地文件或离线打开时没有 build.json，忽略即可
+      });
+  }
 
   // 骨架已经搭好，启动阶段攒下的提示现在才弹，按顺序一条一条来
   void (async () => {
@@ -997,11 +1306,15 @@ function boot(): void {
       },
       onNodeMoved: (id, x, y) => {
         mutateDB((db) => {
-          const n = mapNow(db)?.nodes.find((item) => item.id === id);
-          if (n && (n.x !== x || n.y !== y)) {
-            n.x = x;
-            n.y = y;
-          }
+          const m = mapNow(db);
+          const n = m?.nodes.find((item) => item.id === id);
+          if (!m || !n || (n.x === x && n.y === y)) return;
+          n.x = x;
+          n.y = y;
+          // 拖时期卡 = 换先后。落点只定顺序，整条轴按新顺序重排一遍：
+          // 主轴始终是一条直线，段内的卡跟着自己的时期走，两段也不会挤在一起。
+          // 时间线本来就是自动大纲档，这里和「整理排版」同一套口径。
+          if (n.axis === 1 && viewStore.get().layoutMode === "timeline") reflowTimeline(m);
         });
       },
       onToggleFold: (id) => {
@@ -1013,8 +1326,20 @@ function boot(): void {
       onNodeContextMenu: (id, clientX, clientY) => openNodeMenu(id, clientX, clientY),
       onOpenNodeCards: (id, anchor) => openNodeCards(id, anchor),
       onOpenNodeSubmap: (_id, childId) => {
-        if (chapterNow()?.subMaps[childId]) openSubMap(childId);
+        if (!overviewNow() && chapterNow()?.subMaps[childId]) openSubMap(childId);
       },
+      onOpenRefSource: (id) => {
+        const ref = mapNow()?.nodes.find((n) => n.id === id)?.ref;
+        if (ref) openRefSource(ref);
+      },
+      // 章里点反向签：回总图并选中那张引用卡（总图还没建就建一份）；反向签可能来自别的学科
+      onOpenOverviewNode: (overviewNodeId, subjectId) => openOverview(overviewNodeId, subjectId),
+      // 卡上的跳转签：去它指的那张卡（可能在同一章，也可能在别的章）
+      onOpenJump: (id) => {
+        const goto = mapNow()?.nodes.find((n) => n.id === id)?.goto;
+        if (goto) openJumpTarget(goto);
+      },
+      jumpLabel: (goto) => jumpLabelFor(goto),
       onCreateLinks: (from, targets) => createRelationLinks(from, targets),
       onCreateChildAt: (parentId, x, y) => {
         if (!mapNow()) return;
@@ -1024,7 +1349,12 @@ function boot(): void {
       onLinkContextMenu: (from, to, clientX, clientY) =>
         openLinkMenu(from, to, clientX, clientY),
       onRevealNode: (id) => {
-        revealNode(mask, id);
+        const map = mapNow();
+        const node = map?.nodes.find((n) => n.id === id);
+        // 时期卡本身不遮，点它 = 把这一段下面的知识点一次揭示；
+        // 其他遮卡只揭示自己，点它下面的子卡再展开整支（误点整段等于送答案）。
+        if (map && node?.axis === 1) revealBranch(mask, map, id);
+        else revealNode(mask, id);
         syncFromView();
       },
       onRevealBranch: (id) => {
@@ -1048,10 +1378,15 @@ function boot(): void {
         noteView.flush();
         // 只切科目不换页：造卡台始终是笔记首页
         viewStore.update((v) => {
-          v.current = { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null };
-          v.selectedNodeId = null;
+          enterChapterScope(
+            v,
+            { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null },
+            chapterLayoutModes,
+          );
+          // 造卡台落到这一科的默认章（没有章 = 还没选，界面会引导建章）
+          v.noteChapter = defaultDeckChapter(subject);
         });
-        saver.schedule();
+        saver.schedule("view");
       },
       onCreateSubject: () => void createSubjectFlow(),
       onRenameSubject: (sid) => void renameSubjectFlow(sid),
@@ -1069,34 +1404,45 @@ function boot(): void {
         viewStore.update((v) => {
           v.notesView = "home";
         });
-        saver.schedule();
+        saver.schedule("view");
       },
       onOpenCards: () => {
         noteView.flush();
         viewStore.update((v) => {
           v.notesView = "book";
         });
-        saver.schedule();
+        saver.schedule("view");
       },
-      onSaveCard: (question, answer, type, subjectId) => {
+      onSaveCard: (question, answer, type, subjectId, chapterId) => {
         mutateDB((db) => {
           // 用造卡台发起那一刻的科，不用 subjectNow()：飞卡动画里用户可能已经切了科
           const subject = db.subjects[subjectId];
           if (!subject) return;
           const book = ensureNotebook(subject);
-          book.cards.push(createCard(question, answer, type));
+          // 新卡一律落进选中的章；章已被删 / 没选 → 不落未分章，直接放弃
+          if (!chapterId || !chaptersOf(book).some((ch) => ch.id === chapterId)) return;
+          const card = createCard(question, answer, type);
+          book.cards.push(card);
+          assignToChapter(book, [card.id], chapterId);
           book.updatedAt = Date.now();
         }, false);
+      },
+      onSelectDeckChapter: (chapterId) => {
+        viewStore.update((v) => {
+          v.noteChapter = chapterId;
+        });
+        saver.schedule("view");
       },
       onQuickAdd: (text, chapterId) => {
         mutateDB((db) => {
           const subject = subjectNow(db);
           if (!subject) return;
           const book = ensureNotebook(subject);
-          // 章节视图里补的卡直接归这一章；「全部」里仍是未分章
+          // 新卡一律落进选中的章（章节视图 = 这一章；「全部」= 造卡台当前章）
+          if (!chapterId || !chaptersOf(book).some((ch) => ch.id === chapterId)) return;
           const card = cardFromText(text);
           book.cards.push(card);
-          if (chapterId) assignToChapter(book, [card.id], chapterId);
+          assignToChapter(book, [card.id], chapterId);
           book.updatedAt = Date.now();
         }, false);
       },
@@ -1105,8 +1451,9 @@ function boot(): void {
           const subject = subjectNow(db);
           if (!subject) return;
           const book = ensureNotebook(subject);
+          if (!chapterId || !chaptersOf(book).some((ch) => ch.id === chapterId)) return;
           const card = addCard(book, "", "", type);
-          if (chapterId) assignToChapter(book, [card.id], chapterId);
+          assignToChapter(book, [card.id], chapterId);
         }, false);
       },
       onRemoveCard: (cardId, subjectId) => {
@@ -1180,6 +1527,25 @@ function boot(): void {
           if (note) assignToChapter(note, cardIds, chapterId);
         }, false);
       },
+      onTransferCards: (cardIds, targetSubjectId, mode, subjectId) => {
+        let moved = 0;
+        mutateDB((db) => {
+          const from = subjectOf(subjectId, db);
+          const to = subjectOf(targetSubjectId, db);
+          if (!from || !to || from === to) return;
+          const source = notebookOf(from);
+          if (!source) return;
+          const ids = cardIds.filter((id) => source.cards.some((card) => card.id === id));
+          if (ids.length === 0) return;
+          moved = transferCards(source, ensureNotebook(to), ids, mode);
+          // 转移走的卡不再属于本科：导图节点上的引用一并摘掉，不留悬空 id。
+          // 复制时源库原样保留，源科目节点上的关联当然也不能动。
+          if (mode === "move" && moved > 0) {
+            for (const id of ids) dropCardRefs(from, id);
+          }
+        }, false);
+        return moved;
+      },
       onImport: (chapterId) => importIntoNote(chapterId),
     },
   });
@@ -1188,6 +1554,15 @@ function boot(): void {
   const contextMenu = new ContextMenu();
   const pasteImport = new PasteImport();
   const cardPeek = new CardPeek();
+  const globalSearch = new GlobalSearch({
+    search: (query) => {
+      const db = dbStore.get();
+      if (!query.trim()) return { items: [], nodeTotal: 0, cardTotal: 0 };
+      const out = searchAll(db, query, SEARCH_LIMIT);
+      return out;
+    },
+    onPick: (hit) => openSearchResult(hit),
+  });
 
   // ─────────────────────────── 数据写入 ───────────────────────────
 
@@ -1215,26 +1590,104 @@ function boot(): void {
 
   function trimUndo(): void {
     // 一步是一份整库对象图，预算按堆内存折算（见 core/store/undo.ts）；至少留一步
-    trimUndoStack(undoStack, dbBytes);
+    // ★ 预算按「改完」的库算：库刚改过（dbSize.stale）就现量一次 ——
+    //   否则 400ms 存盘窗口里还在按改之前的尺寸放行，历史栈会超出堆预算。
+    const bytes = freshDbBytes(dbSize, () => JSON.stringify(dbStore.get()).length);
+    trimUndoStack(undoStacks.map, bytes);
+    trimUndoStack(undoStacks.note, bytes);
+    trimUndoStack(redoStacks.map, bytes);
+    trimUndoStack(redoStacks.note, bytes);
   }
 
   /** 导入 / 整库替换后立即重新量一次，让撤销预算按新库收紧，不等 400ms 存盘 */
   function refreshDbBytes(): void {
-    dbBytes = JSON.stringify(dbStore.get()).length;
+    dbSize.bytes = JSON.stringify(dbStore.get()).length;
+    dbSize.stale = false;
     trimUndo();
   }
 
-  function pushHistory(step: HistoryStep): void {
-    undoStack.push(step);
+  function pushHistory(step: HistoryStep, scope: UndoScope): void {
+    undoStacks[scope].push(step);
     trimUndo();
-    redoStack.length = 0;
+    redoStacks[scope].length = 0;
   }
 
-  function mutateDB(recipe: (db: DB) => void, record = true): void {
-    // 先记账再改：渲染要按栈里有没有东西来决定撤销键的可用态
-    if (record) pushHistory(stepNow());
-    dbStore.update(recipe);
-    saver.schedule();
+  /**
+   * 深比较（只用于 JSON 安全数据）
+   *
+   * 遇到第一处不同就返回，不分配整库字符串；空操作才走完整棵树。
+   */
+  function sameValue(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!sameValue(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const ak = Object.keys(ao);
+    if (ak.length !== Object.keys(bo).length) return false;
+    for (const k of ak) {
+      if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
+      if (!sameValue(ao[k], bo[k])) return false;
+    }
+    return true;
+  }
+
+  function mutateDB(recipe: (db: DB) => void, record = true): boolean {
+    const before = dbStore.get();
+    // 历史里的折叠态必须是「改之前」那一份：toggleFold 之类的动作会先改折叠字典再改库，
+    // 到这里再取就只剩改完后的状态，撤销回来卡片坐标对、折叠却还折着
+    const collapsedBefore = viewStore.get().collapsed;
+    const scope = activeUndoScope();
+    let changed = false;
+    // 渲染要按栈里有没有东西来决定撤销键可用态；一圈 batchRender 把「改库 + 记账」
+    // 合并成一次刷新，记账挪到确认有变更之后，空操作不再入栈也不再清 redo
+    batchRender(() => {
+      dbStore.update((db) => {
+        recipe(db);
+        // ★ 「变了没有」和「要不要记历史」是两件事，这里分开：
+        //   变了没有 → 决定要不要刷总图快照、要不要落盘（两条路径都要判）
+        //   要不要记历史 → 只由 record 决定
+        // 以前写的是 `!record || !sameValue(db, before)`：record=false（逐字笔记提交）
+        // 时 changed 恒为 true，于是每次按键都会白刷一遍全学科总图快照 + 强制落盘整库，
+        // recipe 早退的空操作（笔记找不到、点同一个章节）也照样走全套。
+        changed = !sameValue(db, before);
+        if (!changed) return;
+        // ★ 库变了：之前量到的整库尺寸就作数了（存盘有 400ms 防抖，这期间量到的还是旧尺寸）。
+        //   标一下过期，裁剪历史栈时现量一次，预算按改完的尺寸算。
+        markDbChanged(dbSize);
+        // 内容写入的收口处：总图上引用卡的兜底快照跟着刷成最后一稿。
+        // 各科都刷 —— 跨科搬卡时改的是别人那一科的源卡；索引缓存整趟共用，
+        // 每个源学科只建一次节点索引。
+        const indexCache: RefIndexCache = new Map();
+        for (const sid of db.subjectOrder) {
+          const s = db.subjects[sid];
+          if (s?.overview) syncOverviewSnapshots(s, db, indexCache);
+        }
+      });
+      if (record && changed) pushHistory({ db: before, collapsed: collapsedBefore }, scope);
+    });
+    if (changed) saver.schedule("db");
+    return changed;
+  }
+
+  /**
+   * 全库总图清一遍死引用
+   *
+   * 删卡 / 删章 / 删子图 / 删学科都可能把别人总图里的引用打断 —— 不只本学科那份，
+   * 别的学科的总图也可能引用了刚删掉的东西，所以按全库扫，不只看当前这一科。
+   */
+  function sweepAllOverviews(db: DB): void {
+    const indexCache: RefIndexCache = new Map();
+    for (const sid of db.subjectOrder) {
+      const s = db.subjects[sid];
+      if (s?.overview) sweepOverviewRefs(s, db, indexCache);
+    }
   }
 
   function restoreDB(step: HistoryStep): void {
@@ -1244,29 +1697,34 @@ function boot(): void {
         db.subjects = step.db.subjects;
         db.subjectOrder = step.db.subjectOrder;
       });
+      // 整库换回去了：尺寸按新库重算（跟导入 / 整库替换同一条路）
+      markDbChanged(dbSize);
       viewStore.update((v) => {
         v.collapsed = { ...step.collapsed };
       });
       ensureSelection();
-      saver.schedule();
+      saver.schedule("db");
+      saver.schedule("view");
     });
   }
 
   function undo(): void {
     // 笔记面板里压着 220ms 没回写的字要先落进库：不然快照一盖回来，那一下编辑就凭空没了
     noteView.flush();
-    const prev = undoStack.pop();
+    const scope = activeUndoScope();
+    const prev = undoStacks[scope].pop();
     if (!prev) return;
-    redoStack.push(stepNow());
+    redoStacks[scope].push(stepNow());
     restoreDB(prev);
   }
 
   function redo(): void {
     noteView.flush();
-    const next = redoStack.pop();
+    const scope = activeUndoScope();
+    const next = redoStacks[scope].pop();
     if (!next) return;
     // 走 pushHistory 之外的路：重做要把现状记回撤销栈，但不能清掉 redoStack 自己
-    undoStack.push(stepNow());
+    undoStacks[scope].push(stepNow());
     trimUndo();
     restoreDB(next);
   }
@@ -1294,10 +1752,13 @@ function boot(): void {
   function beginSiblingEditor(siblingId: string): void {
     const map = mapNow();
     if (!map || !map.nodes.some((n) => n.id === siblingId)) return;
-    const parentId = buildAdjacency(map).parents.get(siblingId)?.[0] ?? null;
+    // 邻接表建一次就够：算父节点和算落位都用它，别建两遍（大图上每遍都要扫全图）
+    const adj = buildAdjacency(map);
+    const parentId = adj.parents.get(siblingId)?.[0] ?? null;
     const pos = suggestSiblingPosition(map, siblingId, {
       sizes: canvas.cardSizes(),
       mode: viewStore.get().layoutMode,
+      adj,
     });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
@@ -1320,18 +1781,27 @@ function boot(): void {
           text: edit.text,
           x: Math.round(edit.x),
           y: Math.round(edit.y),
+          ...(edit.axis ? { axis: 1 as const, bold: 1 as const } : {}),
         });
         if (edit.parentId && m.nodes.some((n) => n.id === edit.parentId)) {
           m.links.push({ from: edit.parentId, to: id });
         }
+        // 新加的一段时期：按整段子树的宽度让位，别贴着上一段的卡
+        if (edit.axis && viewStore.get().layoutMode === "timeline") reflowTimeline(m);
       });
       selectNode(id);
     } else {
       const current = mapNow()?.nodes.find((n) => n.id === nodeId);
       if (!current) return null;
-      if (current.text !== edit.text) {
+      // 编辑器里装的是源卡的当前文字，快照可能已经旧了：比的是源卡，
+      // 否则「双击打开又原样关掉」也会被当成一次改动，白占一步撤销。
+      const subject = subjectNow();
+      const live =
+        (current.ref && subject ? refSource(subject, current.ref, dbStore.get()) : null) ?? current;
+      if (live.text !== edit.text) {
         mutateDB((db) => {
-          const n = mapNow(db)?.nodes.find((item) => item.id === nodeId);
+          // 引用节点改字改的是源卡：总图上显示的本来就是源卡的文字
+          const n = contentNode(db, nodeId!);
           if (n) n.text = edit.text;
         });
       }
@@ -1357,10 +1827,19 @@ function boot(): void {
       return { x: pos.x, y: pos.y, parentId: nodeId };
     }
 
-    const parentId = buildAdjacency(map).parents.get(nodeId)?.[0] ?? null;
+    // 在轴上敲回车 = 接着写下一段时期，而不是往下长一张子卡
+    if (map.nodes.find((n) => n.id === nodeId)?.axis === 1) {
+      const pos = nextAxisPoint(map, nodeId);
+      return { x: pos.x, y: pos.y, parentId: null, axis: 1 };
+    }
+
+    // 同上：邻接表建一次，算父节点和算落位共用
+    const adj = buildAdjacency(map);
+    const parentId = adj.parents.get(nodeId)?.[0] ?? null;
     const pos = suggestSiblingPosition(map, nodeId, {
       sizes: canvas.cardSizes(),
       mode: viewStore.get().layoutMode,
+      adj,
     });
     return { x: pos.x, y: pos.y, parentId };
   }
@@ -1398,10 +1877,13 @@ function boot(): void {
   async function editSideNote(id: string): Promise<void> {
     const node = mapNow()?.nodes.find((n) => n.id === id);
     if (!node) return;
+    const subject = subjectNow();
+    const live =
+      (node.ref && subject ? refSource(subject, node.ref, dbStore.get()) : null) ?? node;
 
     const text = await askText({
       title: "答案 / 补充文字",
-      value: node.side ?? "",
+      value: live.side ?? "",
       placeholder: "折叠在卡片里的内容：答案、解释、出处、易错点…",
       multiline: true,
       hint: "回车换行 · Ctrl/⌘+回车保存；留空并保存 = 删除答案区",
@@ -1410,7 +1892,7 @@ function boot(): void {
     if (text == null) return;
 
     mutateDB((db) => {
-      const n = mapNow(db)?.nodes.find((item) => item.id === id);
+      const n = contentNode(db, id);
       if (!n) return;
       if (text.trim()) n.side = text;
       else delete n.side;
@@ -1431,10 +1913,16 @@ function boot(): void {
   async function deleteNode(id: string): Promise<void> {
     const node = mapNow()?.nodes.find((n) => n.id === id);
     if (!node) return;
+    const over = overviewNow();
+    const text = (liveNode(id) ?? node).text || "（空）";
     const ok = await confirmDialog({
-      title: "删除节点",
-      message: `删除节点「${node.text || "（空）"}」及其连线？`,
-      okText: "删除",
+      title: over ? "从总图移除" : "删除节点",
+      message: over
+        ? node.ref
+          ? `把「${text}」从关联总图移除？源章里的那张卡不受影响。`
+          : `移除「${text}」及其连线？`
+        : `删除节点「${text}」及其连线？`,
+      okText: over ? "移除" : "删除",
       danger: true,
     });
     if (!ok) return;
@@ -1445,6 +1933,10 @@ function boot(): void {
       if (!m) return;
       m.nodes = m.nodes.filter((n) => n.id !== id);
       m.links = m.links.filter((l) => l.from !== id && l.to !== id);
+      // 章里删掉一张卡，总图上指着它的引用就地摘掉：文字快照留成一张普通卡
+      if (!over) {
+        sweepAllOverviews(db);
+      }
     });
     if (selected === id) selectNode(null);
     pruneCollapsed();
@@ -1467,7 +1959,7 @@ function boot(): void {
 
   function toggleBold(id: string): void {
     mutateDB((db) => {
-      const target = mapNow(db)?.nodes.find((n) => n.id === id);
+      const target = contentNode(db, id);
       if (!target) return;
       if (target.bold) delete target.bold;
       else target.bold = 1;
@@ -1494,12 +1986,13 @@ function boot(): void {
         else next[id] = true;
         v.collapsed = next;
       });
-      saver.schedule();
+      saver.schedule("view");
       if (map && expanding) {
         const hiddenAfter = hiddenByCollapse(withCollapsedView(map, viewStore.get().collapsed));
         const revealed = [...hiddenBefore].filter((hid) => !hiddenAfter.has(hid));
         // 只有展开才自动排序：收起就是把这一支藏起来，别的卡留在原地
-        if (viewStore.get().layoutMode === "down") reflowAfterFold(map, revealed);
+        const mode = viewStore.get().layoutMode;
+        if (mode === "down" || mode === "timeline") reflowAfterFold(map, revealed, mode);
         else tidyAfterExpand(id, revealed);
       }
     });
@@ -1531,16 +2024,16 @@ function boot(): void {
   }
 
   /**
-   * 纵向那一档：展开时整张图重排一遍
+   * 纵向 / 时间线这两档：展开时整张图重排一遍
    *
-   * 这一档每张卡的 x 就是「第几层 × 缩进」，没有手工摆的横向位置要护着；
-   * 局部补位那套（只把露出来的一支往下挪）是为横排设计的，
-   * 换成大纲会留下大段虚位。整张重排在这里不会推平任何东西，因为位置本来就是算出来的。
+   * 这两档每张卡的位置全由结构推出来（第几层 × 缩进、第几段 × 段宽），
+   * 没有手工摆的坐标要护着；局部补位那套（只把露出来的一支往右挪）是为横排设计的，
+   * 换成大纲会留下大段虚位。整张重排在这里不会推平任何东西。
    */
-  function reflowAfterFold(map: MapDoc, revealed: string[]): void {
+  function reflowAfterFold(map: MapDoc, revealed: string[], mode: "down" | "timeline"): void {
     writePositions(
       tidyLayout(map, {
-        mode: "down",
+        mode,
         collapsed: viewStore.get().collapsed,
         sizes: canvas.measureNodes(map, revealed),
       }),
@@ -1565,22 +2058,25 @@ function boot(): void {
     const node = map?.nodes.find((n) => n.id === nodeId);
     if (!map || !node) return;
 
+    const over = overviewNow();
+    // 引用卡显示的是源卡的内容：菜单上的加粗 / 答案 / 卡片数都按源卡说
+    const live = liveNode(nodeId) ?? node;
     const collapsible = (buildAdjacency(map).children.get(nodeId)?.length ?? 0) > 0;
     const collapsed = isFoldedIn(node, viewStore.get().collapsed);
 
     const items: MenuItem[] = [
       { label: "编辑文字", onClick: () => canvas.startEditNode(nodeId) },
-      { label: node.bold ? "取消加粗" : "加粗", onClick: () => toggleBold(nodeId) },
+      { label: live.bold ? "取消加粗" : "加粗", onClick: () => toggleBold(nodeId) },
       { label: "新建子节点", onClick: () => beginChildEditor(nodeId) },
       { label: "新建同级", onClick: () => beginSiblingEditor(nodeId) },
       {
-        label: node.side ? "编辑答案 / 补充…" : "添加答案 / 补充…",
+        label: live.side ? "编辑答案 / 补充…" : "添加答案 / 补充…",
         divider: true,
         onClick: () => void editSideNote(nodeId),
       },
     ];
 
-    if (node.side?.trim()) {
+    if (live.side?.trim()) {
       items.push({
         label: canvas.isDetailOpen(nodeId) ? "收起答案" : "展开答案",
         onClick: () => canvas.toggleDetail(nodeId),
@@ -1588,15 +2084,91 @@ function boot(): void {
     }
 
     items.push({
-      label: node.cards?.length ? `笔记卡（${node.cards.length} 张）…` : "关联笔记卡…",
+      label: live.cards?.length ? `笔记卡（${live.cards.length} 张）…` : "关联笔记卡…",
       onClick: () => void editNodeCards(nodeId),
     });
+
+    // 跳转：这张卡的细节记在别处（自己写的话 + 一枚路标，内容不搬过来）
+    if (live.goto) {
+      const subject = subjectNow();
+      const site = subject ? refSite(subject, live.goto, dbStore.get()) : null;
+      if (site && subject) {
+        // 目标在别的学科时把学科名写进菜单：否则两个学科里都有「第二章」时分不清要去哪
+        const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
+        items.push({
+          label: `跳到：${spot}${site.chapterName} · ${site.fileName}`,
+          onClick: () => openJumpTarget(live.goto!),
+        });
+      }
+      items.push({
+        label: "换一个跳转目标…",
+        onClick: () => void editNodeJump(nodeId),
+      });
+      items.push({
+        label: "取消跳转",
+        onClick: () => {
+          mutateDB((db) => {
+            const t = mapNow(db)?.nodes.find((n) => n.id === nodeId);
+            if (t) delete t.goto;
+          });
+        },
+      });
+    } else {
+      items.push({
+        label: "跳到别处的卡（跳转）…",
+        onClick: () => void editNodeJump(nodeId),
+      });
+    }
 
     if (collapsible) {
       items.push({
         label: collapsed ? "展开分支" : "折叠分支",
         onClick: () => toggleFold(nodeId),
       });
+    }
+
+    if (over) {
+      items.push({
+        label: node.axis ? "取消时间节点" : "设为时间节点",
+        divider: true,
+        onClick: () => toggleAxis(nodeId),
+      });
+      // 总纲是对整张图的抬头，引用卡的内容归源章管，不给它改
+      if (!node.ref) {
+        items.push({
+          label: node.raw ? "取消总纲" : "设为总纲（排到轴上方）",
+          onClick: () => toggleHelm(nodeId),
+        });
+      }
+      items.push({
+        label: node.tags?.length ? `栏目（${node.tags.join(" / ")}）…` : "栏目（横带）…",
+        onClick: () => void editNodeTags(nodeId),
+      });
+      if (node.ref) {
+        const subject = subjectNow();
+        const site = subject ? refSite(subject, node.ref, dbStore.get()) : null;
+        // 来源已删的卡在画布上已经标了「来源已删除」，这里不再给一个跳不过去的入口
+        if (site && subject) {
+          const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
+          items.push({
+            label: `跳到来源：${spot}${site.chapterName} · ${site.fileName}`,
+            onClick: () => openRefSource(node.ref!),
+          });
+        }
+      } else {
+        items.push({
+          label: "加入关联总图…",
+          onClick: () => void pickRefsForOverview(nodeId),
+        });
+      }
+      items.push({
+        label: "从总图移除",
+        divider: true,
+        danger: true,
+        onClick: () => void deleteNode(nodeId),
+      });
+      openMenu(clientX, clientY, items);
+      return;
     }
 
     items.push({
@@ -1624,6 +2196,12 @@ function boot(): void {
     }
 
     items.push({
+      label: "加入关联总图…",
+      divider: true,
+      onClick: () => void addNodeToOverview(nodeId),
+    });
+
+    items.push({
       label: "删除节点",
       divider: true,
       danger: true,
@@ -1635,8 +2213,8 @@ function boot(): void {
 
   /** 点节点上的卡片徽标：把本科室挂在这颗节点上的卡就地列出来 */
   function openNodeCards(nodeId: string, anchor: NodeCardsAnchor): void {
-    const subject = subjectNow();
-    const node = mapNow()?.nodes.find((item) => item.id === nodeId);
+    const subject = subjectOfNode(nodeId);
+    const node = liveNode(nodeId);
     if (!subject || !node) return;
     const cards = cardsOfNode(subject, node);
     if (cards.length === 0) return;
@@ -1651,8 +2229,8 @@ function boot(): void {
 
   /** 右键「关联笔记卡」：手工多选，不做任何文字匹配 */
   async function editNodeCards(nodeId: string): Promise<void> {
-    const subject = subjectNow();
-    const node = mapNow()?.nodes.find((item) => item.id === nodeId);
+    const subject = subjectOfNode(nodeId);
+    const node = liveNode(nodeId);
     if (!subject || !node) return;
 
     const book = notebookOf(subject);
@@ -1667,7 +2245,7 @@ function boot(): void {
     if (picked.length === current.length && picked.every((id, i) => id === current[i])) return;
 
     mutateDB((db) => {
-      const n = mapNow(db)?.nodes.find((item) => item.id === nodeId);
+      const n = contentNode(db, nodeId);
       if (n) setNodeCards(n, picked);
     });
   }
@@ -1797,6 +2375,22 @@ function boot(): void {
     });
   }
 
+  /**
+   * 时间线：按轴卡当前的左右顺序把整条轴重排一遍（就地改坐标）
+   *
+   * 主轴始终是一条直线，段与段按整段子树的宽度让位，段内的卡跟着自己的时期走。
+   * 铺轴、加一段、拖时期卡换先后都走这里，三处口径一致。
+   */
+  function reflowTimeline(m: MapDoc): void {
+    const pos = tidyLayout(m, { mode: "timeline", sizes: canvas.cardSizes() });
+    for (const n of m.nodes) {
+      const p = pos.get(n.id);
+      if (!p) continue;
+      n.x = p.x;
+      n.y = p.y;
+    }
+  }
+
   /** 把排版结果写回节点；both=false 只改 y —— 横向位置是用户手工摆的 */
   function writePositions(
     positions: Map<string, NodePosition>,
@@ -1823,7 +2417,12 @@ function boot(): void {
   function tidyMap(): void {
     const map = mapNow();
     if (!map || map.nodes.length === 0) {
-      void alertDialog("当前章还没有节点。", "没东西可整理");
+      void alertDialog(
+        overviewNow()
+          ? "关联总图还是空的。先「加时间节点」，或「按章节铺时间线」。"
+          : "当前章还没有节点。",
+        "没东西可整理",
+      );
       return;
     }
 
@@ -1848,11 +2447,13 @@ function boot(): void {
    */
   function setLayoutMode(mode: ViewState["layoutMode"]): void {
     if (viewStore.get().layoutMode === mode) return;
+    // 时间线是总图专属档，不能当成章主图的档位记下来
+    if (!overviewNow() && mode !== "timeline") rememberChapterLayout(viewStore.get().current, mode);
     batchRender(() => {
       viewStore.update((v) => {
         v.layoutMode = mode;
       });
-      saver.schedule();
+      saver.schedule("view");
       tidyMap();
     });
   }
@@ -1876,6 +2477,7 @@ function boot(): void {
         },
         { label: "删除当前学科", danger: true, onClick: () => void deleteSubject(subject.id) },
         { label: "新建章…", divider: true, onClick: () => void createChapterFlow(subject.id) },
+        { label: "打开关联总图", onClick: () => openOverview() },
       );
     }
     if (chapter) {
@@ -2019,7 +2621,7 @@ function boot(): void {
       return;
     }
 
-    // 更高版本的备份：normalizeDB 会剥掉它不认识的新字段，落盘就等于把新档打残，宁可拒收
+    // 更高版本的备份：当前版本读不全它的结构，落盘就等于用旧版重写新档，宁可拒收
     if (isFutureVersion(parsed)) {
       await alertDialog(
         `「${file.name}」来自更高版本的应用，现在导入会把新数据改坏。先升级应用再导入。`,
@@ -2082,7 +2684,13 @@ function boot(): void {
       return;
     }
 
-    const result: MergeResult = { subjects: 0, chapters: 0, cards: 0, same: 0 };
+    const result: MergeResult = {
+      subjects: 0,
+      chapters: 0,
+      cards: 0,
+      same: 0,
+      renamedChapters: 0,
+    };
     mutateDB((db) => {
       Object.assign(result, mergeIntoDB(db, next));
     });
@@ -2090,6 +2698,10 @@ function boot(): void {
     await alertDialog(
       `已并入：新增 ${result.subjects} 个学科、${result.chapters} 章、${result.cards} 张卡` +
         (result.same > 0 ? `；${result.same} 处两边重复，保持现状。` : "。") +
+        // 同 id 但名字不同的章节：备份里改过的名字没并进来，得让用户知道
+        (result.renamedChapters > 0
+          ? `\n${result.renamedChapters} 个章节 id 相同但名字不同，已保留本地那份名字。`
+          : "") +
         (stashed
           ? "\n并错了可到「学科 / 章管理」撤回，或按 Ctrl+Z。"
           : noBackupMerge),
@@ -2106,9 +2718,11 @@ function boot(): void {
       });
       refreshDbBytes();
       viewStore.update((v) => {
-        v.current = { subjectId: null, chapterId: null, subMapId: null };
-        v.selectedNodeId = null;
+        // 整库换掉，旧的章形状记忆也一起清掉（避免换回同名章时串档）
+        chapterLayoutModes.clear();
+        setScope(v, { subjectId: null, chapterId: null, subMapId: null }, chapterLayoutModes);
         v.notesView = "home";
+        v.noteChapter = null;
         v.collapsed = collapsed;
         v.pane = "map";
         v.mode = "edit";
@@ -2116,7 +2730,7 @@ function boot(): void {
       // 换进来的折叠快照可能带着旧库里已删节点的死键，按新库清一遍
       pruneCollapsed();
       ensureSelection();
-      saver.schedule();
+      saver.schedule("view");
     });
     requestAnimationFrame(() => canvas.fit());
   }
@@ -2211,12 +2825,12 @@ function boot(): void {
         db.subjectOrder.push(sid);
       });
       viewStore.update((v) => {
-        v.current = { subjectId: sid, chapterId: cid, subMapId: null };
-        v.selectedNodeId = null;
+        setScope(v, { subjectId: sid, chapterId: cid, subMapId: null }, chapterLayoutModes);
         // 从造卡台里建的科目直接落到造卡台；导图页建的留在导图
         if (v.pane === "note") v.notesView = "home";
+        v.noteChapter = cid;
       });
-      saver.schedule();
+      saver.schedule("view");
     });
     requestAnimationFrame(() => canvas.fit());
   }
@@ -2256,16 +2870,25 @@ function boot(): void {
       mutateDB((db) => {
         delete db.subjects[sid];
         db.subjectOrder = db.subjectOrder.filter((id) => id !== sid);
+        // 别的学科的总图可能引用了这一科的卡：全库清一遍，文字快照留成普通卡
+        sweepAllOverviews(db);
       });
-      viewStore.update((v) => {
-        if (v.current.subjectId === sid) {
-          v.current = { subjectId: null, chapterId: null, subMapId: null };
-          v.selectedNodeId = null;
-        }
+      // 换作用域走 switchMap：离开的这张图的视口先存进快照表
+      // （跟 openSubMap、删子图那条路同一个写法：删除路径也留下视口快照）
+      switchMap(() => {
+        viewStore.update((v) => {
+          if (v.current.subjectId === sid) {
+            setScope(v, { subjectId: null, chapterId: null, subMapId: null }, chapterLayoutModes);
+          }
+        });
       });
+      // 这一科的视口快照跟着删，别留着占内存 / 以后撞键
+      for (const key of [...mapViews.keys()]) {
+        if (key.startsWith(`${sid}#`)) mapViews.delete(key);
+      }
       pruneCollapsed();
       ensureSelection();
-      saver.schedule();
+      saver.schedule("view");
     });
     requestAnimationFrame(() => canvas.fit());
   }
@@ -2283,22 +2906,27 @@ function boot(): void {
       okText: "创建",
     });
     if (!name?.trim()) return;
+    // 弹框期间那一科可能已被删掉：别再把视图切到不存在的学科 / 新章
+    if (!dbStore.get().subjects[sid]) return;
 
     const cid = makeChapterId();
+    // 建章与切作用域收成一步：建不出来（弹框期间那一科已经被删了）就整体不动 ——
+    // 切过去就是指向一个不存在的学科：目录里点不到，画布上是空的。
+    let scope: ScopeTarget | null = null;
     batchRender(() => {
       mutateDB((db) => {
-        const s = db.subjects[sid];
-        if (!s) return;
-        s.chapters[cid] = emptyChapter(cid, name.trim());
-        s.order.push(cid);
+        scope = addChapterToSubject(db, sid, cid, name.trim());
       });
-      viewStore.update((v) => {
-        v.current = { subjectId: sid, chapterId: cid, subMapId: null };
-        v.selectedNodeId = null;
-      });
-      saver.schedule();
+      const target = scope;
+      if (target) {
+        viewStore.update((v) => {
+          setScope(v, target, chapterLayoutModes);
+        });
+      }
+      saver.schedule("view");
     });
-    requestAnimationFrame(() => canvas.fit());
+    // 章没建出来（早退）就连视野都不动：整体不动，别切到一个不存在的学科去
+    if (scope) requestAnimationFrame(() => canvas.fit());
   }
 
   async function renameChapterFlow(sid: string, cid: string): Promise<void> {
@@ -2320,6 +2948,8 @@ function boot(): void {
     const subject = dbStore.get().subjects[sid];
     const chapter = subject?.chapters[cid];
     if (!subject || !chapter) return;
+    // 先落下笔记面板压着的改动：221ms 后再回写时这一章可能已经没了
+    noteView.flush();
     const ok = await confirmDialog({
       title: "删除章",
       message: `删除章「${chapter.name}」？\n章里的节点和连线会一起删除（笔记不受影响）。`,
@@ -2334,16 +2964,25 @@ function boot(): void {
         if (!s) return;
         delete s.chapters[cid];
         s.order = s.order.filter((id) => id !== cid);
+        // 总图上引这一章的卡：摘掉引用，文字快照留成普通卡
+        // 别的学科的总图也可能引了这一章的卡，所以按全库扫
+        sweepAllOverviews(db);
       });
-      viewStore.update((v) => {
-        if (v.current.chapterId === cid) {
-          v.current = { ...v.current, chapterId: null, subMapId: null };
-          v.selectedNodeId = null;
-        }
+      // 换作用域走 switchMap：离开的这张图的视口先存进快照表
+      // （跟 openSubMap、删子图那条路同一个写法：删除路径也留下视口快照）
+      switchMap(() => {
+        viewStore.update((v) => {
+          if (v.current.subjectId === sid && v.current.chapterId === cid) {
+            setScope(v, { ...v.current, chapterId: null, subMapId: null }, chapterLayoutModes);
+          }
+        });
       });
+      for (const key of [...mapViews.keys()]) {
+        if (key.startsWith(`${sid}#${cid}#`)) mapViews.delete(key);
+      }
       pruneCollapsed();
       ensureSelection();
-      saver.schedule();
+      saver.schedule("view");
     });
     requestAnimationFrame(() => canvas.fit());
   }
@@ -2355,7 +2994,9 @@ function boot(): void {
 
   function mapKey(): string {
     const c = viewStore.get().current;
-    return `${c.chapterId ?? ""}#${c.subMapId ?? ""}`;
+    // 键里必须带学科：两科的章 / 总图 / 子图 id 撞上时不能共用一份视口
+    if (c.overview === 1) return `${c.subjectId ?? ""}#overview`;
+    return `${c.subjectId ?? ""}#${c.chapterId ?? ""}#${c.subMapId ?? ""}`;
   }
 
   /**
@@ -2375,13 +3016,13 @@ function boot(): void {
   }
 
   function openSubMap(fid: string | null): void {
-    if (viewStore.get().current.subMapId === fid) return;
+    const v = viewStore.get();
+    if (v.current.subMapId === fid && v.current.overview !== 1) return;
     switchMap(() => {
-      viewStore.update((v) => {
-        v.current = { ...v.current, subMapId: fid };
-        v.selectedNodeId = null;
+      viewStore.update((draft) => {
+        toChapterScope(draft, { ...draft.current, subMapId: fid });
       });
-      saver.schedule();
+      saver.schedule("view");
     });
   }
 
@@ -2412,9 +3053,12 @@ function boot(): void {
     openSubMap(fid);
   }
 
-  /** 导轨上的「新建子图」：不挂在节点上，独立一张图，照样挂在当前章下面 */
-  async function createLooseSubMapFlow(): Promise<void> {
-    if (!chapterNow()) {
+  /** 导轨上的「新建子图」：不挂在节点上，独立一张图，照样挂在章下面（默认当前章） */
+  async function createLooseSubMapFlow(target?: { sid: string; cid: string }): Promise<void> {
+    const targetChapter = target
+      ? dbStore.get().subjects[target.sid]?.chapters[target.cid] ?? null
+      : chapterNow();
+    if (!targetChapter) {
       await alertDialog("先建一章，子图挂在章下面。", "还没有章");
       return;
     }
@@ -2427,12 +3071,24 @@ function boot(): void {
 
     const fid = makeFileId();
     mutateDB((db) => {
-      const ch = chapterNow(db);
+      const ch = target
+        ? db.subjects[target.sid]?.chapters[target.cid] ?? null
+        : chapterNow(db);
       if (!ch) return;
       ch.subMaps[fid] = { id: fid, name: name.trim(), owner: null, nodes: [], links: [] };
       if (!ch.subMapOrder.includes(fid)) ch.subMapOrder.push(fid);
     });
-    openSubMap(fid);
+    if (target) {
+      // 从别的章 / 别的科目的菜单建的：直接切到那一章再打开，不要落在当前图上
+      switchMap(() => {
+        viewStore.update((draft) => {
+          toChapterScope(draft, { subjectId: target.sid, chapterId: target.cid, subMapId: fid });
+        });
+        saver.schedule("view");
+      });
+    } else {
+      openSubMap(fid);
+    }
   }
 
   async function renameSubMapFlow(fid: string): Promise<void> {
@@ -2474,16 +3130,635 @@ function boot(): void {
         for (const doc of [ch.map, ...Object.values(ch.subMaps)]) {
           for (const n of doc.nodes) if (n.child === fid) delete n.child;
         }
+        // 别的学科的总图也可能引了这个子图里的卡
+        sweepAllOverviews(db);
       });
       if (viewStore.get().current.subMapId === fid) openSubMap(null);
+      // openSubMap 会把被删子图的旧视口存进来，清掉
+      const cur = viewStore.get().current;
+      mapViews.delete(`${cur.subjectId ?? ""}#${cur.chapterId ?? ""}#${fid}`);
       pruneCollapsed();
-      saver.schedule();
+      saver.schedule("view");
     });
+  }
+
+  // ─────────────────────────── 关联总图 ───────────────────────────
+
+  /**
+   * 章主图用的那档形状记在这儿
+   *
+   * 总图默认走时间线，但章主图没有轴、给不出这一档：进总图时把原档位存下来，
+   * 退出时还回去，否则回到章里会停在一个菜单里根本没有的形状上。
+   */
+  /** 当前作用域能选的形状：时间线只在总图上给 */
+  function layoutModesNow(): typeof LAYOUT_MODES {
+    return overviewNow() ? [...LAYOUT_MODES, TIMELINE_MODE] : LAYOUT_MODES;
+  }
+
+  /**
+   * 视图态从总图切回章作用域：清标记、还形状、清选中
+   *
+   * 标记在这里清，不指望调用方：目录里点章走的是 { ...current, chapterId }，
+   *  spread 会把 overview:1 一路带过来，人留在总图上、目录却高亮到章上。
+   */
+  function toChapterScope(v: ViewState, current: ViewState["current"]): void {
+    // 离开这一章（去总图 / 换章）先把它的形状记住，再取目标章自己记的那份
+    enterChapterScope(v, current, chapterLayoutModes);
+  }
+
+  /**
+   * 进学科级关联总图
+   *
+   * 惰性建：第一次进来才在学科上挂一份空图（不占撤销步 —— 建一份空图不是内容改动）。
+   * 不自动重排：位置是用户摆的，进来就推平一次等于抢镜头，要整理有「整理排版」。
+   */
+  /**
+   * 进关联总图
+   *
+   * @param focusNodeId 进去后要选中并居中的那张卡（从章里的反向签点过来时给）
+   * @param subjectId 要进哪一科的总图；不给 = 当前这一科（从别的学科的总图反向签过来时给）
+   */
+  function openOverview(focusNodeId?: string, subjectId?: string): void {
+    const currentId = viewStore.get().current.subjectId;
+    const targetId = subjectId ?? currentId;
+    if (!targetId) return;
+    if (!dbStore.get().subjects[targetId]) return;
+    const sameSubject = targetId === currentId;
+    if (overviewNow() && sameSubject) {
+      // 已经在总图上：不重切作用域，但给了目标卡就把它选中并居中
+      if (focusNodeId) {
+        pendingCenterNodeId = focusNodeId;
+        // 选中：跳过去的那张卡要高亮着，落在总图上却什么都没选中 = 看不出跳到哪了
+        viewStore.update((v) => {
+          v.selectedNodeId = focusNodeId;
+        });
+        requestAnimationFrame(() => canvas.centerOnNode(focusNodeId));
+      }
+      return;
+    }
+    noteView.flush();
+    // ★ 先记下镜头目标，再切作用域：记在切换之后的话，这次渲染已经过去了，
+    //   这个值会一直挂到下一次切页签才被消费（回导图页时莫名居中到旧卡）。
+    if (focusNodeId) pendingCenterNodeId = focusNodeId;
+    switchMap(() => {
+      batchRender(() => {
+        mutateDB((db) => {
+          const s = db.subjects[targetId];
+          if (s) ensureOverview(s);
+        }, false);
+        viewStore.update((v) => {
+          // 同一科：留在来路那一章，退出总图能回去；跨科：落到目标科的第一章
+          const chapterId = sameSubject
+            ? v.current.chapterId
+            : (dbStore.get().subjects[targetId]?.order[0] ?? null);
+          setScope(
+            v,
+            { subjectId: targetId, chapterId, subMapId: null },
+            chapterLayoutModes,
+            { overview: true, focusNodeId },
+          );
+        });
+        saver.schedule("view");
+      });
+    });
+    if (focusNodeId) {
+      requestAnimationFrame(() => canvas.centerOnNode(focusNodeId));
+    }
+  }
+
+  /** 回到来路那一章（章可能已经在总图里被删掉，交给 ensureSelection 兜底） */
+  function exitOverview(): void {
+    if (!overviewNow()) return;
+    switchMap(() => {
+      batchRender(() => {
+        viewStore.update((v) => {
+          toChapterScope(v, {
+            subjectId: v.current.subjectId,
+            chapterId: v.current.chapterId,
+            subMapId: null,
+          });
+        });
+        ensureSelection();
+        saver.schedule("view");
+      });
+    });
+  }
+
+  /**
+   * 显示用的总图：引用文字现读源卡。
+   *
+   * 先比输入（学科 + 图对象 + 库对象），同一份输入直接复用上次结果，
+   * 选中 / 切模式这类只改视图态的刷新不再跑整趟解析。
+   */
+  let overviewShown: { subjectId: string; raw: MapDoc; db: DB; view: ResolvedOverview } | null = null;
+
+  /**
+   * 引用索引缓存：按库的身份挂住
+   *
+   * 总图上的引用卡要现读源卡，源卡又散在各个学科的章和子图里，
+   * 所以每解析一次引用就得给那个源学科建一遍全量节点索引。
+   * 库一写整份克隆一遍，索引就跟着作废；这里按「库对象身份」挂着：
+   * 库没变（选中一张卡、切模式、滚动这类只改视图的刷新）就复用同一份索引，
+   * 库一换（写库、撤销、导入）自动重建 —— 不会拿旧库的节点去当新的用。
+   */
+  let refIndexByDb: { db: DB; cache: RefIndexCache } | null = null;
+
+  function refIndexCache(db: DB): RefIndexCache {
+    if (!refIndexByDb || refIndexByDb.db !== db) refIndexByDb = { db, cache: new Map() };
+    return refIndexByDb.cache;
+  }
+
+  /**
+   * 库里现存的科目，按科目顺序排好
+   *
+   * 科目顺序里可能留着已经删掉的 id（正常路径会清干净，但导入的库不一定），
+   * 这儿遇到没了的 id 直接跳过 —— 少一个科目，总比崩掉强。
+   */
+  function subjectsOf(db: DB): Subject[] {
+    const out: Subject[] = [];
+    for (const id of db.subjectOrder) {
+      const s = db.subjects[id];
+      if (s) out.push(s);
+    }
+    return out;
+  }
+
+  function overviewFor(subject: Subject, raw: MapDoc, indexCache?: RefIndexCache): ResolvedOverview {
+    const db = dbStore.get();
+    if (
+      overviewShown &&
+      overviewShown.subjectId === subject.id &&
+      overviewShown.raw === raw &&
+      overviewShown.db === db
+    ) {
+      return overviewShown.view;
+    }
+    const next = resolveOverview(subject, raw, db, indexCache);
+    overviewShown = { subjectId: subject.id, raw, db, view: next };
+    return next;
+  }
+
+  /**
+   * 章里那张卡在总图上的反向签
+   *
+   * 每次要扫一遍总图，所以按输入 + 指纹缓存：内容没变就还同一份对象，
+   * 画布那边按引用比对，选中一张卡不至于把整层卡片重建。
+   */
+  let refBackShown: {
+    subjectId: string;
+    chapterId: string;
+    db: DB;
+    sig: string;
+    view: Map<string, RefBack>;
+  } | null = null;
+
+  function refBackFor(subject: Subject, chapterId: string, indexCache?: RefIndexCache): Map<string, RefBack> {
+    const db = dbStore.get();
+    if (
+      refBackShown &&
+      refBackShown.subjectId === subject.id &&
+      refBackShown.chapterId === chapterId &&
+      refBackShown.db === db
+    ) {
+      return refBackShown.view;
+    }
+    const next = refBackLabels(subject, chapterId, db, indexCache);
+    // JSON 编码当指纹：段名里带 ; : > 之类的字符也不会和别的条目撞签名
+    const sig = JSON.stringify(
+      [...next].map(([id, back]) => [id, back.subjectId ?? "", back.subjectName ?? "", back.overviewNodeId, back.where]),
+    );
+    if (
+      refBackShown &&
+      refBackShown.subjectId === subject.id &&
+      refBackShown.chapterId === chapterId &&
+      refBackShown.sig === sig
+    ) {
+      refBackShown = { subjectId: subject.id, chapterId, db, sig, view: refBackShown.view };
+      return refBackShown.view;
+    }
+    refBackShown = { subjectId: subject.id, chapterId, db, sig, view: next };
+    return next;
+  }
+
+  /** 跳到引用节点的来源：换到那一章（或子图）并把镜头对准源卡 */
+  function openRefSource(ref: NodeRef): void {
+    const subject = subjectNow();
+    if (!subject) return;
+    const site = refSite(subject, ref, dbStore.get());
+    if (!site) {
+      void alertDialog("来源已经不在了，这张卡现在是总图上的普通卡。", "找不到来源");
+      return;
+    }
+    // 源卡在别的学科：切过去之前先把本科卡库里压着的改动落下
+    if (site.subjectId !== subject.id) noteView.flush();
+    pendingCenterNodeId = ref.nodeId;
+    switchMap(() => {
+      batchRender(() => {
+        viewStore.update((v) => {
+          toChapterScope(v, {
+            subjectId: site.subjectId,
+            chapterId: site.chapterId,
+            subMapId: site.subMapId,
+          });
+          v.selectedNodeId = ref.nodeId;
+        });
+        saver.schedule("view");
+      });
+    });
+    requestAnimationFrame(() => canvas.centerOnNode(ref.nodeId));
+  }
+
+  /** 这一段时间轴下面挑知识点时的落点：段内已有的卡往下顺延 */
+  function refDropPoint(map: MapDoc, parentId: string | null): { x: number; y: number } {
+    const sizes = canvas.cardSizes();
+    if (parentId && map.nodes.some((n) => n.id === parentId)) {
+      return suggestChildPosition(map, parentId, {
+        sizes,
+        mode: viewStore.get().layoutMode,
+      });
+    }
+    // 没挂到某一段：排在整张图下面，一批加进来也不会叠在一起
+    if (map.nodes.length === 0) return { x: 60, y: 200 };
+    let bottom = 0;
+    for (const n of map.nodes) bottom = Math.max(bottom, n.y + (sizes.get(n.id)?.h ?? 40));
+    return { x: 60, y: bottom + 40 };
+  }
+
+  /**
+   * 把一批源卡加进总图，挂在某一段下面
+   *
+   * 一次写入 = 一步撤销；落点按段内已有的卡往下顺延，多张不会叠在一起。
+   * 返回真正新增的张数（已经在图里的不重复加）。
+   */
+  function addRefsToOverview(
+    refs: NodeRef[],
+    parentId: string | null,
+    seedAxis = false,
+  ): { added: number; firstId: string | null } {
+    let added = 0;
+    let firstId: string | null = null;
+    if (refs.length === 0) return { added, firstId };
+    mutateDB((db) => {
+      const subject = subjectNow(db);
+      if (!subject) return;
+      // ★ 铺轴和挂卡写进同一次落库：分两次落库就是两次撤销，
+      //   用户按一次 Ctrl+Z 只回到「铺了轴、没挂卡」，还得再按一次才干净。
+      if (seedAxis) seedChapterAxis(subject);
+      const map = ensureOverview(subject);
+      // 轴刚铺出来时，「挂在哪一段」这时才算得出（按章找那一段）
+      let parent = parentId;
+      if (!parent && seedAxis) {
+        const cid = refs[0]?.chapterId;
+        parent = cid ? segmentOfChapter(map, cid) : null;
+      }
+      for (const ref of refs) {
+        const at = refDropPoint(map, parent);
+        const hit = addRefNode(subject, ref, parent, at, db);
+        if (!hit) continue;
+        if (hit.created) added++;
+        if (!firstId) firstId = hit.node.id;
+      }
+    });
+    return { added, firstId };
+  }
+
+  /**
+   * 能入图 / 能当跳转目标的源卡：本学科在前，别学科在后（学科学科序）
+   *
+   * 别的学科的卡引用 / 跳转时 ref 上带 subjectId，source 上带 subjectName，
+   * 挑选器按「学科 · 章」分组，用户一眼知道这张卡从哪儿来。
+   */
+  function overviewSources(db: DB, subject: Subject): RefPickSource[] {
+    const map = subject.overview;
+    const out: RefPickSource[] = [];
+    // 总图里已经挂着哪些源卡：先摊成一张表
+    // ★ 以前是对每张源卡都 findRefNode 线性扫一遍总图节点（源卡 N 张 × 总图节点 M 个），
+    //   挑一次卡就是 N×M 次比较，几千张卡时肉眼可见地卡。
+    const inMapKeys = new Set<string>();
+    for (const n of map?.nodes ?? []) {
+      if (n.ref) inMapKeys.add(refKey(n.ref, subject.id));
+    }
+    const owners: Subject[] = [subject];
+    for (const sid of db.subjectOrder) {
+      const s = db.subjects[sid];
+      if (s && s.id !== subject.id) owners.push(s);
+    }
+    for (const owner of owners) {
+      const foreign = owner.id !== subject.id;
+      owner.order.forEach((cid, tone) => {
+        const ch = owner.chapters[cid];
+        if (!ch) return;
+        const docs: Array<{ fid: string | null; name: string; doc: MapDoc }> = [
+          { fid: null, name: "章主图", doc: ch.map },
+        ];
+        for (const fid of ch.subMapOrder) {
+          const sub = ch.subMaps[fid];
+          if (sub) docs.push({ fid, name: sub.name, doc: sub });
+        }
+        for (const d of docs) {
+          for (const n of d.doc.nodes) {
+            const ref: NodeRef = d.fid
+              ? { chapterId: cid, nodeId: n.id, subMapId: d.fid }
+              : { chapterId: cid, nodeId: n.id };
+            if (foreign) ref.subjectId = owner.id;
+            const pick: RefPickSource = {
+              ref,
+              text: n.text,
+              chapterName: ch.name,
+              fileName: d.name,
+              tone,
+              // selfId 传本学科 id：库里存的引用可能带本学科的 subjectId（规范化会留着），
+              // 挑卡器的 ref 不带 —— 不归一就认不出「已经在图上」
+              inMap: inMapKeys.has(refKey(ref, subject.id)),
+              hasSide: Boolean(n.side?.trim()),
+            };
+            if (foreign) pick.subjectName = owner.name;
+            out.push(pick);
+          }
+        }
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 从章里右键进挑选器时，默认挂到哪一段
+   *
+   * 认的是「这一章已经有卡挂在上面」的那一段，不是时期名 —— 时期名用户可以随便改，
+   * 改了之后按名字匹配就会把第二章的卡挂回第一章。找不到就交给框里的默认第一段。
+   */
+  function segmentOfChapter(map: MapDoc, chapterId?: string): string | null {
+    if (!chapterId) return null;
+    const parentOf = new Map(map.links.map((l) => [l.to, l.from]));
+    for (const n of map.nodes) {
+      if (n.ref?.chapterId !== chapterId) continue;
+      const pid = parentOf.get(n.id);
+      if (pid && map.nodes.some((p) => p.id === pid && p.axis === 1)) return pid;
+    }
+    return null;
+  }
+
+  /**
+   * 从各章挑知识点进总图
+   *
+   * parentId 是右键那张卡（通常是一段时间节点）；没给就让用户在框里挑一段。
+   * 从章里点进来时先把作用域切到总图 —— 挑完就该看见它们挂上去的样子。
+   */
+  async function pickRefsForOverview(
+    parentId: string | null,
+    preselect?: NodeRef[],
+    seedAxis = false,
+  ): Promise<void> {
+    if (!overviewNow()) openOverview();
+    const subject = subjectNow();
+    const map = mapNow();
+    if (!subject || !map) return;
+
+    const sources = overviewSources(dbStore.get(), subject);
+    if (sources.length === 0) {
+      void alertDialog("这一科还没有知识点。先去章里画几张卡，再回来串时间线。", "还没有可挑的卡");
+      return;
+    }
+
+    const picked = await openRefPicker({
+      title: "从章节挑知识点",
+      sources,
+      segments: axisNodes(map).map((n) => ({ id: n.id, text: n.text })),
+      parentId: parentId ?? segmentOfChapter(map, preselect?.[0]?.chapterId),
+      segmentForChapter: (cid) => segmentOfChapter(map, cid),
+      preselect,
+    });
+    if (!picked || picked.refs.length === 0) return;
+
+    const { added, firstId } = addRefsToOverview(picked.refs, picked.parentId, seedAxis);
+    if (firstId) selectNode(firstId);
+    if (added === 0) {
+      void alertDialog("这些知识点已经在总图上了，没有重复加入。", "已经在图上");
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (firstId) canvas.centerOnNode(firstId);
+    });
+  }
+
+  /** 章里右键一张卡：挑一段时期，把它（和顺手勾上的别的卡）送进总图 */
+  async function addNodeToOverview(nodeId: string): Promise<void> {
+    const subject = subjectNow();
+    const chapter = chapterNow();
+    const node = mapNow()?.nodes.find((n) => n.id === nodeId);
+    if (!subject || !chapter || !node) return;
+
+    const fid = viewStore.get().current.subMapId;
+    const ref: NodeRef = fid
+      ? { chapterId: chapter.id, nodeId, subMapId: fid }
+      : { chapterId: chapter.id, nodeId };
+
+    const map = subject.overview ?? emptyMapDoc();
+    const existing = findRefNode(map, ref, subject.id);
+    if (existing) {
+      const go = await confirmDialog({
+        title: "已经在总图上",
+        message: `「${node.text || "（空）"}」已经加入关联总图了。去看那一张？`,
+        okText: "去看",
+        cancelText: "知道了",
+      });
+      if (go) {
+        openOverview();
+        selectNode(existing.id);
+        requestAnimationFrame(() => canvas.centerOnNode(existing.id));
+      }
+      return;
+    }
+
+    const needAxis = axisNodes(map).length === 0;
+    if (needAxis) {
+      const seed = await confirmDialog({
+        title: "还没有时间轴",
+        message: "关联总图还没有时期节点。先按章节铺一条时间轴，再把这张卡挂上去？",
+        okText: "铺时间轴",
+        cancelText: "先不挂",
+      });
+      if (!seed) return;
+    }
+
+    // 挑完就停在总图上：刚挂上去的卡在那儿，回章里反而看不见结果
+    // ★ 铺轴不单独落库，跟挂卡合成一次 → 按一次撤销全回去（以前要按两次）
+    await pickRefsForOverview(null, [ref], needAxis);
+  }
+
+  /** 下一段时间节点的落点：贴着 afterId（缺省 = 最右边那段）往右让开一张卡 */
+  function nextAxisPoint(map: MapDoc, afterId?: string): { x: number; y: number } {
+    const axis = axisNodes(map);
+    const last = (afterId ? map.nodes.find((n) => n.id === afterId) : null) ?? axis[axis.length - 1];
+    if (!last) return { x: 60, y: 60 };
+    const w = canvas.cardSizes().get(last.id)?.w ?? 200;
+    return { x: last.x + Math.max(w, 160) + 96, y: last.y };
+  }
+
+  /** 加一个时间节点（轴上的一段）：落在现有轴的最右边 */
+  function beginAxisEditor(): void {
+    const map = mapNow();
+    if (!map) return;
+    const at = nextAxisPoint(map);
+    canvas.startNewNode(at.x, at.y, null, true);
+  }
+
+  /** 时间节点开关：标了的卡横排上主轴，取消后退回普通卡 */
+  function toggleAxis(id: string): void {
+    mutateDB((db) => {
+      const target = mapNow(db)?.nodes.find((n) => n.id === id);
+      if (!target) return;
+      if (target.axis) delete target.axis;
+      else target.axis = 1;
+    });
+  }
+
+  /**
+   * 总纲卡：整条轴上方那一个抬头（「这几段在回答同一个问题」）
+   *
+   * 复用章主图「中心卡」的 raw 标记，不新增字段；一张图只留一张总纲，
+   * 设新的先把旧的摘掉。时间线是自动档，改完当场重排，不然要等下一次手点整理。
+   */
+  function toggleHelm(id: string): void {
+    mutateDB((db) => {
+      const m = mapNow(db);
+      const target = m?.nodes.find((n) => n.id === id);
+      if (!m || !target || target.axis) return;
+      const on = !target.raw;
+      if (on) {
+        for (const n of m.nodes) if (n.id !== id) delete n.raw;
+        target.raw = 1;
+        // 总纲是整张图的抬头，不挂在任何时期下面：把它从父链上摘下来（自己的子树留着）。
+        // 不摘的话排版会把它当某个时期的子卡，抬到轴上这件事就静悄悄地不生效。
+        m.links = m.links.filter((l) => !(l.to === id && (l.kind ?? "child") !== "relation"));
+      } else {
+        delete target.raw;
+      }
+      if (viewStore.get().layoutMode === "timeline") reflowTimeline(m);
+    });
+  }
+
+  /**
+   * 栏目标签：这张卡挂在哪几条横带子上
+   *
+   * 空白/逗号/顿号/分号都算分隔；留空 = 摘掉所有栏目。只改标签不排版 ——
+   * 横带是按卡的 x 连的，卡的先后由用户自己拖，不由标签决定。
+   */
+  async function editNodeTags(id: string): Promise<void> {
+    const node = mapNow()?.nodes.find((n) => n.id === id);
+    if (!node) return;
+    const value = await askText({
+      title: "栏目（横带）",
+      hint: "空格或逗号分开，例如：矛盾 国情 任务 考点。留空 = 不挂栏目。",
+      placeholder: "矛盾 国情 任务",
+      value: (node.tags ?? []).join(" "),
+      okText: "保存",
+    });
+    if (value === null) return;
+    const tags = splitTags(value);
+    mutateDB((db) => {
+      const target = mapNow(db)?.nodes.find((n) => n.id === id);
+      if (!target) return;
+      if (tags.length > 0) target.tags = tags;
+      else delete target.tags;
+    });
+  }
+
+  /**
+   * 跳转签上写什么
+   *
+   * 目标卡的**当前**文字（不存快照：跳转签只是个路标，路标写错比不写更糟）。
+   * 目标没了就写 JUMP_DEAD，签上变灰，点它会提示重指。
+   */
+  function jumpLabelFor(goto: NodeRef): string {
+    const subject = subjectNow();
+    if (!subject) return JUMP_DEAD;
+    const db = dbStore.get();
+    const node = refSource(subject, goto, db);
+    const site = refSite(subject, goto, db);
+    if (!node || !site) return JUMP_DEAD;
+    const text = (node.text || "（空白卡）").trim();
+    // 目标在别的学科时带上学科名：两个学科都有「第二章」时分得清要去哪
+    const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
+    return `${spot}${site.chapterName} · ${text}`;
+  }
+
+  /** 点跳转签：落到目标卡上（换章 / 换子图 / 选中 / 居中，和跳引用源同一套） */
+  function openJumpTarget(goto: NodeRef): void {
+    const subject = subjectNow();
+    if (!subject) return;
+    if (!refSite(subject, goto, dbStore.get())) {
+      void alertDialog("跳转目标已经不在了。右键这张卡可以重指一个，或者把跳转摘掉。", "找不到目标");
+      return;
+    }
+    openRefSource(goto);
+  }
+
+  /**
+   * 设 / 改 / 摘跳转
+   *
+   * 目标清单就是「这一科所有的卡」（章主图 + 子图），本卡自己排除掉 ——
+   * 指自己等于什么都没指。摘掉是单独一个「取消跳转」，不靠挑选器里的空选择
+   * （挑选器里点空白处看不出到底是要清还是手滑了）。
+   */
+  async function editNodeJump(id: string): Promise<void> {
+    const subject = subjectNow();
+    const node = mapNow()?.nodes.find((n) => n.id === id);
+    if (!subject || !node) return;
+    // 本卡自己排除掉：指自己等于什么都没指。总图上的卡是总图自己的，不在清单里，不用排。
+    const st = viewStore.get();
+    const hereChapter = st.current.overview ? null : st.current.chapterId;
+    const hereSub = st.current.overview ? null : st.current.subMapId;
+    const sources = overviewSources(dbStore.get(), subject).filter(
+      (s) =>
+        !(
+          s.ref.chapterId === hereChapter &&
+          s.ref.nodeId === id &&
+          (s.ref.subMapId ?? null) === (hereSub ?? null)
+        ),
+    );
+    const target = await pickJumpTarget({
+      title: "跳到哪张卡",
+      sources,
+      current: node.goto ?? null,
+    });
+    if (!target) return;
+    mutateDB((db) => {
+      const t = mapNow(db)?.nodes.find((n) => n.id === id);
+      if (t) t.goto = target;
+    });
+  }
+
+  /** 空态动作：一章一段先铺出一条能看的轴 */  function seedTimeline(): void {
+    const subject = subjectNow();
+    if (!subject) return;
+    if (subject.order.length === 0) {
+      void alertDialog("这一科还没有章，先建章再铺时间线。", "还没有章");
+      return;
+    }
+    let made = 0;
+    mutateDB((db) => {
+      const s = subjectNow(db);
+      if (s) made = seedChapterAxis(s);
+    });
+    if (made === 0) {
+      void alertDialog("时间轴已经有节点了，不再重复铺。要加一段用「加时间节点」。", "已经铺过");
+      return;
+    }
+    // 种子里的坐标是按字宽估的，相邻两段会挤在一起：铺完立刻按实测卡宽排一遍。
+    // 要等这一趟渲染量出新卡才能排，所以放在写库之后；不另记撤销 ——
+    // 用户眼里「铺时间线」是一个动作，退一步就该全没。
+    const seeded = mapNow();
+    if (seeded) {
+      writePositions(tidyLayout(seeded, { mode: "timeline", sizes: canvas.cardSizes() }), true, false);
+    }
+    requestAnimationFrame(() => canvas.fit());
   }
 
   // ─────────────────────────── 随身记操作 ───────────────────────────
 
-  function blocksToCards(blocks: ParsedBlock[]): Card[] {
+  function blocksToCards(blocks: ParsedBlock[], mode: PasteMode = "blocks"): Card[] {
+    if (mode === "lines") return blocks.map((block) => lineBlockToCard(block));
     return blocks.map((block) => cardFromText(block.text, block.isHeading));
   }
 
@@ -2494,8 +3769,8 @@ function boot(): void {
     pasteImport.open({
       defaultTitle: subject.name,
       hideTitle: true,
-      onConfirm: async ({ blocks }) => {
-        const cards = blocksToCards(blocks);
+      onConfirm: async ({ blocks, mode }) => {
+        const cards = blocksToCards(blocks, mode);
         if (cards.length === 0) {
           await alertDialog("切出来的块都是空的。", "没什么可导入");
           return;
@@ -2507,8 +3782,13 @@ function boot(): void {
           if (!s) return;
           const book = ensureNotebook(s);
           book.cards.push(...cards);
-          // 从章节视图导入的，整批直接归进这一章
-          if (chapterId) assignToChapter(book, cards.map((card) => card.id), chapterId);
+          // 从章节视图 / 「全部」+ 当前造卡章导入的，整批直接归进这一章；
+          // 没章（章在导入弹窗开着时被删了）→ 不落未分章：撤回刚推的卡
+          if (chapterId && chaptersOf(book).some((ch) => ch.id === chapterId)) {
+            assignToChapter(book, cards.map((card) => card.id), chapterId);
+          } else {
+            for (const card of cards) removeCard(book, card.id);
+          }
           book.updatedAt = Date.now();
         });
       },
@@ -2585,7 +3865,7 @@ function boot(): void {
 
   function chapterMenu(sid: string, c: Chapter): MenuItem[] {
     return [
-      { label: "新建子图…", onClick: () => void createLooseSubMapFlow() },
+      { label: "新建子图…", onClick: () => void createLooseSubMapFlow({ sid, cid: c.id }) },
       { label: "重命名章…", divider: true, onClick: () => void renameChapterFlow(sid, c.id) },
       { label: "删除章", danger: true, onClick: () => void deleteChapter(sid, c.id) },
     ];
@@ -2604,23 +3884,38 @@ function boot(): void {
     noteView.flush();
     switchMap(() => {
       viewStore.update((v) => {
-        v.current = { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null };
-        v.selectedNodeId = null;
+        toChapterScope(v, { subjectId: sid, chapterId: subject.order[0] ?? null, subMapId: null });
       });
-      saver.schedule();
+      saver.schedule("view");
     });
   }
 
   function openChapter(cid: string): void {
     const v = viewStore.get();
-    if (v.current.chapterId === cid && !v.current.subMapId) return;
+    if (v.current.chapterId === cid && !v.current.subMapId && v.current.overview !== 1) return;
+    noteView.flush();
     switchMap(() => {
       viewStore.update((draft) => {
-        draft.current = { ...draft.current, chapterId: cid, subMapId: null };
-        draft.selectedNodeId = null;
+        toChapterScope(draft, { ...draft.current, chapterId: cid, subMapId: null });
       });
-      saver.schedule();
+      saver.schedule("view");
     });
+  }
+
+  /** 总图那一行的 ⋯：建轴、挑卡、清空重来 */
+  function overviewMenu(): MenuItem[] {
+    return [
+      { label: "加时间节点", onClick: () => inOverview(beginAxisEditor) },
+      { label: "从章节挑知识点…", onClick: () => void pickRefsForOverview(null) },
+      { label: "按章节铺时间线", divider: true, onClick: () => inOverview(seedTimeline) },
+      { label: "整理排版", onClick: () => inOverview(tidyMap) },
+    ];
+  }
+
+  /** 总图上的动作：不管从哪儿点，先把作用域切过去再做 */
+  function inOverview(run: () => void): void {
+    if (!overviewNow()) openOverview();
+    if (overviewNow()) run();
   }
 
   let railSig = "";
@@ -2628,9 +3923,7 @@ function boot(): void {
   function railParts() {
     const db = dbStore.get();
     const v = viewStore.get();
-    const subjects = db.subjectOrder
-      .map((id) => db.subjects[id])
-      .filter((s): s is Subject => Boolean(s));
+    const subjects = subjectsOf(db);
     const subject = v.current.subjectId ? db.subjects[v.current.subjectId] ?? null : null;
     const chapters = subject
       ? subject.order.map((id) => subject.chapters[id]).filter((c): c is Chapter => Boolean(c))
@@ -2643,16 +3936,39 @@ function boot(): void {
           .map((fid) => chapter.subMaps[fid])
           .filter((f): f is SubMap => Boolean(f))
       : [];
-    return { v, subjects, subject, chapters, chapter, subs };
+    return { db, v, subjects, subject, chapters, chapter, subs };
   }
 
   function renderRail(): void {
-    const { v, subjects, subject, chapters, chapter, subs } = railParts();
+    const { db, v, subjects, subject, chapters, chapter, subs } = railParts();
+    const st = viewStore.get();
+    const over = st.current.overview === 1;
+    const rawMap = mapNow(db);
+    const book = subject ? notebookOf(subject) : null;
+    setText(
+      railFoot,
+      st.pane === "map"
+        ? over
+          ? `${rawMap?.nodes.length ?? 0} 节点 · ${rawMap ? axisNodes(rawMap).length : 0} 段时期`
+          : chapter
+            ? `${rawMap?.nodes.length ?? 0} 节点 · ${chapter.subMapOrder.length} 子图`
+            : "还没有章"
+        : book
+          ? `卡库 · ${book.cards.length} 张卡`
+          : `${db.subjectOrder.length} 个科目`,
+    );
 
     const sig = [
       v.current.subjectId,
       v.current.chapterId,
       v.current.subMapId,
+      v.current.overview ?? 0,
+      st.pane,
+      st.mode,
+      v.selectedNodeId,
+      `n${rawMap?.nodes.length ?? 0}`,
+      `c${book?.cards.length ?? 0}`,
+      `s${chapter?.subMapOrder.length ?? 0}`,
       subjects.map((s) => `${s.id}:${s.name}`).join("|"),
       chapters.map((c) => `${c.id}:${c.name}`).join("|"),
       subs.map((f) => `${f.id}:${f.name}`).join("|"),
@@ -2676,12 +3992,23 @@ function boot(): void {
 
       const groupBox = document.createElement("div");
       groupBox.className = "mm-rail-sub mm-rail-map-only";
+
+      // 学科级的那张总图排在各章前面：它是「这一科怎么串起来」，章是「这一章怎么长」
+      const overRow = railRow(
+        "关联总图",
+        v.current.overview === 1,
+        () => openOverview(),
+        () => overviewMenu(),
+      );
+      overRow.classList.add("mm-rail-overview");
+      groupBox.append(overRow);
+
       for (const c of chapters) {
-        const active = c.id === v.current.chapterId;
+        const active = c.id === v.current.chapterId && v.current.overview !== 1;
         groupBox.append(
           railRow(c.name, active, () => openChapter(c.id), () => chapterMenu(subject.id, c)),
         );
-        if (!active || !chapter || c.id !== chapter.id) continue;
+        if (v.current.overview === 1 || !active || !chapter || c.id !== chapter.id) continue;
 
         const subBox = document.createElement("div");
         subBox.className = "mm-rail-sub";
@@ -2699,16 +4026,78 @@ function boot(): void {
     }
   }
 
+  /**
+   * 顶栏那条路径，每一节都能点
+   *
+   * 学科 › 总图 › 第X章 › 当前卡。回总图 / 回章不再只有「上一级」一条路：
+   * 站在子图里、站在总图上，都能一节一节直接点回去。导轨开着时这条不显示。
+   */
+  let lastCrumbSig = "";
   function renderCrumb(): void {
     const { v, subject, chapter } = railParts();
+    const over = v.current.overview === 1;
     const sub = v.current.subMapId && chapter ? chapter.subMaps[v.current.subMapId] ?? null : null;
-    crumbPath.textContent = subject
-      ? chapter
-        ? `${subject.name} · ${chapter.name}`
-        : subject.name
-      : "还没有学科";
-    crumbLeaf.textContent = sub ? sub.name : chapter ? "章主图" : "—";
-    crumb.title = `${crumbPath.textContent} / ${crumbLeaf.textContent}`;
+    const busReady = Boolean(subject?.overview && subject.overview.nodes.length > 0);
+    const curMap = over ? (subject?.overview ?? null) : (sub ?? chapter?.map ?? null);
+    const sel = v.selectedNodeId
+      ? (curMap?.nodes.find((n) => n.id === v.selectedNodeId) ?? null)
+      : null;
+
+    type Seg = { label: string; onClick?: () => void; current?: boolean; leaf?: boolean };
+    const segs: Seg[] = [];
+    if (!subject) {
+      segs.push({ label: "还没有学科", current: true });
+    } else {
+      segs.push({ label: subject.name });
+      if (over || busReady) {
+        segs.push({
+          label: "总图",
+          current: over,
+          onClick: over ? undefined : () => openOverview(),
+        });
+      }
+      if (chapter) {
+        const here = !over && !sub;
+        segs.push({
+          label: chapter.name,
+          current: here,
+          onClick: here ? undefined : () => openChapter(chapter.id),
+        });
+      }
+      if (sub) segs.push({ label: sub.name, current: true });
+      if (sel) segs.push({ label: sel.text || "（空）", leaf: true });
+    }
+
+    const sig = segs
+      .map((s) => `${s.label}\u0001${s.current ? 1 : 0}${s.leaf ? 1 : 0}${s.onClick ? 1 : 0}`)
+      .join("\u0002");
+    if (sig === lastCrumbSig) return;
+    lastCrumbSig = sig;
+    crumb.replaceChildren();
+    segs.forEach((seg, i) => {
+      if (i > 0) {
+        const sep = document.createElement("span");
+        sep.className = "mm-crumb-sep";
+        sep.textContent = "›";
+        crumb.append(sep);
+      }
+      if (seg.onClick) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mm-crumb-seg";
+        btn.textContent = seg.label;
+        btn.title = `去${seg.label}`;
+        btn.addEventListener("click", seg.onClick);
+        crumb.append(btn);
+      } else {
+        const el = document.createElement(seg.leaf ? "strong" : "span");
+        el.className = seg.leaf ? "mm-crumb-leaf" : "mm-crumb-seg";
+        el.textContent = seg.label;
+        if (seg.current) el.setAttribute("aria-current", "page");
+        crumb.append(el);
+      }
+    });
+    crumb.title = segs.map((s) => s.label).join(" / ");
   }
 
   let lastPane: "map" | "note" | null = null;
@@ -2719,6 +4108,8 @@ function boot(): void {
   const phoneQuery = window.matchMedia("(max-width: 760px)");
   // 抽屉是临时态：桌面上「导轨常开」的偏好不该让手机一进来就挡住画布
   let mobileRailOpen = false;
+  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
+  let mobileRailLayerId: number | null = null;
 
   function railIsOpen(): boolean {
     return phoneQuery.matches ? mobileRailOpen : viewStore.get().railOpen;
@@ -2735,6 +4126,13 @@ function boot(): void {
   function setMobileRail(open: boolean): void {
     if (mobileRailOpen === open) return;
     mobileRailOpen = open;
+    // 抽屉盖在画布上面：登记进统一浮层栈，Esc 和返回键都先关它
+    if (open) {
+      mobileRailLayerId = pushLayer(() => setMobileRail(false));
+    } else if (mobileRailLayerId !== null) {
+      removeLayer(mobileRailLayerId);
+      mobileRailLayerId = null;
+    }
     applyRailState();
   }
 
@@ -2746,7 +4144,7 @@ function boot(): void {
     viewStore.update((v) => {
       v.railOpen = !v.railOpen;
     });
-    saver.schedule();
+    saver.schedule("view");
     // 导轨占的宽度一变，画布可用区域就跟着变，不重算一次会留白或裁切
     requestAnimationFrame(() => canvas.resize());
   }
@@ -2770,7 +4168,13 @@ function boot(): void {
       renderHold--;
       if (renderHold === 0 && renderQueued) {
         renderQueued = false;
-        syncFromView();
+        try {
+          syncFromView();
+        } catch (e) {
+          // 补渲这一趟画砸了：徽标立刻立起来（不能等全局兜底，兜底只管得到冒到最外层的异常），
+          // 也不能让它把调用方后面的事（存盘等）一起带崩
+          reportFailure("界面刷新", e);
+        }
       }
     }
   }
@@ -2812,6 +4216,18 @@ function boot(): void {
     const db = dbStore.get();
     const showMap = st.pane === "map";
 
+    renderTopbar(st, db, showMap);
+    renderRail();
+    renderCrumb();
+    renderCanvas(st, db, showMap);
+    // ★ 这一趟真画完了（画布那步没抛）→ 上一趟的「出错了」可以收起来。
+    //   只在真成功时清：renderCanvas 抛了到不了这一行，徽标继续立着；
+    //   「渲染发生了但没成功」不算数。
+    clearLastError();
+  }
+
+  /** 顶栏 / 页签 / 工具条这些外壳（不碰画布数据与左侧导轨列表） */
+  function renderTopbar(st: ViewState, db: DB, showMap: boolean): void {
     document.body.dataset.mode = st.mode;
     document.body.dataset.pane = st.pane;
 
@@ -2840,13 +4256,16 @@ function boot(): void {
     reviewBtn.setAttribute("aria-pressed", String(st.mode === "review"));
     reviewBtn.classList.toggle("primary", editing);
     // 手机上标签会收掉，档名还得能从 title 里读到
-    const shape = LAYOUT_MODES.find((m) => m.value === st.layoutMode) ?? LAYOUT_MODES[0]!;
+    const shape = layoutModesNow().find((m) => m.value === st.layoutMode) ?? LAYOUT_MODES[0]!;
     setText(shapeLabel, shape.name);
     shapeBtn.title = `整理排版的方式：${shape.name} —— ${shape.hint}`;
-    setDisabled(undoBtn, undoStack.length === 0);
-    setDisabled(redoBtn, redoStack.length === 0);
-    setDisabled(mobileUndoBtn, undoStack.length === 0);
-    setDisabled(mobileRedoBtn, redoStack.length === 0);
+    const undoScope = activeUndoScope();
+    const canUndo = undoStacks[undoScope].length > 0;
+    const canRedo = redoStacks[undoScope].length > 0;
+    setDisabled(undoBtn, !canUndo);
+    setDisabled(redoBtn, !canRedo);
+    setDisabled(mobileUndoBtn, !canUndo);
+    setDisabled(mobileRedoBtn, !canRedo);
     paintSaveState();
     // 中间那颗 FAB 是「就地新建」：导图态加节点，笔记卡库页加卡。
     // 复习时不给加节点，避免把抽背现场改成编辑现场（笔记态仍可新建，背到一半想记下来是常事）。
@@ -2862,32 +4281,49 @@ function boot(): void {
     // 手机上笔记首页是造卡台，导轨抽屉（学科/章）在笔记页没有用武之地
     setDisplay(mobileRailBtn, phoneQuery.matches && !showMap ? "none" : "");
 
-    renderRail();
-    renderCrumb();
-
     const subject = st.current.subjectId ? db.subjects[st.current.subjectId] ?? null : null;
-    const book = subject ? notebookOf(subject) : null;
-    const chapter = chapterNow(db);
-    setText(
-      railFoot,
-      showMap
-        ? chapter
-          ? `${mapNow(db)?.nodes.length ?? 0} 节点 · ${chapter.subMapOrder.length} 子图`
-          : "还没有章"
-        : book
-          ? `卡库 · ${book.cards.length} 张卡`
-          : `${db.subjectOrder.length} 个科目`,
-    );
+    const over = st.current.overview === 1;
 
     setDisplay(mapPane, showMap ? "" : "none");
     setDisplay(noteView.pane, showMap ? "none" : "");
-    setDisplay(mapUpBtn, showMap && st.current.subMapId ? "" : "none");
+    setDisplay(mapUpBtn, showMap && (st.current.subMapId || over) ? "" : "none");
+    // 总图那头真有东西才给入口，省得点进去是一张空画布
+    const busReady = Boolean(subject?.overview && subject.overview.nodes.length > 0);
+    setDisplay(mapBusBtn, showMap && !over && busReady ? "" : "none");
+    const upLabel = over ? "返回章节" : "章主图";
+    setText(mapUpLabel, upLabel);
+    mapUpBtn.title = `${upLabel}（Esc）`;
+    mapUpBtn.setAttribute("aria-label", upLabel);
+  }
+
+  /** 画布数据、遮字复习与笔记页数据，以及切回导图页时的首次适配 / 居中 */
+  function renderCanvas(st: ViewState, db: DB, showMap: boolean): void {
+    const subject = st.current.subjectId ? db.subjects[st.current.subjectId] ?? null : null;
+    const chapter = chapterNow(db);
+    const over = st.current.overview === 1;
+    const rawMap = mapNow(db);
 
     if (showMap) {
-      const map = mapNow(db) ?? emptyMapDoc();
-      canvas.setData(map, st.collapsed, st.selectedNodeId);
+      const raw = rawMap ?? emptyMapDoc();
+      // 总图上的引用卡显示的是源卡的当前内容；同一份对象要复用，选中一张卡不该整层重建
+      const refCache = refIndexCache(db);
+      const shown = over && subject ? overviewFor(subject, raw, refCache) : null;
+      const map = shown ? shown.map : raw;
+      // 章里才挂反向签：总图自己不需要「我在总图」这枚提示
+      const back = !over && subject && chapter ? refBackFor(subject, chapter.id, refCache) : null;
+      canvas.setData(
+        map,
+        st.collapsed,
+        st.selectedNodeId,
+        shown ? shown.labels : null,
+        back,
+      );
       zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
       setDisplay(emptyHint, map.nodes.length === 0 ? "" : "none");
+      setText(emptyTitle, over ? "从一条时间线开始" : "双击空白处");
+      setText(emptySub, over ? "点下方「按章节铺时间线」" : "写下第一个知识点");
+      setDisplay(overviewBar, over && st.mode !== "review" ? "" : "none");
+      setDisplay(seedAxisBtn, over && axisNodes(raw).length === 0 ? "" : "none");
 
       if (st.mode === "review" && mask.active) {
         const centerId = findCenterId(map);
@@ -2902,17 +4338,24 @@ function boot(): void {
       }
     } else {
       setDisplay(maskToolbar, "none");
+      setDisplay(overviewBar, "none");
     }
 
-    noteView.setSubjects(
-      db.subjectOrder.map((id) => db.subjects[id]!).filter(Boolean),
-      st.current.subjectId,
-      { home: st.notesView === "home" },
-    );
+    // 笔记页没显示时不用喂数据：切回笔记页的 renderNow 会带上最新库再来一次
+    if (!showMap) {
+      noteView.setSubjects(
+        subjectsOf(db),
+        st.current.subjectId,
+        { home: st.notesView === "home", noteChapter: st.noteChapter ?? null },
+      );
+    }
 
     const paneChanged = lastPane !== st.pane;
     lastPane = st.pane;
-    if (showMap && paneChanged) {
+    // ★ 待消费的镜头目标：以前只在「页签变了」时消费 → 切作用域时设的值没人取，
+    //   一直留到下一次切页签才生效（下次回导图页会莫名其妙居中到一张旧卡）。
+    //   现在只要画布页在显示就取走它。
+    if (showMap && (paneChanged || pendingCenterNodeId)) {
       const centerId = pendingCenterNodeId;
       const needsInitialView = !mapShownOnce;
       mapShownOnce = true;
@@ -2923,6 +4366,115 @@ function boot(): void {
         else if (centerId) canvas.centerOnNode(centerId);
       });
     }
+  }
+
+  // ─────────────────────────── 全局搜索 ───────────────────────────
+
+  /** 全局搜索每组只展示前 20 条：够用不拖，完整结果靠细化关键词 */
+  const SEARCH_LIMIT = 20;
+
+  function openGlobalSearch(): void {
+    globalSearch.open();
+  }
+
+  /**
+   * 选中一条搜索结果：关掉搜索弹层，切到该结果所在的模块 / 学科 / 图 / 章，
+   * 并把镜头（或卡库列表）对准那一个节点 / 卡片。
+   */
+  function openSearchResult(hit: SearchResult): void {
+    const db = dbStore.get();
+    const subject = db.subjects[hit.subjectId];
+    if (!subject) {
+      void alertDialog("这个学科已经不在了。", "找不到对象");
+      return;
+    }
+    if (hit.kind === "node") {
+      const chapter = hit.overview ? null : subject.chapters[hit.chapterId ?? ""];
+      if (!hit.overview && !chapter) {
+        void alertDialog("这个节点所在的章已经删了。", "找不到对象");
+        return;
+      }
+      if (hit.overview && !subject.overview) {
+        void alertDialog("这个学科还没有关联总图。", "找不到对象");
+        return;
+      }
+      const exists = (hit.overview ? subject.overview : hit.subMapId ? chapter!.subMaps[hit.subMapId] : chapter!.map)?.nodes.some(
+        (n) => n.id === hit.nodeId,
+      );
+      if (!exists) {
+        void alertDialog("这张卡已经不在图上了。", "找不到对象");
+        return;
+      }
+      // 换科前先把当前笔记里压着的改动落下
+      noteView.flush();
+      cardPeek.close();
+      pendingCenterNodeId = hit.nodeId;
+      switchMap(() => {
+        batchRender(() => {
+          viewStore.update((v) => {
+            if (hit.overview) {
+              setScope(
+                v,
+                { subjectId: hit.subjectId, chapterId: subject.order[0] ?? null, subMapId: null },
+                chapterLayoutModes,
+                { overview: true, focusNodeId: hit.nodeId },
+              );
+            } else {
+              toChapterScope(v, {
+                subjectId: hit.subjectId,
+                chapterId: hit.chapterId,
+                subMapId: hit.subMapId,
+              });
+              v.selectedNodeId = hit.nodeId;
+            }
+            v.pane = "map";
+          });
+          saver.schedule("view");
+        });
+      });
+      requestAnimationFrame(() => canvas.centerOnNode(hit.nodeId));
+      return;
+    }
+
+    // 卡片：切到笔记模块 → 切到该科 → 卡库页 → 清筛选 → 定位这一行
+    const book = notebookOf(subject);
+    if (!book || !book.cards.some((card) => card.id === hit.cardId)) {
+      void alertDialog("这张卡已经不在卡库里了。", "找不到对象");
+      return;
+    }
+    noteView.flush();
+    const sameSubject = viewStore.get().current.subjectId === hit.subjectId;
+    if (sameSubject) {
+      // 当前在导图页或总览页：先把面板切到笔记的卡库，列表才在页面上
+      const v0 = viewStore.get();
+      if (v0.pane !== "note" || v0.notesView !== "book") {
+        batchRender(() => {
+          viewStore.update((v) => {
+            v.pane = "note";
+            v.notesView = "book";
+          });
+          saver.schedule("view");
+        });
+      }
+      requestAnimationFrame(() => noteView.locateCard(hit.cardId));
+      return;
+    }
+    // 换科要在笔记面板里做：先把 pane 切到笔记（showMap 变假才会喂 setSubjects）
+    batchRender(() => {
+      viewStore.update((v) => {
+        enterChapterScope(
+          v,
+          { subjectId: hit.subjectId, chapterId: subject.order[0] ?? null, subMapId: null },
+          chapterLayoutModes,
+        );
+        v.pane = "note";
+        v.notesView = "book";
+      });
+      saver.schedule("view");
+    });
+    // setSubjects 是 viewStore.update 触发的同步渲染：上面 batchRender 退出时已渲染过，
+    // 列表是空的，这里直接再定位一次（locateCard 会重建列表）
+    requestAnimationFrame(() => noteView.locateCard(hit.cardId));
   }
 
   // ─────────────────────────── 顶栏交互 ───────────────────────────
@@ -2938,7 +4490,7 @@ function boot(): void {
     viewStore.update((v) => {
       v.pane = pane;
     });
-    saver.schedule();
+    saver.schedule("view");
   }
 
   mapTab.addEventListener("click", () => setPane("map"));
@@ -2971,10 +4523,20 @@ function boot(): void {
   function closeAddSheet(): void {
     if (!addSheetOpen) return;
     addSheetOpen = false;
-    document.querySelector(".mm-sheet-mask")?.remove();
+    if (addSheetLayerId !== null) {
+      removeLayer(addSheetLayerId);
+      addSheetLayerId = null;
+    }
+    addSheetCleanup?.();
+    addSheetCleanup = null;
     mobileAddBtn.setAttribute("aria-expanded", "false");
     mobileAddBtn.focus();
   }
+
+  /** 「＋」弹层的键盘收尾（Esc / Tab 循环）；挂上与摘下和弹层同生共死 */
+  let addSheetCleanup: (() => void) | null = null;
+  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
+  let addSheetLayerId: number | null = null;
 
   function openAddSheet(): void {
     if (addSheetOpen) return;
@@ -2984,7 +4546,11 @@ function boot(): void {
     noteView.flush();
 
     addSheetOpen = true;
+    // 登记进统一浮层栈：Esc 和返回键都先关它，顺序跟别的浮层一致
+    addSheetLayerId = pushLayer(() => closeAddSheet());
     mobileAddBtn.setAttribute("aria-expanded", "true");
+    const opener =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const mask = document.createElement("div");
     mask.className = "mm-sheet-mask";
@@ -3047,24 +4613,52 @@ function boot(): void {
 
     if (st.pane === "note") {
       // 卡库页正筛着某一章时，弹层里补的卡和导入都直接归这一章；
-      // 和页头「＋」、快捷输入条同一口径（「全部」里仍是未分章）
-      const chapterId = noteView.activeChapterId();
+      // 「全部」时归造卡台当前选中的章；都没有 → 先提示去建章，不落未分章
+      // 打开弹层的这一刻定下来，点砖时用同一章
+      const curSubject = subjectNow(dbStore.get());
+      const curBook = curSubject ? notebookOf(curSubject) : null;
+      const pickChapter = (): string | null => {
+        const chapter = noteView.activeChapterId() ?? st.noteChapter ?? null;
+        if (!chapter || !curBook) return null;
+        return chaptersOf(curBook).some((c) => c.id === chapter) ? chapter : null;
+      };
       // 卡库还没有建（一科一卡都没记过）时，瓷砖先惰性建本再落卡
       const addCardTile = (type: CardType, label: string): void =>
         tile("＋", label, () => {
+          const chapter = pickChapter();
+          if (!chapter) {
+            void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再建卡。", "还没有选章节");
+            return;
+          }
           mutateDB((db) => {
             const subject = subjectNow(db);
             if (!subject) return;
             const book = ensureNotebook(subject);
             const card = addCard(book, "", "", type);
-            if (chapterId) assignToChapter(book, [card.id], chapterId);
+            assignToChapter(book, [card.id], chapter);
           }, false);
           focusLastCard();
         });
       addCardTile("basic", "问答卡");
       addCardTile("cloze", "挖空卡");
-      tile("⇪", "粘贴导入", () => importIntoNote(chapterId));
+      tile("⇪", "粘贴导入", () => {
+        const chapter = pickChapter();
+        if (!chapter) {
+          void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再导入。", "还没有选章节");
+          return;
+        }
+        importIntoNote(chapter);
+      });
     } else {
+      if (st.current.overview === 1) {
+        tile("＋", "加时间节点", () => beginAxisEditor());
+        tile("⇄", "挑知识点", () => void pickRefsForOverview(null));
+        if (axisNodes(mapNow() ?? emptyMapDoc()).length === 0) {
+          tile("↦", "铺时间线", () => seedTimeline());
+        }
+      } else {
+        tile("⇄", "关联总图", () => openOverview());
+      }
       if (st.selectedNodeId) {
         tile("＋", "新建子节点", () => beginChildEditor(st.selectedNodeId!));
         tile("＋", "新建同级节点", () => beginSiblingEditor(st.selectedNodeId!));
@@ -3091,7 +4685,41 @@ function boot(): void {
       if (e.target === mask) closeAddSheet();
     });
     document.body.append(mask);
-    sheet.querySelector<HTMLButtonElement>("button")?.focus();
+    const firstBtn = sheet.querySelector<HTMLButtonElement>("button");
+    firstBtn?.focus();
+
+    // Esc 关弹层、Tab 在弹层里循环：不拦的话 Tab 会跑进背后画布，Esc 会一路退到别的层
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.key === "Process") return;
+      // Esc 不在这里处理：统一浮层栈（layerStack.ts）收栈顶，顺序跟返回键一致
+      if (e.key === "Tab") {
+        const list = focusableIn(sheet);
+        if (list.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = list[0]!;
+        const last = list[list.length - 1]!;
+        const active = document.activeElement;
+        const inside = active instanceof Node && sheet.contains(active);
+        if (e.shiftKey && (!inside || active === first)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (!inside || active === last)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    const prevCleanup = addSheetCleanup;
+    const cleanup = (): void => {
+      document.removeEventListener("keydown", onKey, true);
+      mask.remove();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      if (prevCleanup && prevCleanup !== cleanup) prevCleanup();
+    };
+    addSheetCleanup = cleanup;
   }
 
   mobileAddBtn.addEventListener("click", () => {
@@ -3105,13 +4733,14 @@ function boot(): void {
     const items: MenuItem[] = [];
     if (st.pane === "map") {
       items.push(
+        { label: "搜索（Ctrl+K）", onClick: () => openGlobalSearch() },
         { label: "全览整张图", onClick: () => canvas.overview() },
         { label: "放大", onClick: () => canvas.setZoom(canvas.zoom * 1.15) },
         { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
         { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
         { label: "整理排版", divider: true, onClick: tidyMap },
         // 形状在手机上更要紧：长句卡串成链时，放射会画成一条没法读的横带
-        ...LAYOUT_MODES.map((m) => ({
+        ...layoutModesNow().map((m) => ({
           label: `${st.layoutMode === m.value ? "✓ " : ""}排版：${m.name}`,
           onClick: () => setLayoutMode(m.value),
         })),
@@ -3120,10 +4749,13 @@ function boot(): void {
           onClick: toggleReview,
         },
       );
+    } else {
+      // 笔记页（手机）：顶栏搜索按钮被 CSS 收进「⋯」里，这里给一个入口
+      items.push({ label: "搜索（Ctrl+K）", onClick: () => openGlobalSearch() });
     }
     items.push({
       label: themeActionLabel(settings),
-      divider: st.pane === "map",
+      divider: true,
       onClick: toggleTheme,
     });
     for (const [value, label] of [
@@ -3145,7 +4777,7 @@ function boot(): void {
 
   // 跨断点时收起抽屉与「＋」弹层，并按另一套规则恢复导轨显隐
   phoneQuery.addEventListener("change", () => {
-    mobileRailOpen = false;
+    setMobileRail(false);
     closeAddSheet();
     applyRailState();
     // 复习按钮的短/长标签是按断点选的，不重跑一次会留着上一侧的写法
@@ -3166,7 +4798,7 @@ function boot(): void {
     openMenu(
       rect.left,
       rect.bottom + 6,
-      LAYOUT_MODES.map((m) => ({
+      layoutModesNow().map((m) => ({
         label: `${current === m.value ? "✓ " : ""}排版：${m.name}`,
         onClick: () => setLayoutMode(m.value),
       })),
@@ -3209,7 +4841,7 @@ function boot(): void {
 
   settingsStore.subscribe((s) => {
     applySettings(s);
-    saver.schedule();
+    saver.schedule("settings");
   });
 
   applySettings(settingsStore.get());
@@ -3228,7 +4860,7 @@ function boot(): void {
       });
       if (next === "review") activateMask(mask);
       else deactivateMask(mask);
-      saver.schedule();
+      saver.schedule("view");
     });
   }
 
@@ -3241,17 +4873,16 @@ function boot(): void {
    * 没有才退出应用）—— 否则用户会觉得返回键坏了，因为第一下总是先收浮层。
    */
   function backOneStep(): boolean {
-    if (closeTopDialog()) return true;
+    // 浮层（对话框 / 卡背 / ＋弹层 / 右键菜单 / 科目弹层 / 手机抽屉）统一走浮层栈：
+    // 谁最后开谁先关。Esc 走的是同一个栈，所以两个入口永远关同一层、同一顺序。
+    if (closeTopLayer()) return true;
+    // 下面几层没登记进浮层栈（老代码路径的兜底）
     if (cardPeek.isOpen) {
       cardPeek.close();
       return true;
     }
     if (addSheetOpen) {
       closeAddSheet();
-      return true;
-    }
-    if (pasteImport.isOpen) {
-      pasteImport.close();
       return true;
     }
     if (contextMenu.isOpen) {
@@ -3272,14 +4903,18 @@ function boot(): void {
       viewStore.update((v) => {
         v.notesView = "home";
       });
-      saver.schedule();
+      saver.schedule("view");
       return true;
     }
     if (st.pane === "map" && st.mode === "review") {
       toggleReview();
       return true;
     }
-    // 子图也是「下一层页面」：返回键先回章主图，别一步退到桌面
+    // 子图 / 关联总图都是「下一层页面」：返回键先回上一层，别一步退到桌面
+    if (st.pane === "map" && st.current.overview === 1) {
+      exitOverview();
+      return true;
+    }
     if (st.pane === "map" && st.current.subMapId) {
       openSubMap(null);
       return true;
@@ -3288,15 +4923,19 @@ function boot(): void {
   }
 
   // MainActivity 只认这一个全局入口；桌面上用不到（Esc 走的是同一套关闭逻辑）
-  (window as unknown as { __mmBack?: () => boolean }).__mmBack = backOneStep;
+  const winBack = window as unknown as { __mmBack?: () => boolean };
+  winBack.__mmBack = backOneStep;
+  window.addEventListener("pagehide", () => {
+    if (winBack.__mmBack === backOneStep) delete winBack.__mmBack;
+  });
+  // 安卓从最近任务里把页面还原回来（bfcache）：页面没被重载，上面的 pagehide
+  // 已经把入口删了，不补回来的话返回键从此失灵（用户按了没反应）。
+  window.addEventListener("pageshow", () => {
+    if (!winBack.__mmBack) winBack.__mmBack = backOneStep;
+  });
 
   // ── 键盘 ──
   window.addEventListener("keydown", (e) => {
-    // 弹层自己的 Esc 要赶在「有浮层就全局让路」之前：它没有独立的 keydown 监听
-    if (e.key === "Escape" && addSheetOpen) {
-      closeAddSheet();
-      return;
-    }
     if (document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek")) return;
 
     if (e.key === "Escape" && mobileRailOpen) {
@@ -3309,6 +4948,13 @@ function boot(): void {
     const target = e.target instanceof HTMLElement ? e.target : null;
     const typing = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
     const mod = e.ctrlKey || e.metaKey;
+
+    // Ctrl/⌘+K：全局搜索。在输入框里也要能唤起（页面里正在打字的用户更想搜）
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openGlobalSearch();
+      return;
+    }
 
     // 正在输入框里打字时，快捷键（含 Ctrl+Z）交给输入框自己处理
     if (typing) return;
@@ -3328,6 +4974,14 @@ function boot(): void {
 
     // 以下是画布专属键位
     if (viewStore.get().pane !== "map") return;
+    // 焦点在按钮/链接/菜单项上时，Tab、Enter、空格等交给控件自己（键盘导航不能被画布快捷键劫走）
+    if (
+      target?.closest(
+        "button, a, summary, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='radio'], [role='switch']",
+      )
+    ) {
+      return;
+    }
 
     const selected = viewStore.get().selectedNodeId;
 
@@ -3364,9 +5018,10 @@ function boot(): void {
       return;
     }
     if (e.key === "Escape") {
-      if (viewStore.get().mode === "review") toggleReview();
-      else if (selected) selectNode(null);
-      else if (viewStore.get().current.subMapId) openSubMap(null);
+      // 与返回键保持同一套逐层退出顺序（current 层 → 父层 → 最后取消选中）
+      if (e.defaultPrevented) return;
+      if (backOneStep()) return;
+      if (selected) selectNode(null);
     }
   });
 
@@ -3379,15 +5034,21 @@ function boot(): void {
       reportFailure("界面刷新", e);
       return;
     }
-    // 下一趟画干净了，徽标就收起来：常驻一条早就过去的错误，只会教会人忽略它
-    if (lastError) {
-      lastError = null;
-      lastErrorDetail = "";
-      paintSaveState();
-    }
   };
   dbStore.subscribe(onStoreChange);
-  viewStore.subscribe(onStoreChange);
+  // 选中节点是视图态里改得最勤的字段：只同步画布选中态，不跑整套顶栏/导轨/卡库渲染
+  const viewRenderKey = (st: ViewState): string => {
+    const rest: Partial<ViewState> = { ...st };
+    delete rest.selectedNodeId;
+    return JSON.stringify(rest);
+  };
+  viewStore.subscribe(onStoreChange, viewRenderKey);
+  viewStore.subscribe(
+    (id: string | null) => {
+      if (viewStore.get().pane === "map") canvas.setSelected(id);
+    },
+    (st) => st.selectedNodeId,
+  );
   // 首屏也走同一条兜底：坏档把渲染顶穿时至少徽标立起来，后面的存盘/退出钩子照样挂得上
   onStoreChange();
 
@@ -3407,6 +5068,14 @@ function boot(): void {
       { capture: true, passive: true },
     );
   }
+  // 桌面滚轮 / 触控板滚轮同样算「自己动过视野」：跳过开场补 fit，免得把镜头抢回去
+  mapPane.addEventListener(
+    "scroll",
+    () => {
+      viewTouched = true;
+    },
+    { capture: true, passive: true },
+  );
 
   /**
    * 开场「适应画布」：首帧一次 + 等尺寸稳定后最多再补一次
@@ -3470,6 +5139,13 @@ function boot(): void {
     } finally {
       saver.flush();
     }
+  });
+  // 页面真的要走时才拆视图：常驻监听与观察器一次性摘干净，别留着继续跑。
+  // ★ 不能挂在 pagehide 上 —— 安卓从最近任务还原（bfcache）时**只给 pagehide**，
+  //   那时候页面还会回来，拆了监听再还原回来的话界面就是死的（点不动）。
+  window.addEventListener("beforeunload", () => {
+    canvas.dispose();
+    noteView.dispose();
   });
   // 安卓 WebView 被系统回收时常常只给 pagehide，不给 beforeunload
   window.addEventListener("pagehide", () => {

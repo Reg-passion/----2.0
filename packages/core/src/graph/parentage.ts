@@ -5,8 +5,9 @@
  *   - kind 缺省 = 父子线，决定层级 / 折叠 / 排版
  *   - kind = "relation" = 关系线，只表示「A 和 B 有关系」
  *
- * ★ 一张卡在树上只能有一个父：收编时旧的父子连线必须摘掉，留着会让折叠
- *   和层级同时认两个说法（buildAdjacency 只取第一条，第二条形同幽灵）。
+ * ★ 用户手上的父子操作按「单父树」算：收编时旧的父子连线全部摘掉，
+ *   折叠和层级只认这唯一一条。导入 / 手改的数据可能带多条父边，buildAdjacency
+ *   会如实保留，但这里的判断按「任意一条既存父边」算，act 完统一收敛为单父。
  * ★ 同向已有关系线时就地转正，不新增一条完全重合的线。
  * ★ 判断和落库分开：UI 先问 canAttachAsChild 拿理由提示用户，通过了再调
  *   attachAsChild —— 否则失败的那一次会在撤销栈里留下一条空改动。
@@ -21,12 +22,9 @@ function normalizeDashed(link: Link): void {
   if (link.dashed === (link.kind === "relation")) delete link.dashed;
 }
 
-/** childId 现在挂在谁下面（只认父子线；关系线不算父） */
-function currentParent(map: MapDoc, childId: string): string | null {
-  for (const l of map.links) {
-    if (l.to === childId && l.kind !== "relation") return l.from;
-  }
-  return null;
+/** childId 是不是已经挂在 parentId 下面（只看父子线；关系线不算父） */
+function hasParent(map: MapDoc, parentId: string, childId: string): boolean {
+  return map.links.some((l) => l.to === childId && l.from === parentId && l.kind !== "relation");
 }
 
 /**
@@ -51,7 +49,7 @@ export function canAttachAsChild(
   if (descendantSet(map, childId).has(parentId)) {
     return "这两张卡本来就上下相连，挂过去会绕成环";
   }
-  if (currentParent(map, childId) === parentId) return "这两张卡已经是父子关系了";
+  if (hasParent(map, parentId, childId)) return "这两张卡已经是父子关系了";
 
   return null;
 }

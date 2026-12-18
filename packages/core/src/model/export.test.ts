@@ -204,7 +204,7 @@ describe("导入前的留底", () => {
   it("底里的 db 过一遍规范化：缺字段补默认，不认识的键丢掉", () => {
     const snap = parsePreImportSnapshot({
       at: 5,
-      db: { schemaVersion: 9, junk: 1, subjects: { s: { chapters: { c: {} } } } },
+      db: { schemaVersion: 2, junk: 1, subjects: { s: { chapters: { c: {} } } } },
     });
     expect(snap).toBeTruthy();
     expect(snap!.at).toBe(5);
@@ -213,6 +213,15 @@ describe("导入前的留底", () => {
     expect(snap!.db.schemaVersion).toBe(2);
     expect("junk" in (snap!.db as unknown as Record<string, unknown>)).toBe(false);
     expect(snap!.db.subjects["s"]!.chapters["c"]!.map.nodes).toEqual([]);
+  });
+
+  it("更高版本的留底直接不认，别降级还原剥掉新字段", () => {
+    expect(
+      parsePreImportSnapshot({
+        at: 5,
+        db: { schemaVersion: 9, subjects: { s: { chapters: { c: {} } } } },
+      }),
+    ).toBe(null);
   });
 
   it("collapsed 写成脏值也只认 truthy 的", () => {

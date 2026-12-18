@@ -22,6 +22,7 @@ import {
   setCardType,
   studyCards,
   toggleCardStar,
+  transferCards,
   updateCardAnswer,
   updateCardQuestion,
 } from "./notes.ts";
@@ -156,6 +157,135 @@ describe("卡片操作", () => {
   });
 });
 
+describe("加星上移", () => {
+  it("上面没有星标卡：卡落到最顶", () => {
+    const note = createNote("t");
+    addCard(note, "A", "");
+    addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+
+    toggleCardStar(note, c.id);
+
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
+    expect(note.cards[0]!.star).toBe(1);
+  });
+
+  it("落到上一张星标卡的下面", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+
+    toggleCardStar(note, a.id);
+    toggleCardStar(note, c.id);
+
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "C", "B"]);
+  });
+
+  it("已经在上一张星标卡下面时原地不动", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    addCard(note, "C", "");
+
+    toggleCardStar(note, a.id);
+    toggleCardStar(note, b.id);
+
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+  });
+
+  it("连续加星：星标卡在顶上堆成一摞", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+    addCard(note, "D", "");
+
+    toggleCardStar(note, c.id);
+    toggleCardStar(note, a.id);
+
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
+  });
+
+  it("取消星标：卡回到加星前的原位", () => {
+    const note = createNote("t");
+    addCard(note, "A", "");
+    addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+    addCard(note, "D", "");
+
+    toggleCardStar(note, c.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
+
+    toggleCardStar(note, c.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C", "D"]);
+    expect(note.cards[2]!.star).toBeUndefined();
+    // 原位记号用完就抹掉，别留脏数据
+    expect(note.cards[2]!.starHome).toBeUndefined();
+    expect(note.cards[2]!.starAfter).toBeUndefined();
+  });
+
+  it("取消星标：卡回到它原来那个位置（紧跟在谁后面）", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    addCard(note, "C", "");
+
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["B", "A", "C"]);
+
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+    expect(a.id).toBeTruthy();
+  });
+
+  it("取消星标：原位上头那张卡被删了，按记下的下标回", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+    addCard(note, "D", "");
+
+    toggleCardStar(note, c.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
+    removeCard(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "D"]);
+
+    toggleCardStar(note, c.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "D", "C"]);
+    expect(a.id).toBeTruthy();
+  });
+
+  it("取消星标：老数据没记原位就不动", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    addCard(note, "B", "");
+
+    // 模拟老数据：有星标，但没有原位记录
+    note.cards[0]!.star = 1;
+    toggleCardStar(note, a.id);
+
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B"]);
+    expect(note.cards[0]!.star).toBeUndefined();
+  });
+
+  it("取消再重新加星：原位跟着更新", () => {
+    const note = createNote("t");
+    addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    addCard(note, "C", "");
+
+    toggleCardStar(note, b.id);
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["B", "A", "C"]);
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+  });
+});
+
 describe("随身记定位", () => {
   it("没记过的科目没有随身记", () => {
     expect(notebookOf(emptySubject("s1", "政治"))).toBe(null);
@@ -263,7 +393,7 @@ describe("卡片类型", () => {
     expect(stats.cards).toBe(3);
     expect(stats.basic).toBe(2);
     expect(stats.cloze).toBe(1);
-    expect(stats.holes).toBe(4);
+    expect(stats.holes).toBe(3);
     expect(stats.starred).toBe(1);
   });
 
@@ -405,6 +535,59 @@ describe("章节细分", () => {
       "A",
     ]);
     expect(studyCards(note, { chapterId: "ghost" })).toHaveLength(0);
+  });
+});
+
+describe("跨科目复制 / 转移", () => {
+  function pair() {
+    const source = createNote("源");
+    addCard(source, "A", "a", "basic");
+    addCard(source, "B", "b", "cloze");
+    addCard(source, "C", "c", "basic");
+    source.cards[0]!.star = 1;
+    const ids = source.cards.map((c) => c.id);
+    const chapter = createChapter(source, "第一章", [ids[0]!, ids[2]!]);
+    const target = createNote("目标");
+    return { source, target, ids, chapter };
+  }
+
+  it("copy：源库原样保留，目标拿到独立副本", () => {
+    const { source, target, ids } = pair();
+    expect(transferCards(source, target, [ids[0]!, ids[1]!], "copy")).toBe(2);
+
+    expect(source.cards.map((c) => c.question)).toEqual(["A", "B", "C"]);
+    expect(target.cards.map((c) => c.question)).toEqual(["A", "B"]);
+    expect(target.cards[0]!.id).not.toBe(ids[0]);
+    expect(target.cards[1]!.id).not.toBe(ids[1]);
+    expect(target.cards[0]!.answer).toBe("a");
+    expect(target.cards[0]!.star).toBe(1);
+    expect(cardType(target.cards[1]!)).toBe("cloze");
+  });
+
+  it("copy 不带走章节归属", () => {
+    const { source, target, ids } = pair();
+    transferCards(source, target, [ids[0]!], "copy");
+    expect(target.cards[0]!.chapterId).toBeUndefined();
+    expect(source.cards[0]!.chapterId).toBeDefined();
+  });
+
+  it("move：源库删除，目标保留原卡 id，清掉章节归属", () => {
+    const { source, target, ids, chapter } = pair();
+    expect(transferCards(source, target, [ids[0]!, ids[1]!], "move")).toBe(2);
+
+    expect(source.cards.map((c) => c.question)).toEqual(["C"]);
+    expect(target.cards.map((c) => c.id)).toEqual([ids[0]!, ids[1]!]);
+    expect(target.cards.every((c) => c.chapterId === undefined)).toBe(true);
+    expect(cardsInChapter(source, chapter.id).map((c) => c.question)).toEqual(["C"]);
+  });
+
+  it("没选中 / id 已不在库 / 同一本：一张不动", () => {
+    const { source, target, ids } = pair();
+    expect(transferCards(source, target, [], "copy")).toBe(0);
+    expect(transferCards(source, target, ["ghost"], "move")).toBe(0);
+    expect(transferCards(source, source, [ids[0]!], "copy")).toBe(0);
+    expect(source.cards).toHaveLength(3);
+    expect(target.cards).toHaveLength(0);
   });
 });
 

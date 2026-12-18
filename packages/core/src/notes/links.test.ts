@@ -6,7 +6,7 @@ import {
   linkCard,
   setNodeCards,
   unlinkCard,
-  walkSubjectNodes,
+  walkCardLinkSites,
 } from "./links.ts";
 import { createCard, createNote } from "./notes.ts";
 import { emptyChapter, emptySubject, type Node, type Subject } from "../model/db.ts";
@@ -97,10 +97,10 @@ describe("多节点共用与删除清理", () => {
     expect(subject.chapters["c1"]!.subMaps["f1"]!.nodes[0]!.cards).toEqual([cardB]);
   });
 
-  it("walkSubjectNodes 覆盖主图与子图", () => {
+  it("walkCardLinkSites 覆盖主图与子图", () => {
     const { subject } = fixture();
     const ids: string[] = [];
-    walkSubjectNodes(subject, (n) => ids.push(n.id));
+    walkCardLinkSites(subject, (n) => ids.push(n.id));
     expect(ids).toEqual(["n1", "n2", "n3"]);
   });
 });
@@ -116,5 +116,20 @@ describe("cardsOfNode", () => {
   it("没挂卡返回空数组", () => {
     const { subject } = fixture();
     expect(cardsOfNode(subject, subject.chapters["c1"]!.map.nodes[1]!)).toEqual([]);
+  });
+
+  it("写库换了卡库之后不拿旧索引：拿到的是新卡", () => {
+    const { subject, cardA } = fixture();
+    const n = subject.chapters["c1"]!.map.nodes[0]!;
+    expect(cardsOfNode(subject, n).map((c) => c.id)).toEqual([cardA]);
+
+    // 模拟写库（整库克隆）：notes 表换了引用，卡也换了
+    const next = createNote("随身记");
+    const b = createCard("新卡", "答案");
+    next.cards = [b];
+    subject.notes = { [next.id]: next };
+    n.cards = [b.id];
+
+    expect(cardsOfNode(subject, n).map((c) => c.question)).toEqual(["新卡"]);
   });
 });

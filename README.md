@@ -63,6 +63,8 @@
 │ · 选中文字点「挖空选中」，自动包上括号          │
 │ · 问答卡选中文字点「标记关键词」，自动包上【】  │
 │ · 切换类型 / 加星 / 拖拽排序 / 上移下移 / 删除  │
+│ · 加星的卡自动上移：落到上一张星号卡下面        │
+│ · 取消星标：卡回到加星前的原位                  │
 │ · 输入自动保存（220ms 防抖）                    │
 │ · 粘贴讲义，自动切块成卡                        │
 └────────────────────────────────────────────────┘
@@ -102,7 +104,7 @@ npm run serve
 | `npm test` | 跑全部测试（405 个） |
 | `npm run typecheck` | 类型检查 |
 | `npm run build` | 编译 + 拷贝资源到 `dist/web` |
-| `npm run sync:android` | `dist/web` → 安卓两处镜像（先删后拷、剔掉 `*.test.js`） |
+| `npm run sync:android` | `dist/web` → 安卓 `assets/public` 镜像（先删后拷、剔掉 `*.test.js`） |
 | `npm run serve` | 启动本地服务器 |
 
 ---
@@ -191,7 +193,7 @@ npm run serve
 │
 ├── scripts/
 │   ├── build-assets.mjs       # 拷贝 CSS/HTML（tsc 只管 .ts）
-│   ├── sync-android.mjs       # dist/web → 安卓两处镜像（剔掉 *.test.js）
+│   ├── sync-android.mjs       # dist/web → 安卓 assets/public 镜像（剔掉 *.test.js）
 │   ├── make-icons.py          # 画墨底节点星图（纸白节点 + 紫罗兰重点，含自适应/单色/启动图标），npm run icons
 │   ├── make-splash.py         # 合成居中启动字标（纸底铺满，不随屏比拉伸），npm run splash
 │   └── serve.mjs              # 零依赖静态服务器

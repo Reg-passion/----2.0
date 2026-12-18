@@ -256,6 +256,29 @@ describe("hiddenByCollapse", () => {
     };
     expect(hiddenByCollapse(map).size).toBe(0);
   });
+
+  it("环上多个折叠点：藏谁跟节点遍历顺序无关（老实现会飘）", () => {
+    // root → a → b → a（自由连线连成圈），a、b 都收起
+    const links = [
+      { from: "root", to: "a" },
+      { from: "a", to: "b" },
+      { from: "b", to: "a" },
+    ];
+    const mk = (order: string[]): MapDoc => ({
+      nodes: order.map((id) =>
+        node(id, 0, 0, id === "root" ? { raw: 1 } : { foldable: 1, isCollapsed: true }),
+      ),
+      links,
+    });
+    // 同一张图，只换 nodes 数组顺序：藏起来的卡必须一模一样
+    const h1 = hiddenByCollapse(mk(["root", "a", "b"]));
+    const h2 = hiddenByCollapse(mk(["root", "b", "a"]));
+    expect([...h1].sort()).toEqual([...h2].sort());
+    // 折叠树上 b 是 a 的后代 → 被 a 收掉；a 自己留着（点谁收谁，它得留着）
+    expect(h1.has("a")).toBe(false);
+    expect(h1.has("b")).toBe(true);
+    expect(h1.has("root")).toBe(false);
+  });
 });
 
 describe("countRevealable", () => {
@@ -379,5 +402,25 @@ describe("revealCounts", () => {
     };
     expect(revealCounts(map).get("x")).toBe(countRevealable(map, "x"));
     expect(revealCounts(map).get("x")).toBe(1);
+  });
+
+  it("环上多个折叠点：[+N] 与单张口径一致，且与节点顺序无关", () => {
+    const links = [
+      { from: "root", to: "a" },
+      { from: "a", to: "b" },
+      { from: "b", to: "a" },
+    ];
+    const mk = (order: string[]): MapDoc => ({
+      nodes: order.map((id) =>
+        node(id, 0, 0, id === "root" ? { raw: 1 } : { foldable: 1, isCollapsed: true }),
+      ),
+      links,
+    });
+    const map = mk(["root", "a", "b"]);
+    const counts = revealCounts(map);
+    expect(counts.get("a")).toBe(countRevealable(map, "a"));
+    expect(counts.get("b")).toBe(countRevealable(map, "b"));
+    const other = mk(["root", "b", "a"]);
+    expect([...revealCounts(other)].sort()).toEqual([...counts].sort());
   });
 });

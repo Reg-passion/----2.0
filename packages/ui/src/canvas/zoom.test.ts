@@ -128,7 +128,8 @@ describe("computeSpace", () => {
 
   it("内容很大：空间随内容增长（含呼吸缝）", () => {
     const s = computeSpace({ minX: -5000, minY: 0, maxX: 5000, maxY: 100 }, { width: 800, height: 600 }, 1);
-    expect(s.width).toBe(10000 + CONTENT_PADDING);
+    // 四周各留一个 CONTENT_PADDING（跟 SVG 包络同宽，见 zoom.ts 的注释）
+    expect(s.width).toBe(10000 + CONTENT_PADDING * 2);
   });
 
   it("低倍缩放：空间至少是 视口/缩放", () => {

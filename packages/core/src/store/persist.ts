@@ -35,6 +35,10 @@ export const KEYS = {
 export interface LoadResult<T> {
   ok: boolean;
   value: T | null;
+  /** 键根本不存在（区别于「存了 JSON null」） */
+  absent?: boolean;
+  /** 原文合法但就是 JSON 字面量 null：对 db/view 而言等于坏档 */
+  parsedNull?: boolean;
   /** 解析失败时的备份键名 */
   backupKey?: string;
   /** 失败原因（给用户看的） */
@@ -42,21 +46,47 @@ export interface LoadResult<T> {
 }
 
 /**
- * 把坏档的原始字节留成 `<key>.broken-<时间戳>`，再清掉旧的坏档底
+ * 把坏档的原始字节留成 `<key>.broken-<时间戳>-<序号>`，再清掉多余的旧坏档底
  *
  * ★ 顺序必须先写后清：反过来的话，新底写不进去（配额满）时旧底已经被删了，
  *   两头落空；写完再清，最坏是这次没多留一份，上一次的底还在。
  *
  * @returns 新底所在的键
  */
+
+/** 坏档留底保留几份（连着坏几次才不至于把最早那份真数据清掉） */
+const BROKEN_KEEP = 3;
+
+/**
+ * 同一毫秒里连着留底时，键名要能分开
+ *
+ * 只用 Date.now() 的话，两次留底会撞成同一个键，后一份把前一份盖掉 ——
+ * 而这正是最需要留底的情况（用户连着坏了两回）。
+ */
+let stashSeq = 0;
+function nextStashSeq(): string {
+  stashSeq = (stashSeq + 1) % 1000;
+  return stashSeq.toString().padStart(3, "0");
+}
+
+/** 从留底键名里取出时间戳（排新旧用）；认不出就当最旧 */
+function brokenRank(key: string, prefix: string): number {
+  const m = /^(\d+)/.exec(key.slice(prefix.length));
+  return m ? Number(m[1]) : 0;
+}
+
 export function stashBrokenRaw(storage: StorageLike, key: string, raw: string): string {
-  const backupKey = `${key}.broken-${Date.now()}`;
+  const backupKey = `${key}.broken-${Date.now()}-${nextStashSeq()}`;
   storage.setItem(backupKey, raw);
   try {
-    // 只留最近一份：同一份坏档每次启动都复制一遍，键会一直堆到配额见底
-    for (const k of storage.keys?.() ?? []) {
-      if (k.startsWith(`${key}.broken-`) && k !== backupKey) storage.removeItem(k);
-    }
+    // 只留最近 BROKEN_KEEP 份：只留一份的话，连续两次坏档就把第一次的原始字节删掉了，
+    // 而第一次那往往才是用户真正想救的。
+    const prefix = `${key}.broken-`;
+    const olds = (storage.keys?.() ?? [])
+      .filter((k) => k.startsWith(prefix) && k !== backupKey)
+      .sort((a, b) => brokenRank(a, prefix) - brokenRank(b, prefix) || (a < b ? -1 : a > b ? 1 : 0));
+    // 算上刚写下的新底一共 BROKEN_KEEP 份，多出来的从最旧的一份开始删
+    for (const k of olds.slice(0, Math.max(0, olds.length + 1 - BROKEN_KEEP))) storage.removeItem(k);
   } catch {
     // 清旧底失败只是多占点空间，这次留好的底不受影响
   }
@@ -76,10 +106,12 @@ export function loadJSON<T>(storage: StorageLike, key: string): LoadResult<T> {
     return { ok: false, value: null, error: `读取 ${key} 失败：${(e as Error).message}` };
   }
 
-  if (raw == null) return { ok: true, value: null };
+  if (raw == null) return { ok: true, value: null, absent: true };
 
   try {
-    return { ok: true, value: JSON.parse(raw) as T };
+    const value = JSON.parse(raw) as T | null;
+    if (value === null) return { ok: true, value: null, parsedNull: true };
+    return { ok: true, value };
   } catch (e) {
     let backupKey: string;
     try {
@@ -129,9 +161,6 @@ export function saveJSONMeasured(storage: StorageLike, key: string, value: unkno
  */
 export type SaveKey = "db" | "view" | "settings";
 
-/** 「全脏」时要覆盖的键：不传 key 的 schedule() 走这一套（保守档） */
-const ALL_SAVE_KEYS: readonly SaveKey[] = ["db", "view", "settings"];
-
 /**
  * 防抖保存器
  *
@@ -144,10 +173,13 @@ export interface DebouncedSaver {
   /**
    * 安排一次保存（delay 毫秒内的多次调用合并）
    *
-   * 不传 key = 「全都脏」（保守档，老调用点语义不变）；
-   * 传 key 只把那一个键标脏，落盘时别的键一个字节都不碰。
+   * key 必填：只把那一个键标脏，落盘时别的键一个字节都不碰。
+   *
+   * ★ 以前可以不传 key，含义是「三个键全都脏」。现在这层没了 ——
+   *   无参调用会退化成整库 stringify + 三个键一起写盘，而调用点写错了却看不出来。
+   *   真要全脏，就显式写三个键。
    */
-  schedule(key?: SaveKey): void;
+  schedule(key: SaveKey): void;
   /** 立刻保存：把当前所有脏的键都写掉（切后台 / 关页 / 撤销重做前用） */
   flush(): void;
   /** 是否有未落盘的改动；传 key 就只问那一个键 */
@@ -187,9 +219,8 @@ export function createDebouncedSaver(
   };
 
   return {
-    schedule(key?: SaveKey) {
-      if (key) dirty.add(key);
-      else for (const k of ALL_SAVE_KEYS) dirty.add(k);
+    schedule(key: SaveKey) {
+      dirty.add(key);
       if (timer) clearTimeout(timer);
       timer = setTimeout(doSave, delayMs);
     },

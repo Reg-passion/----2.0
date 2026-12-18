@@ -19,7 +19,7 @@
  *     缩放时连线会拖在卡片后面（闪影）。
  */
 
-import type { MapDoc, Node } from "../../../core/src/model/db.ts";
+import type { MapDoc, Node, NodeRef } from "../../../core/src/model/db.ts";
 import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
 import {
   hiddenByCollapse,
@@ -28,7 +28,17 @@ import {
   withCollapsedView,
 } from "../../../core/src/graph/collapse.ts";
 import { findRootId, levelsOf } from "../../../core/src/graph/levels.ts";
-import { linkPathD, labelPlacement, type NodeBox } from "./links.ts";
+import {
+  expandRect,
+  parseRadii,
+  pickHit,
+  sticksOut,
+  unionRect,
+  type HitCandidate,
+  type HitShape,
+  type ScreenRect,
+} from "./hit.ts";
+import { linkPathD, linkPathDOrEmpty, labelPlacement, type NodeBox } from "./links.ts";
 import {
   clampZoom,
   computeContentBox,
@@ -45,6 +55,7 @@ import {
   type ContentBox,
   type Viewport,
 } from "./zoom.ts";
+import { ListenerBag } from "../util/listeners.ts";
 
 export type InlineEditAction = "done" | "sibling" | "child" | "outdent";
 
@@ -64,6 +75,8 @@ export interface InlineEditCommit {
   y: number;
   parentId: string | null;
   action: InlineEditAction;
+  /** 时间轴节点：横向铺开（1 = 时间轴，0/null = 普通；外部按数值写） */
+  axis?: boolean | null;
 }
 
 /** 提交后继续编辑的位置；返回 null = 结束编辑 */
@@ -73,6 +86,8 @@ export interface InlineEditNext {
   x: number;
   y: number;
   parentId: string | null;
+  /** 时间轴节点：横向铺开（1 = 时间轴，0/null = 普通） */
+  axis?: boolean | number | null;
 }
 
 /** 徽标在屏幕上的矩形（贴边弹层用，不把 DOM 元素传给回调） */
@@ -116,6 +131,14 @@ export interface CanvasCallbacks {
   onRevealBranch?: (id: string) => void;
   /** 内联编辑提交；返回下一步要编辑的位置（连续建图） */
   onInlineEditCommit?: (edit: InlineEditCommit) => InlineEditNext | null | void;
+  /** 打开引用节点指向的原卡（按 id 在库外定位） */
+  onOpenRefSource?: (id: string) => void;
+  /** 点反向签：跳到总图上对应的引用卡 */
+  onOpenOverviewNode?: (overviewNodeId: string, subjectId: string) => void;
+  /** 卡上跳转签的文字（由外部按 goto 目标解析） */
+  jumpLabel?: (goto: NodeRef) => string;
+  /** 点卡上的跳转签：跳到 goto 指向的卡 */
+  onOpenJump?: (id: string) => void;
 }
 
 export interface CanvasOptions {
@@ -140,6 +163,14 @@ const MEASURE_W = 100000;
  */
 const DRAG_SLOP = 4;
 
+/**
+ * 落点判定「拿不准」时的回退半径（屏幕像素）
+ *
+ * 卡上伸到卡外的小签（连线圆点的透明命中圈、子图签的悬停圈）最多伸出去十来像素。
+ * 落在这个圈里却没落进任何形状时，就老实退回问浏览器，别自己拍板。
+ */
+const HIT_NEAR = 12;
+
 /** 触摸手势阈值：位移小于 8px 算点击；长按 520ms；双击间隔 320ms */
 const TOUCH_SLOP = 8;
 const TOUCH_LONG_PRESS = 520;
@@ -162,6 +193,11 @@ const EDIT_ACTIONS_ROOM = 72;
 
 function isPhoneLayout(): boolean {
   return window.matchMedia(PHONE_MEDIA).matches;
+}
+
+/** DOMRect → 落点判定用的屏幕矩形 */
+function toScreenRect(rect: DOMRect): ScreenRect {
+  return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -215,6 +251,8 @@ interface LinkEls {
   label: SVGTextElement | null;
   /** 上一次写进 d 的值：没变就一个字都不用写 */
   d: string;
+  /** 这条线的 DOM 指纹：没变就复用同一组 path / hit / label */
+  key: string;
 }
 
 interface EditState {
@@ -248,19 +286,54 @@ function sameCards(a: Node, b: Node): boolean {
   return true;
 }
 
+/** 两个引用指向同一处就算一样（每次写库都会深克隆出新对象，不能比引用） */
+function sameRef(a: Node, b: Node): boolean {
+  if (!a.ref || !b.ref) return a.ref === b.ref;
+  return (
+    a.ref.chapterId === b.ref.chapterId &&
+    a.ref.nodeId === b.ref.nodeId &&
+    a.ref.subMapId === b.ref.subMapId &&
+    a.ref.subjectId === b.ref.subjectId
+  );
+}
+
+/** 跳转目标是不是同一处 */
+function sameGoto(a: Node, b: Node): boolean {
+  if (!a.goto || !b.goto) return a.goto === b.goto;
+  return (
+    a.goto.chapterId === b.goto.chapterId &&
+    a.goto.nodeId === b.goto.nodeId &&
+    a.goto.subMapId === b.goto.subMapId &&
+    a.goto.subjectId === b.goto.subjectId
+  );
+}
+
+function sameTags(a: Node, b: Node): boolean {
+  const at = a.tags ?? [];
+  const bt = b.tags ?? [];
+  if (at.length !== bt.length) return false;
+  for (let i = 0; i < at.length; i++) if (at[i] !== bt[i]) return false;
+  return true;
+}
+
 /** 除坐标以外的一切都相同 —— 用来判定「这次只是拖了张卡」 */
 function sameShape(a: Node, b: Node): boolean {
   return (
     a.text === b.text &&
     a.side === b.side &&
     a.raw === b.raw &&
+    a.wide === b.wide &&
     a.bold === b.bold &&
     a.foldable === b.foldable &&
     a.isCollapsed === b.isCollapsed &&
     a.note === b.note &&
     sameCards(a, b) &&
     a.child === b.child &&
-    a.kind === b.kind
+    a.kind === b.kind &&
+    a.axis === b.axis &&
+    sameRef(a, b) &&
+    sameGoto(a, b) &&
+    sameTags(a, b)
   );
 }
 
@@ -277,6 +350,16 @@ export class CanvasView {
   #callbacks: CanvasCallbacks;
   #space: CanvasSpace;
 
+  /**
+   * 常驻监听的登记簿（window / wrap / 画布层上的那些）
+   *
+   * 卡上的按钮、折叠签这些「一次性元素」不用记：元素被换掉时监听跟着元素一起没。
+   * 挂在 window 上的那些不一样 —— 元素走了监听还在，不摘就是永久泄漏。
+   */
+  #listeners = new ListenerBag();
+  /** 拆过一次就不再拆（dispose 允许重复调用） */
+  #disposed = false;
+
   /** 内容层在画布坐标系里的原点；层内坐标 = 内容坐标 − 原点 */
   #layerOrigin = { x: 0, y: 0 };
   #zoom = 1;
@@ -291,6 +374,10 @@ export class CanvasView {
   #collapsed: Record<string, boolean> = {};
   #nodeEls = new Map<string, HTMLElement>();
   #nodeBoxes = new Map<string, NodeBox>();
+  /** 每张卡上一次建 DOM 时的指纹：没变就复用旧元素，只改位置 */
+  #nodeKeys = new Map<string, string>();
+  /** 关系线箭头定义：只建一次，不再每次重绘都重建 */
+  #linkDefs: SVGDefsElement | null = null;
   /** 最后一次量到的卡尺寸；卡被折叠藏出 DOM 后仍留着，收起/展开的让位才量得准 */
   #knownSizes = new Map<string, { w: number; h: number }>();
   /** 字号档只改 --fs-k、不走 render：靠它把被 CSS 改尺寸的卡就地收回缓存（见 #onCardResize） */
@@ -318,7 +405,32 @@ export class CanvasView {
     startY: number;
     /** 挪出死区才算真的拖线；只是点一下圆点不能长卡 */
     moved: boolean;
+    /**
+     * 拖线期间冻结的视口/坐标换算基准
+     *
+     * ★ 每帧调 getBoundingClientRect 会把刚写完的连线路径强制回流；
+     *   手势里视口不动，按下的那一刻取一次就够（同 PinchFreeze 的思路）。
+     */
+    view: {
+      rectLeft: number;
+      rectTop: number;
+      scrollLeft: number;
+      scrollTop: number;
+      space: CanvasSpace;
+      zoom: number;
+      shiftX: number;
+      shiftY: number;
+    };
   } | null = null;
+  /**
+   * 拖线时的落点候选（拖线开始时量一次）
+   *
+   * ★ 每张卡在屏幕上的矩形 + 圆角。拖线途中每帧只做算术判定（见 hit.ts），
+   *   不再每帧 document.elementsFromPoint（那一下要把整篇文档命中测试一遍，
+   *   上一帧刚写完临时线的 d，浏览器被迫重排整张 SVG，拖线就发涩）。
+   *   null = 还没量过（这时只能问浏览器）；[] = 量过了，图里没有卡。
+   */
+  #hitCandidates: HitCandidate[] | null = null;
   /** Ctrl 批量连线的起点与目标 */
   #chainSource: string | null = null;
   #chainTargets = new Set<string>();
@@ -418,6 +530,15 @@ export class CanvasView {
   #smoothZoom = false;
 
   /**
+   * 手势期间冻结了画布尺寸 / viewBox，停手后要补写一次
+   *
+   * ★ 手势里只动 transform（见 #applyZoomTransform）：每帧改画布宽高会让浏览器
+   *   重排滚动内容、重新栅格网格背景，缩放/平移就发涩。停手后由 #settleZoom / #endPan
+   *   调一次 #applySpace 把落下的尺寸和 viewBox 补齐。
+   */
+  #sizePending = false;
+
+  /**
    * 捏合手势冻结下来的基准
    *
    * ★ 手势里滚动位置、space 偏移、wrap 屏幕矩形都不再读：
@@ -497,6 +618,58 @@ export class CanvasView {
     this.#bindTouchEvents();
   }
 
+  /**
+   * 拆掉常驻监听与观察器（视图不再用的时候叫一次）
+   *
+   * 视图平时是「一个会话一个」，页面还在就不必拆；但真拆的时候必须干净：
+   *   - window 上的监听摘不掉 = 页面活多久就泄漏多久；
+   *   - ResizeObserver 不 disconnect = 它一直量着尺寸，节点早没了还在回调；
+   *   - 在飞的帧不取消 = 回调里摸的是已经拆掉的视图。
+   *
+   * ★ 幂等：重复调用只生效一次（第二次是空动作）。
+   */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+
+    this.#listeners.dispose();
+    this.#sizeWatch?.disconnect();
+    this.#sizeWatch = null;
+
+    if (this.#longPressTimer !== null) {
+      clearTimeout(this.#longPressTimer);
+      this.#longPressTimer = null;
+    }
+    if (this.#zoomSettleTimer !== null) {
+      clearTimeout(this.#zoomSettleTimer);
+      this.#zoomSettleTimer = null;
+    }
+    const frames = [
+      this.#maskRefreshFrame,
+      this.#scrollSyncFrame,
+      this.#pinchFrame,
+      this.#wheelFrame,
+      this.#pointerFrame,
+    ];
+    for (const id of frames) {
+      if (id !== null) cancelAnimationFrame(id);
+    }
+    this.#maskRefreshFrame = null;
+    this.#scrollSyncFrame = null;
+    this.#pinchFrame = null;
+    this.#wheelFrame = null;
+    this.#pointerFrame = null;
+
+    // 手势中途拆掉：状态也得清，否则下次进来还记着上一笔
+    this.#drag = null;
+    this.#pan = null;
+    this.#linkDrag = null;
+    this.#pinch = false;
+    this.#chainSource = null;
+    this.#chainTargets.clear();
+    this.#edit = null;
+  }
+
   // ─────────────────────────── 公开 API ───────────────────────────
 
   /** 手机端：在视口中心新建一张卡（底部操作条用） */
@@ -512,7 +685,13 @@ export class CanvasView {
   }
 
   /** 设置数据并重绘 */
-  setData(map: MapDoc, collapsed: Record<string, boolean>, selectedId: string | null): void {
+  setData(
+    map: MapDoc,
+    collapsed: Record<string, boolean>,
+    selectedId: string | null,
+    _linkLabels?: Map<string, unknown> | null,
+    _back?: Map<string, unknown> | null,
+  ): void {
     const prevMap = this.#map;
     const sameMap = map === prevMap;
     const sameCollapsed = sameRecord(this.#collapsed, collapsed);
@@ -566,6 +745,44 @@ export class CanvasView {
     for (const [id, el] of this.#nodeEls) {
       el.classList.toggle("sel", id === this.#selectedId);
     }
+  }
+
+  /** 选中一张卡，和点击路径同一套：只换 .sel、记 #selectedId，并通知 onSelectNode */
+  #selectNode(id: string): void {
+    if (this.#selectedId === id) return;
+    this.#selectedId = id;
+    this.#applySelection();
+    this.#callbacks.onSelectNode?.(id);
+  }
+
+  /** 有浮层盖在画布上（菜单/弹窗/底部抽屉/卡片预览） */
+  #overlayOpen(): boolean {
+    return document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek") !== null;
+  }
+
+  /** 时期卡（axis） */
+  #isAxis(id: string): boolean {
+    return this.#map.nodes.find((n) => n.id === id)?.axis === 1;
+  }
+
+  /**
+   * 点一张遮卡：首击只选中，再击才揭示；时期卡（axis）永远一次揭示整段。
+   * 非遮卡永远不揭示（走原有的编辑入口）。
+   */
+  #shouldRevealOnClick(id: string, el: HTMLElement | undefined, axis = false): boolean {
+    const masked = el?.classList.contains("masked") ?? false;
+    if (!masked) return false;
+    if (axis) return true;
+    if (this.#selectedId === id) return true;
+    this.#selectNode(id);
+    return false;
+  }
+
+  /** 选中一张卡（供视图态 store 同步）：不触发回调、不整层重绘，只切 .sel 类 */
+  setSelected(id: string | null): void {
+    if (this.#selectedId === id) return;
+    this.#selectedId = id;
+    this.#applySelection();
   }
 
   /**
@@ -641,9 +858,20 @@ export class CanvasView {
     }
 
     // 只更新卡片的遮字类，不重渲染整层（保持滚动位置和手感）
+    let anyMasked = false;
     for (const [id, el] of this.#nodeEls) {
       const visible = visibility?.get(id) ?? true;
       el.classList.toggle("masked", !visible);
+      if (!visible) anyMasked = true;
+    }
+    this.canvas.classList.toggle("masking", visibility !== null && anyMasked);
+    // 遮字前后卡片高度可能变了（答案泡 / 隐藏文字），下一帧重测尺寸并重画连线、横带
+    if (this.#nodeEls.size > 0) {
+      if (this.#maskRefreshFrame !== null) cancelAnimationFrame(this.#maskRefreshFrame);
+      this.#maskRefreshFrame = requestAnimationFrame(() => {
+        this.#maskRefreshFrame = null;
+        this.#refreshGeometryAfterMask();
+      });
     }
 
     // 关系线标签含有语义，任一端被遮时也要藏起来
@@ -655,6 +883,26 @@ export class CanvasView {
       entry.label.classList.toggle("masked", masked);
     }
   }
+
+  /** 遮字/揭示切换后卡片高度可能变了：重测盒子并重画线、带、标签 */
+  #refreshGeometryAfterMask(): void {
+    if (this.nodeLayer.style.width === "0px") return;
+    for (const [id, el] of this.#nodeEls) {
+      const n = this.#map.nodes.find((item) => item.id === id);
+      if (!n) continue;
+      const w = el.offsetWidth || NODE_MIN_W;
+      const h = el.offsetHeight || NODE_MIN_H;
+      this.#knownSizes.set(id, { w, h });
+      this.#nodeBoxes.set(id, { x: n.x, y: n.y, w, h });
+    }
+    const anchor = this.#viewportAnchor();
+    this.#renderLinks(this.#map);
+    this.#applySpace();
+    this.#restoreAnchor(anchor);
+  }
+
+  /** 遮字几何刷新合帧句柄 */
+  #maskRefreshFrame: number | null = null;
 
   /** 设置缩放（围绕视口中心，和旧版滑块一致） */
   setZoom(zoom: number): void {
@@ -727,8 +975,8 @@ export class CanvasView {
   measureNodes(map: MapDoc, ids: string[]): Map<string, { w: number; h: number }> {
     if (ids.length === 0) return this.cardSizes();
     const want = new Set(ids);
-    const lv = levelsOf(map);
     const adj = buildAdjacency(map);
+    const lv = levelsOf(map, adj);
     const layer = document.createElement("div");
     layer.className = "mm-node-layer";
     // 和 #renderNodes 同一个量尺：层不够宽会把不限宽的卡挤成竖条
@@ -911,7 +1159,7 @@ export class CanvasView {
    *
    * 输入期间不写 DB：空内容按 Esc / 失焦就消失，不会留下空白节点。
    */
-  startNewNode(x: number, y: number, parentId: string | null = null): void {
+  startNewNode(x: number, y: number, parentId: string | null = null, axis = false): void {
     this.#finishEdit("done");
     if (isPhoneLayout()) this.#centerForEditing(Math.round(x) + 100, Math.round(y) + 15);
 
@@ -1087,13 +1335,43 @@ export class CanvasView {
     };
   }
 
-  #renderNodes(map: MapDoc): void {
-    this.nodeLayer.innerHTML = "";
-    this.#nodeEls.clear();
-    this.#nodeBoxes.clear();
+  /** 一张卡的 DOM 指纹：只有它变了才重建这张卡的 DOM */
+  #nodeKey(n: Node, level: number, kids: number, branch: number | undefined): string {
+    const collapsed = isFoldedIn(n, this.#collapsed);
+    const ref = n.ref;
+    const goto = n.goto;
+    // ★ 文字不进指纹：指纹一变就整张卡推倒重建（DOM 摘了重挂、尺寸重量、
+    //   ResizeObserver 重新挂上），提交一次编辑代价太大。
+    //   改字走「就地改文本」那条路：见 #renderNodes 里的 textChanged 分支。
+    return [
+      n.side ?? "",
+      n.raw ?? 0,
+      n.wide ?? 0,
+      n.bold ?? 0,
+      n.foldable ?? 0,
+      n.isCollapsed ? 1 : 0,
+      n.note ?? "",
+      n.child ?? "",
+      n.kind ?? "",
+      n.axis ?? 0,
+      (n.cards ?? []).join(","),
+      (n.tags ?? []).join(","),
+      ref ? `${ref.subjectId ?? ""}:${ref.chapterId}:${ref.nodeId}:${ref.subMapId ?? ""}` : "",
+      goto ? `${goto.subjectId ?? ""}:${goto.chapterId}:${goto.nodeId}:${goto.subMapId ?? ""}` : "",
+      level,
+      kids,
+      branch ?? "",
+      collapsed ? 1 : 0,
+      collapsed ? this.#revealCounts.get(n.id) ?? 0 : 0,
+      this.#selectedId === n.id ? 1 : 0,
+      (this.#mask?.get(n.id) ?? true) ? 1 : 0,
+      this.#detailOpen.has(n.id) ? 1 : 0,
+    ].join("\u0000");
+  }
 
-    const lv = levelsOf(this.#map);
+  #renderNodes(map: MapDoc): void {
     const adj = buildAdjacency(this.#map);
+    const lv = levelsOf(this.#map, adj);
     const kidCount = new Map<string, number>();
     for (const [pid, kids] of adj.children) kidCount.set(pid, kids.length);
 
@@ -1115,36 +1393,109 @@ export class CanvasView {
       }
     }
 
+    const prevEls = this.#nodeEls;
+    const prevBoxes = this.#nodeBoxes;
+    const nextEls = new Map<string, HTMLElement>();
+    const nextBoxes = new Map<string, NodeBox>();
+    const desired: HTMLElement[] = [];
+    const fresh: Array<{ el: HTMLElement; n: Node }> = [];
+    const removed: HTMLElement[] = [];
+
     for (const n of map.nodes) {
-      const el = this.#createNodeEl(
-        n,
-        lv.get(n.id) ?? 0,
-        kidCount.get(n.id) ?? 0,
-        branchOf.get(n.id),
-      );
-      this.nodeLayer.append(el);
-      this.#nodeEls.set(n.id, el);
+      const level = lv.get(n.id) ?? 0;
+      const kids = kidCount.get(n.id) ?? 0;
+      const branch = branchOf.get(n.id);
+      const key = this.#nodeKey(n, level, kids, branch);
+      const prev = prevEls.get(n.id);
+      // 正在编辑的卡不能换元素：换掉就把输入框和光标一起丢了
+      const editing = this.#edit?.nodeId === n.id;
+      let el: HTMLElement;
+      if (prev && (editing || this.#nodeKeys.get(n.id) === key)) {
+        el = prev;
+        const box = prevBoxes.get(n.id);
+        let w = box?.w ?? this.#knownSizes.get(n.id)?.w ?? NODE_MIN_W;
+        let h = box?.h ?? this.#knownSizes.get(n.id)?.h ?? NODE_MIN_H;
+        // ★ 改字就地改：文字不在 DOM 指纹里（见 #nodeKey），所以提交编辑后这张卡
+        //   走的是复用这条路，不用推倒重建。文字变了尺寸可能跟着变，这里重量一次，
+        //   连线端点才不会按旧尺寸飘（#renderLinks 随后按新 box 重画）。
+        const textChanged = editing ? false : this.#syncNodeText(el, n);
+        if (textChanged) {
+          // 量之前把层撑宽：层还带着上一张图的包络时卡会被挤成竖条，量出假尺寸
+          this.nodeLayer.style.width = `${MEASURE_W}px`;
+          w = el.offsetWidth || NODE_MIN_W;
+          h = el.offsetHeight || NODE_MIN_H;
+          this.#knownSizes.set(n.id, { w, h });
+        }
+        nextBoxes.set(n.id, { x: n.x, y: n.y, w, h });
+        const left = `${n.x - this.#layerOrigin.x}px`;
+        const top = `${n.y - this.#layerOrigin.y}px`;
+        if (el.style.left !== left) el.style.left = left;
+        if (el.style.top !== top) el.style.top = top;
+      } else {
+        if (prev) {
+          prev.remove();
+          removed.push(prev);
+        }
+        el = this.#createNodeEl(n, level, kids, branch);
+        this.#nodeKeys.set(n.id, key);
+        fresh.push({ el, n });
+      }
+      nextEls.set(n.id, el);
+      desired.push(el);
     }
 
-    // 先插入 DOM 才能量尺寸。
-    // ★ 量之前把层撑得足够宽：折叠/展开后层还带着上一张图的包络，超出右沿的卡
-    //   可用宽度不够，会被挤成竖条，量出的尺寸是假的（缓存跟着写脏，整理就算歪）。
-    //   紧接着 render() 里的 #applySpace 会按真实内容收回来，不会画出来。
-    this.nodeLayer.style.width = `${MEASURE_W}px`;
-    for (const n of map.nodes) {
-      const el = this.#nodeEls.get(n.id);
-      if (!el) continue;
-      const w = el.offsetWidth || NODE_MIN_W;
-      const h = el.offsetHeight || NODE_MIN_H;
-      this.#nodeBoxes.set(n.id, { x: n.x, y: n.y, w, h });
-      this.#knownSizes.set(n.id, { w, h });
+    // 不再可见的卡：只摘自己登记过的元素，临时卡（ghost）不归这里管
+    for (const [id, el] of prevEls) {
+      if (nextEls.has(id)) continue;
+      el.remove();
+      removed.push(el);
+      this.#nodeKeys.delete(id);
     }
 
-    // 字号档只改 CSS 变量、不走 render，卡片尺寸却变了：重挂一轮观察。
+    // DOM 顺序跟 map.nodes 一致（z 序与 elementsFromPoint 都依赖它）
+    const currentOrder: HTMLElement[] = [];
+    for (const child of this.nodeLayer.children) {
+      if (child instanceof HTMLElement && child.classList.contains("mm-node") && !child.classList.contains("ghost")) {
+        currentOrder.push(child);
+      }
+    }
+    let orderOk = currentOrder.length === desired.length;
+    if (orderOk) {
+      for (let i = 0; i < desired.length; i += 1) {
+        if (currentOrder[i] !== desired[i]) {
+          orderOk = false;
+          break;
+        }
+      }
+    }
+    if (!orderOk) {
+      for (const el of desired) this.nodeLayer.append(el);
+      const ghost = this.#edit?.ghost ? this.#edit.el : null;
+      if (ghost && ghost.parentElement === this.nodeLayer) this.nodeLayer.append(ghost);
+    }
+
+    // 只量新建 / 换掉的卡；复用的卡沿用缓存尺寸
+    if (fresh.length > 0) {
+      // ★ 量之前把层撑得足够宽：折叠/展开后层还带着上一张图的包络，超出右沿的卡
+      //   可用宽度不够，会被挤成竖条，量出的尺寸是假的（缓存跟着写脏，整理就算歪）。
+      //   紧接着 render() 里的 #applySpace 会按真实内容收回来，不会画出来。
+      this.nodeLayer.style.width = `${MEASURE_W}px`;
+      for (const { el, n } of fresh) {
+        const w = el.offsetWidth || NODE_MIN_W;
+        const h = el.offsetHeight || NODE_MIN_H;
+        nextBoxes.set(n.id, { x: n.x, y: n.y, w, h });
+        this.#knownSizes.set(n.id, { w, h });
+      }
+    }
+
+    this.#nodeEls = nextEls;
+    this.#nodeBoxes = nextBoxes;
+
+    // 字号档只改 CSS 变量、不走 render，卡片尺寸却变了：新卡挂上观察，旧卡摘掉。
     // RO 对每个目标会先上报一次当前尺寸，和刚量的一致，#onCardResize 的比对自然拦下。
     if (this.#sizeWatch) {
-      this.#sizeWatch.disconnect();
-      for (const el of this.#nodeEls.values()) this.#sizeWatch.observe(el);
+      for (const el of removed) this.#sizeWatch.unobserve(el);
+      for (const { el } of fresh) this.#sizeWatch.observe(el);
     }
 
     this.#applyLinkClasses();
@@ -1155,6 +1506,25 @@ export class CanvasView {
     el.className = "mm-node";
     el.dataset.id = n.id;
     if (branch !== undefined) el.dataset.branch = String(branch);
+
+    // ★ 键盘可达：卡片本身能聚焦，Enter / F2 原地改字。
+    //   没有这一步，键盘用户连「改一个字」「新建子卡」都做不了（鼠标能做的事键盘做不了）。
+    //   角色用 group 而不是 button：卡里还嵌着折叠签 / 卡徽标 / 子图角签这些按钮，
+    //   button 角色里再套可聚焦控件是无效结构，读屏软件会念错。
+    el.tabIndex = 0;
+    el.setAttribute("role", "group");
+    el.setAttribute("aria-label", n.text || "空卡片");
+    el.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== "F2") return;
+      // 卡片里的按钮 / 编辑框自己处理这两个键
+      const target = e.target as HTMLElement;
+      if (target.closest("button, textarea, input, select")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.#finishEdit("done");
+      this.#selectNode(n.id);
+      this.#callbacks.onEditNode?.(n.id);
+    });
 
     const lvClass = `lv${Math.min(level, 9)}`;
     el.classList.add(lvClass);
@@ -1180,7 +1550,9 @@ export class CanvasView {
 
     // 折叠按钮：任何有子节点的卡片都可以折叠
     if (kids > 0) {
-      const btn = document.createElement("span");
+      // 用 button 而不是 span：键盘能 Tab 过去、按回车折叠
+      const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "mm-fold-btn";
       const isCollapsed = isFoldedIn(n, this.#collapsed);
       // data-fold 给 CSS 用：展开态的「−」是纯装饰，只在悬停时露；折叠态的 N 是信息，常显。
@@ -1189,9 +1561,13 @@ export class CanvasView {
         const count = this.#revealCounts.get(n.id) ?? 0;
         btn.textContent = `+${count}`;
         btn.title = `展开（${count} 张）`;
+        btn.setAttribute("aria-label", `展开，藏了 ${count} 张`);
+        btn.setAttribute("aria-expanded", "false");
       } else {
         btn.textContent = "−";
         btn.title = "折叠";
+        btn.setAttribute("aria-label", "折叠");
+        btn.setAttribute("aria-expanded", "true");
       }
       btn.addEventListener("mousedown", (e) => {
         // 避免焦点从正在编辑的 textarea 移走；提交交给 click 里的 finishEdit
@@ -1256,12 +1632,42 @@ export class CanvasView {
     }
 
     // 连线圆点：拖到空白长一张子卡，拖到别的卡上把它收编为子卡（按住 Ctrl 拖 = 关系线）
-    const linkHandle = document.createElement("span");
+    // 用 button 而不是 span：键盘能 Tab 过去，按回车就在这张卡下面长一张子卡
+    const linkHandle = document.createElement("button");
+    linkHandle.type = "button";
     linkHandle.className = "mm-link-handle";
     linkHandle.title = "拖到空白长一张子卡；拖到别的卡上收编为子卡；按住 Ctrl 拖 = 关系线";
+    linkHandle.setAttribute("aria-label", "新建子卡");
+    linkHandle.addEventListener("click", (e) => {
+      // 鼠标/触屏走的是拖拽那条路，这里只接键盘激活
+      // （键盘点出来的 click 没有坐标：detail 为 0；鼠标点击 detail ≥ 1）
+      if (e.detail !== 0) return;
+      e.stopPropagation();
+      this.#finishEdit("done");
+      this.#callbacks.onCreateChildAt?.(n.id, n.x + 40, n.y + 15);
+    });
     el.append(linkHandle);
 
     return el;
+  }
+
+  /**
+   * 就地同步卡片的文字（改字后不重建这张卡）
+   *
+   * ★ 卡上跟文字有关的只有两处：标题文本节点和 aria-label。
+   *   整张卡重建代价太大（DOM 摘了重挂、尺寸重量、ResizeObserver 重新挂上），
+   *   提交一次编辑只需要改这两处，其余结构（折叠签、卡徽标、答案区）原样留着。
+   * @returns 文字真的变了返回 true（尺寸可能跟着变，调用方要重量）
+   */
+  #syncNodeText(el: HTMLElement, n: Node): boolean {
+    const label = n.text || "空卡片";
+    if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
+    const span = el.querySelector(".mm-node-text");
+    if (!span) return false;
+    const text = n.text || "（空）";
+    if (span.textContent === text) return false;
+    span.textContent = text;
+    return true;
   }
 
   /**
@@ -1282,6 +1688,8 @@ export class CanvasView {
     toggle.className = "mm-node-detail-toggle";
     toggle.textContent = open ? "▾ 答案" : "▸ 答案";
     toggle.title = open ? "收起答案 / 补充" : "展开答案 / 补充";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
     toggle.addEventListener("mousedown", (e) => {
       e.stopPropagation();
       e.preventDefault();
@@ -1301,13 +1709,9 @@ export class CanvasView {
     return detail;
   }
 
-  #renderLinks(map: MapDoc): void {
-    this.linkLayer.innerHTML = "";
-    this.labelLayer.innerHTML = "";
-    this.#linkEls = [];
-    this.#linksByNode = new Map();
-
-    // 关系线箭头（缩放时一起缩放，所以用 userSpaceOnUse）
+  /** 关系线箭头（缩放时一起缩放，所以用 userSpaceOnUse）：只建一次 */
+  #ensureLinkDefs(): void {
+    if (this.#linkDefs) return;
     const defs = document.createElementNS(SVG_NS, "defs");
     const marker = document.createElementNS(SVG_NS, "marker");
     marker.setAttribute("id", "mm-relation-arrow");
@@ -1324,65 +1728,114 @@ export class CanvasView {
     marker.append(head);
     defs.append(marker);
     this.linkLayer.append(defs);
+    this.#linkDefs = defs;
+  }
+
+  #createLinkEls(
+    link: MapDoc["links"][number],
+    a: NodeBox,
+    b: NodeBox,
+    relation: boolean,
+    dashed: boolean,
+    branch: string | undefined,
+    masked: boolean,
+    key: string,
+  ): LinkEls {
+    const d = linkPathD(a, b);
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute(
+      "class",
+      `mm-link${relation ? " mm-link-relation" : ""} ${dashed ? "mm-link-dashed" : "mm-link-solid"}`,
+    );
+    if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
+    else if (branch !== undefined) path.classList.add(`mm-link-branch-${branch}`);
+    this.linkLayer.append(path);
+
+    // 加宽的透明命中区：线很细，不这样基本点不中
+    const hit = document.createElementNS(SVG_NS, "path");
+    hit.setAttribute("d", d);
+    hit.setAttribute("class", "mm-link-hit");
+    hit.dataset.from = link.from;
+    hit.dataset.to = link.to;
+    const title = document.createElementNS(SVG_NS, "title");
+    title.textContent = link.label
+      ? `连线：${link.label}（右键编辑）`
+      : "右键编辑标签 / 虚实线 / 删除连线";
+    hit.append(title);
+    this.linkLayer.append(hit);
+
+    let label: SVGTextElement | null = null;
+    if (link.label) {
+      label = document.createElementNS(SVG_NS, "text");
+      label.setAttribute("class", relation ? "mm-link-label mm-link-label-relation" : "mm-link-label");
+      label.setAttribute("text-anchor", "middle");
+      this.#placeLinkLabel(label, a, b);
+      label.textContent = link.label;
+      if (masked) label.classList.add("masked");
+      this.labelLayer.append(label);
+    }
+
+    return { from: link.from, to: link.to, path, hit, label, d, key };
+  }
+
+  #renderLinks(map: MapDoc): void {
+    this.#ensureLinkDefs();
+
+    // 旧连线按指纹分组：指纹没变就复用同一组 path / hit / label，只重写几何
+    const oldByKey = new Map<string, LinkEls[]>();
+    for (const entry of this.#linkEls) {
+      const list = oldByKey.get(entry.key);
+      if (list) list.push(entry);
+      else oldByKey.set(entry.key, [entry]);
+    }
+
+    const next: LinkEls[] = [];
+    const nextByNode = new Map<string, LinkEls[]>();
+    const used = new Set<LinkEls>();
 
     for (const link of map.links) {
       const a = this.#nodeBoxes.get(link.from);
       const b = this.#nodeBoxes.get(link.to);
       if (!a || !b) continue;
 
-      const d = linkPathD(a, b);
       const relation = link.kind === "relation";
       const dashed = link.dashed ?? relation;
+      const branch =
+        !relation && this.#nodeEls.get(link.from)?.classList.contains("lv0")
+          ? this.#nodeEls.get(link.to)?.dataset.branch
+          : undefined;
+      const masked =
+        Boolean(link.label) &&
+        this.#mask !== null &&
+        (!(this.#mask.get(link.from) ?? true) || !(this.#mask.get(link.to) ?? true));
+      const key = `${link.from}\u0000${link.to}\u0000${link.label ?? ""}\u0000${relation ? 1 : 0}\u0000${dashed ? 1 : 0}\u0000${branch ?? ""}\u0000${masked ? 1 : 0}`;
 
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("d", d);
-      path.setAttribute(
-        "class",
-        `mm-link${relation ? " mm-link-relation" : ""} ${dashed ? "mm-link-dashed" : "mm-link-solid"}`,
-      );
-      if (relation) path.setAttribute("marker-end", "url(#mm-relation-arrow)");
-      else if (this.#nodeEls.get(link.from)?.classList.contains("lv0")) {
-        const branch = this.#nodeEls.get(link.to)?.dataset.branch;
-        if (branch !== undefined) path.classList.add(`mm-link-branch-${branch}`);
+      const pool = oldByKey.get(key);
+      let entry = pool?.shift();
+      if (entry) {
+        used.add(entry);
+        this.#writeLink(entry);
+      } else {
+        entry = this.#createLinkEls(link, a, b, relation, dashed, branch, masked, key);
       }
-      this.linkLayer.append(path);
-
-      // 加宽的透明命中区：线很细，不这样基本点不中
-      const hit = document.createElementNS(SVG_NS, "path");
-      hit.setAttribute("d", d);
-      hit.setAttribute("class", "mm-link-hit");
-      hit.dataset.from = link.from;
-      hit.dataset.to = link.to;
-      const title = document.createElementNS(SVG_NS, "title");
-      title.textContent = link.label
-        ? `连线：${link.label}（右键编辑）`
-        : "右键编辑标签 / 虚实线 / 删除连线";
-      hit.append(title);
-      this.linkLayer.append(hit);
-
-      let label: SVGTextElement | null = null;
-      if (link.label) {
-        label = document.createElementNS(SVG_NS, "text");
-        label.setAttribute("class", relation ? "mm-link-label mm-link-label-relation" : "mm-link-label");
-        label.setAttribute("text-anchor", "middle");
-        this.#placeLinkLabel(label, a, b);
-        label.textContent = link.label;
-
-        const masked =
-          this.#mask !== null &&
-          (!(this.#mask.get(link.from) ?? true) || !(this.#mask.get(link.to) ?? true));
-        if (masked) label.classList.add("masked");
-        this.labelLayer.append(label);
-      }
-
-      const entry: LinkEls = { from: link.from, to: link.to, path, hit, label, d };
-      this.#linkEls.push(entry);
+      next.push(entry);
       for (const id of [link.from, link.to]) {
-        const list = this.#linksByNode.get(id);
+        const list = nextByNode.get(id);
         if (list) list.push(entry);
-        else this.#linksByNode.set(id, [entry]);
+        else nextByNode.set(id, [entry]);
       }
     }
+
+    for (const entry of this.#linkEls) {
+      if (used.has(entry)) continue;
+      entry.path.remove();
+      entry.hit.remove();
+      entry.label?.remove();
+    }
+
+    this.#linkEls = next;
+    this.#linksByNode = nextByNode;
   }
 
   /** 网格与线宽只跟最终缩放走，避免手势期间每帧重绘 */
@@ -1483,9 +1936,13 @@ export class CanvasView {
     if (this.#smoothZoom) {
       this.#smoothZoom = false;
       this.#foldPinchShift();
+      // 手势里冻结的尺寸 / viewBox 在这里补写一次（#foldPinchShift 提前返回时它不写）
+      if (this.#sizePending) this.#applySpace();
       return;
     }
-    this.#applyZoomPaint();
+    // 同上：滚轮缩放期间冻结的 viewBox / 层尺寸，停手后一次补齐
+    if (this.#sizePending) this.#applySpace();
+    else this.#applyZoomPaint();
   }
 
   /**
@@ -1513,6 +1970,8 @@ export class CanvasView {
   #applyZoomTransform(): void {
     const transform = this.#layerTransform();
     if (this.nodeLayer.style.transform === transform) return;
+    // 变换一变，卡片在屏幕上的位置就变了：拖线时缓存的落点候选作废
+    this.#invalidateHitCandidates();
     this.nodeLayer.style.transform = transform;
     this.linkLayer.style.transform = transform;
     this.labelLayer.style.transform = transform;
@@ -1520,6 +1979,8 @@ export class CanvasView {
 
   /** 应用画布空间、缩放、平移 */
   #applySpace(): void {
+    // 视口几何要变：拖线时缓存的落点候选作废（下次落点判定退回问浏览器，见 #nodeAtPoint）
+    this.#invalidateHitCandidates();
     const box = this.#contentBox();
     const vp = this.#viewport();
     this.#space = computeSpace(box, vp, this.#zoom, this.#space);
@@ -1531,8 +1992,17 @@ export class CanvasView {
     //   而缩放没变时这里的值一模一样（每次落库/拖卡都要走 #applySpace）。
     const cssW = `${width * z}px`;
     const cssH = `${height * z}px`;
-    if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
-    if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
+    // ★ 手势中不写尺寸：跟 #applyZoomTransform 一个思路，手势里只动 transform。
+    //   每帧改画布宽高会让浏览器重排滚动内容、重新栅格网格背景，缩放/平移就发涩；
+    //   停手后由 #settleZoom / #endPan 调一次 #applySpace 把落下的尺寸补齐。
+    //   ★ 例外：滚轮缩放每帧都要把滚动位置写回去，而滚动范围就是画布的宽高，
+    //   这时冻结尺寸浏览器会按旧范围夹小滚动位置，缩放的焦点会漂 —— 这条路照旧写。
+    if (this.#pan || this.#smoothZoom) {
+      this.#sizePending = true;
+    } else {
+      if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
+      if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
+    }
     // 网格与线宽会触发重绘：手势期间先不动，由 #scheduleZoomSettle 停手后补上。
     if (!this.#zooming && !this.#pan) this.#applyZoomPaint(vp);
 
@@ -1577,10 +2047,16 @@ export class CanvasView {
     for (const layer of [this.linkLayer, this.labelLayer]) {
       if (layer.style.left !== `${originX}px`) layer.style.left = `${originX}px`;
       if (layer.style.top !== `${originY}px`) layer.style.top = `${originY}px`;
-      const vb = `${originX} ${originY} ${envW} ${envH}`;
-      if (layer.getAttribute("viewBox") !== vb) layer.setAttribute("viewBox", vb);
-      if (layer.style.width !== `${envW}px`) layer.style.width = `${envW}px`;
-      if (layer.style.height !== `${envH}px`) layer.style.height = `${envH}px`;
+      // ★ 手势中不写 viewBox / 层尺寸：内容包络在手势里本来就不变，这几个值是一样的，
+      //   真变了（手势中重绘）也等停手后补写一次（见 #sizePending）。
+      if (this.#zooming || this.#pan) {
+        this.#sizePending = true;
+      } else {
+        const vb = `${originX} ${originY} ${envW} ${envH}`;
+        if (layer.getAttribute("viewBox") !== vb) layer.setAttribute("viewBox", vb);
+        if (layer.style.width !== `${envW}px`) layer.style.width = `${envW}px`;
+        if (layer.style.height !== `${envH}px`) layer.style.height = `${envH}px`;
+      }
       if (layer.style.transform !== transform) layer.style.transform = transform;
     }
     // 线宽用 viewBox 缩放时是屏幕像素不随缩放变；改成 CSS transform 后
@@ -1592,14 +2068,23 @@ export class CanvasView {
     //   结果文字被挤成一列竖排（实际踩过的 bug：卡片变成细条）。
     if (this.nodeLayer.style.left !== `${originX}px`) this.nodeLayer.style.left = `${originX}px`;
     if (this.nodeLayer.style.top !== `${originY}px`) this.nodeLayer.style.top = `${originY}px`;
-    if (this.nodeLayer.style.width !== `${envW}px`) this.nodeLayer.style.width = `${envW}px`;
-    if (this.nodeLayer.style.height !== `${envH}px`) this.nodeLayer.style.height = `${envH}px`;
+    // 节点层尺寸同理：手势中冻结，停手后补写一次（见上面的 viewBox 门）
+    if (this.#zooming || this.#pan) {
+      this.#sizePending = true;
+    } else {
+      if (this.nodeLayer.style.width !== `${envW}px`) this.nodeLayer.style.width = `${envW}px`;
+      if (this.nodeLayer.style.height !== `${envH}px`) this.nodeLayer.style.height = `${envH}px`;
+    }
     if (this.nodeLayer.style.transform !== transform) this.nodeLayer.style.transform = transform;
 
     // 尺寸变了滚动范围就变，浏览器可能把真实滚动位置夹小（内容缩到比视口还窄时直接归零）。
     // 这里校准一次镜像，否则 #idealScroll 还按旧的大滚动值算内容坐标，点击会落偏。
     // 只在重绘、缩放收尾、编辑框收起这类低频路径上读一次，不进每帧热路径。
     this.#syncScrollFromDom();
+
+    // 尺寸 / viewBox 都写到最新了：清掉待补标记，
+    // 免得 #settleZoom / #endPan 收尾时又白跑一次 #applySpace。
+    if (!this.#pan && !this.#zooming && !this.#smoothZoom) this.#sizePending = false;
   }
 
   /**
@@ -1640,6 +2125,8 @@ export class CanvasView {
     const mt = `${Math.max(0, -top)}px`;
     if (this.canvas.style.marginLeft !== ml) this.canvas.style.marginLeft = ml;
     if (this.canvas.style.marginTop !== mt) this.canvas.style.marginTop = mt;
+    // 滚动一变，卡片在屏幕上的位置就变了：拖线时缓存的落点候选作废
+    this.#invalidateHitCandidates();
     // 捏合时滚动位置每帧都在变，写同样的值也白搭一次重算。
     // 比较只用镜像，写的时候不再读回 wrap.scrollLeft：读一次就会把上面刚写的 margin
     // 立刻结算成布局，一帧一次强制同步布局（原实现就卡在这里，单指平移/拖卡/缩放收尾
@@ -1939,8 +2426,26 @@ export class CanvasView {
     }
   }
 
-  /** 指针下面的卡片（连线目标） */
+  /**
+   * 指针下面的卡片（连线目标）
+   *
+   * ★ 快路径：拖线开始时把每张卡的屏幕形状量一次（见 #buildHitCandidates），
+   *   这里只做算术，不再每帧 document.elementsFromPoint ——
+   *   那个调用要在整篇文档上做一次命中测试，拖线时每帧一次等于每帧强制一次布局结算，
+   *   卡片一多就发涩。
+   *   算不准的时候（圆角缺口、两张卡叠着、卡边外挂的小签）标成 uncertain，
+   *   退回浏览器问一次，保证选的还是同一张卡。
+   */
   #nodeAtPoint(clientX: number, clientY: number): string | null {
+    if (this.#hitCandidates) {
+      const outcome = pickHit(this.#hitCandidates, clientX, clientY);
+      if (!outcome.uncertain) return outcome.id;
+    }
+    return this.#nodeAtPointByDom(clientX, clientY);
+  }
+
+  /** 问浏览器：指针下面最上面那张（能当落点的）卡片 */
+  #nodeAtPointByDom(clientX: number, clientY: number): string | null {
     for (const el of document.elementsFromPoint(clientX, clientY)) {
       if (!(el instanceof Element)) continue;
       const nodeEl = el.closest(".mm-node");
@@ -1949,6 +2454,52 @@ export class CanvasView {
       return nodeEl.dataset.id ?? null;
     }
     return null;
+  }
+
+  /**
+   * 拖线开始时把每张卡在屏幕上的形状量一次
+   *
+   * ★ 量的是 getBoundingClientRect（真实屏幕矩形）与 getComputedStyle 的圆角，
+   *   跟浏览器命中测试是同一套几何：盒子的矩形 + 四角圆角切口。
+   *   卡上伸到卡外的小签（折叠签、子图签、连线圆点）单独收成形状 ——
+   *   点在签上时浏览器算「这张卡」，只按卡的盒子算就会算到空白上。
+   *   量完这一份，拖线途中每帧只做算术（见 #nodeAtPoint）。
+   */
+  #buildHitCandidates(): void {
+    const candidates: HitCandidate[] = [];
+    for (const [id, el] of this.#nodeEls) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const shapes: HitShape[] = [this.#hitShape(el, rect)];
+      let near = expandRect(toScreenRect(rect), HIT_NEAR);
+      for (const child of el.children) {
+        if (!(child instanceof HTMLElement)) continue;
+        const cr = child.getBoundingClientRect();
+        if (cr.width <= 0 || cr.height <= 0) continue;
+        // 已经在卡盒子里的子元素被卡的形状盖住了，不用单收
+        if (!sticksOut(toScreenRect(cr), toScreenRect(rect))) continue;
+        shapes.push(this.#hitShape(child, cr));
+        near = unionRect(near, expandRect(toScreenRect(cr), HIT_NEAR));
+      }
+      candidates.push({
+        id,
+        skip: el.classList.contains("ghost") || el.classList.contains("editing"),
+        shapes,
+        near,
+      });
+    }
+    this.#hitCandidates = candidates;
+  }
+
+  /** 一个元素能被点到的形状：屏幕矩形 + 它的圆角 */
+  #hitShape(el: HTMLElement, rect: DOMRect): HitShape {
+    const radius = getComputedStyle(el).borderRadius;
+    return { rect: toScreenRect(rect), radii: parseRadii(radius, rect.width, rect.height) };
+  }
+
+  /** 视口几何变了：缓存的落点候选作废（下次落点判定退回问浏览器） */
+  #invalidateHitCandidates(): void {
+    this.#hitCandidates = null;
   }
 
   /**
@@ -1976,6 +2527,7 @@ export class CanvasView {
     this.#styleTempLink(path, relation);
     this.linkLayer.append(path);
 
+    const rect = this.wrap.getBoundingClientRect();
     this.#linkDrag = {
       from,
       path,
@@ -1984,10 +2536,58 @@ export class CanvasView {
       startX: clientX,
       startY: clientY,
       moved: false,
+      view: {
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        scrollLeft: this.#scrollLeft,
+        scrollTop: this.#scrollTop,
+        space: { ...this.#space },
+        zoom: this.#zoom,
+        shiftX: this.#pinchShift.x,
+        shiftY: this.#pinchShift.y,
+      },
     };
+    this.#bindLinkDragViewWatch();
     this.canvas.classList.add("linking");
     this.#nodeEls.get(from)?.classList.add("link-source");
+    // 量一次每张卡的屏幕形状：拖线途中每帧只做算术（见 #nodeAtPoint）
+    this.#buildHitCandidates();
     this.#updateLinkDrag(clientX, clientY);
+  }
+
+  /** 拖线途中视口一变（滚轮缩放/滚动/窗口缩放）就取消这一笔，别拿过期基准画线 */
+  #linkViewWatchBound = false;
+  #bindLinkDragViewWatch(): void {
+    if (this.#linkViewWatchBound) return;
+    this.#linkViewWatchBound = true;
+    const onChange = (): void => {
+      if (this.#linkDrag) this.#cancelLinkDrag();
+    };
+    this.#listeners.listen(this.wrap, "scroll", onChange, { passive: true });
+    this.#listeners.listen(window, "resize", onChange);
+    this.#listeners.listen(
+      this.wrap,
+      "wheel",
+      (e) => {
+        if (this.#linkDrag && e.deltaY !== 0) this.#cancelLinkDrag();
+      },
+      { passive: true },
+    );
+  }
+
+  /** 拖线中的屏幕坐标 → 内容坐标（按下时冻结的视口基准，基准过期前会被取消） */
+  #linkPoint(clientX: number, clientY: number): { x: number; y: number } {
+    const v = this.#linkDrag?.view;
+    if (!v) return this.#screenToContent(clientX, clientY);
+    return screenToContent(
+      clientX,
+      clientY,
+      { left: v.rectLeft, top: v.rectTop },
+      { left: v.scrollLeft, top: v.scrollTop },
+      v.space,
+      v.zoom,
+      { x: v.shiftX, y: v.shiftY },
+    );
   }
 
   /** 临时线的样子跟着模式换：类名与箭头一起改，长按切模式时拖到一半也能变色 */
@@ -2013,7 +2613,7 @@ export class CanvasView {
       drag.moved = true;
     }
 
-    const p = this.#screenToContent(clientX, clientY);
+    const p = this.#linkPoint(clientX, clientY);
     drag.path.setAttribute("d", linkPathD(a, { x: p.x, y: p.y, w: 1, h: 1 }));
 
     const id = this.#nodeAtPoint(clientX, clientY);
@@ -2029,7 +2629,9 @@ export class CanvasView {
     const drag = this.#linkDrag;
     if (!drag) return;
     const { from, relation, moved } = drag;
-    const to = this.#nodeAtPoint(clientX, clientY);
+    // 松手落点一律问浏览器：快路径只用来做拖动途中的悬停高亮，
+    // 真正连线的那一下必须跟老版本逐字一致（同一坐标选的还是同一张卡）。
+    const to = this.#nodeAtPointByDom(clientX, clientY);
     this.#cancelLinkDrag();
 
     // 没挪出死区 = 只是点了下圆点；拖回源卡自己也不该在它身上再长一张
@@ -2043,7 +2645,7 @@ export class CanvasView {
 
     // 松手在空白：父子线模式下就地长一张子卡（关系线没有落点可言）
     if (!relation) {
-      const p = this.#screenToContent(clientX, clientY);
+      const p = this.#linkPoint(clientX, clientY);
       this.#callbacks.onCreateChildAt?.(from, p.x - 40, p.y - 15);
     }
   }
@@ -2055,6 +2657,7 @@ export class CanvasView {
   #cancelLinkDrag(): void {
     const drag = this.#linkDrag;
     this.#linkDrag = null;
+    this.#hitCandidates = null;
     this.canvas.classList.remove("linking");
     this.#clearLinkHover();
     if (!drag) return;
@@ -2074,6 +2677,9 @@ export class CanvasView {
     this.#pan = null;
     this.canvas.classList.remove("panning");
     this.#foldPinchShift();
+    // 平移期间冻结的尺寸 / viewBox 在这里补写一次
+    // （#foldPinchShift 位移为零会提前返回，那条路上尺寸还没落地）
+    if (this.#sizePending) this.#applySpace();
   }
 
   /**
@@ -2183,13 +2789,15 @@ export class CanvasView {
    * 输入框和卡片上的按钮直接放行，键盘和 click 交给浏览器。
    */
   #bindTouchEvents(): void {
-    this.wrap.addEventListener("touchstart", (e) => this.#onTouchStart(e), { passive: false });
-    this.wrap.addEventListener("touchmove", (e) => this.#onTouchMove(e), { passive: false });
-    this.wrap.addEventListener("touchend", (e) => this.#onTouchEnd(e), { passive: false });
-    this.wrap.addEventListener("touchcancel", () => this.#cancelTouch(), { passive: true });
+    this.#listeners.listen(this.wrap, "touchstart", (e) => this.#onTouchStart(e), { passive: false });
+    this.#listeners.listen(this.wrap, "touchmove", (e) => this.#onTouchMove(e), { passive: false });
+    this.#listeners.listen(this.wrap, "touchend", (e) => this.#onTouchEnd(e), { passive: false });
+    this.#listeners.listen(this.wrap, "touchcancel", () => this.#cancelTouch(), { passive: true });
   }
 
   #onTouchStart(e: TouchEvent): void {
+    // 浮层（菜单/弹窗/卡片预览）开着时，画布不接这一下触摸
+    if (this.#overlayOpen()) return;
     if (e.touches.length >= 2) {
       // 已经捏合中又落下第三根手指：不能重跑 #beginPinch（那会整段落地再取基准），
       // 只在前两根换了的时候重取基准
@@ -2211,6 +2819,7 @@ export class CanvasView {
     // 输入框 / 卡片上的按钮：让浏览器自己处理焦点和 click
     if (target.closest(".mm-node-editor, .mm-node-edit-actions, input, textarea, select")) return;
     if (target.closest(".mm-fold-btn, .mm-node-detail-toggle")) return;
+    // 连线圆点 / 卡徽标 / 子图角签各自在下面有专门分支（拖线、开卡、进子图），别在这里提前 return
 
     // 连线：长按弹标签 / 删除菜单（鼠标是右键）
     const linkHit = target.closest(".mm-link-hit") as SVGPathElement | null;
@@ -2320,10 +2929,7 @@ export class CanvasView {
         moved: false,
       };
 
-      if (this.#selectedId !== id) {
-        this.#selectedId = id;
-        this.#callbacks.onSelectNode?.(id);
-      }
+      this.#selectNode(id);
 
       const st = {
         startX: t.clientX,
@@ -2599,6 +3205,8 @@ export class CanvasView {
       this.#flushPinch();
       this.#pinch = false;
       this.#settleZoom();
+      // 三指里松开一根时可能还留着一根：那根不是新手势，别让它接着拖卡/平移
+      this.#touch = null;
       return;
     }
 
@@ -2641,10 +3249,11 @@ export class CanvasView {
 
     if (!drag.moved) {
       const el = this.#nodeEls.get(drag.id);
-      if (el?.classList.contains("masked")) {
+      if (this.#shouldRevealOnClick(drag.id, el, this.#isAxis(drag.id))) {
         this.#callbacks.onRevealNode?.(drag.id);
         return;
       }
+      if (el?.classList.contains("masked")) return;
       this.#handleTouchTap(t.clientX, t.clientY, "node", drag.id);
       return;
     }
@@ -2706,7 +3315,7 @@ export class CanvasView {
 
   #bindEvents(): void {
     // 右键节点 = 弹出菜单
-    this.nodeLayer.addEventListener("contextmenu", (e) => {
+    this.#listeners.listen(this.nodeLayer, "contextmenu", (e) => {
       const target = e.target as HTMLElement;
       const nodeEl = target.closest(".mm-node") as HTMLElement | null;
       if (!nodeEl) return;
@@ -2714,15 +3323,12 @@ export class CanvasView {
       if (nodeEl.classList.contains("ghost")) return;
       const id = nodeEl.dataset.id!;
       // 右键时也选中，避免菜单操作作用在别的节点上
-      if (this.#selectedId !== id) {
-        this.#selectedId = id;
-        this.#callbacks.onSelectNode?.(id);
-      }
+      this.#selectNode(id);
       this.#callbacks.onNodeContextMenu?.(id, e.clientX, e.clientY);
     });
 
     // 右键连线 = 标签 / 删除
-    this.linkLayer.addEventListener("contextmenu", (e) => {
+    this.#listeners.listen(this.linkLayer, "contextmenu", (e) => {
       if (this.#reviewMode) return;
       const target = e.target;
       if (!(target instanceof Element)) return;
@@ -2736,7 +3342,7 @@ export class CanvasView {
 
     // 双击空白 = 新建节点；双击卡片 = 原地编辑
     // ★ 必须挂在 canvas 上：nodeLayer 是 pointer-events:none，空白处根本收不到事件。
-    this.canvas.addEventListener("dblclick", (e) => {
+    this.#listeners.listen(this.canvas, "dblclick", (e) => {
       if (this.#reviewMode) return;
       const target = e.target as HTMLElement;
       if (
@@ -2758,6 +3364,7 @@ export class CanvasView {
         ) {
           return;
         }
+        this.#selectNode(nodeEl.dataset.id!);
         this.#callbacks.onEditNode?.(nodeEl.dataset.id!);
         return;
       }
@@ -2766,7 +3373,7 @@ export class CanvasView {
     });
 
     // 空白处按住拖动 = 平移画布（与旧版一致）
-    this.canvas.addEventListener("mousedown", (e) => {
+    this.#listeners.listen(this.canvas, "mousedown", (e) => {
       if (e.button !== 0) return;
       const target = e.target as Element;
       if (target.closest(".mm-node, .mm-link-hit")) return;
@@ -2778,7 +3385,7 @@ export class CanvasView {
     });
 
     // 鼠标按下 = 开始拖卡（只认左键：右键要留给菜单，中键留给平移）
-    this.nodeLayer.addEventListener("mousedown", (e) => {
+    this.#listeners.listen(this.nodeLayer, "mousedown", (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
       if (target.closest(".mm-node-editor")) return; // 编辑框里自己处理光标
@@ -2833,13 +3440,10 @@ export class CanvasView {
       };
 
       // 选中
-      if (this.#selectedId !== id) {
-        this.#selectedId = id;
-        this.#callbacks.onSelectNode?.(id);
-      }
+      this.#selectNode(id);
 
       // 复习模式：被遮的卡片，长按 520ms = 揭示整支
-      if (nodeEl.classList.contains("masked")) {
+      if (nodeEl.classList.contains("masked") && this.#selectedId === id) {
         this.#longPressed = false;
         if (this.#longPressTimer) clearTimeout(this.#longPressTimer);
         this.#longPressTimer = setTimeout(() => {
@@ -2852,11 +3456,11 @@ export class CanvasView {
       e.preventDefault();
     });
 
-    window.addEventListener("mousemove", (e) => {
+    this.#listeners.listen(window, "mousemove", (e) => {
       this.#schedulePointer(e.clientX, e.clientY);
     });
 
-    window.addEventListener("mouseup", (e) => {
+    this.#listeners.listen(window, "mouseup", (e) => {
       // 把还压在帧里的最后一步先画掉，再按最终位置收尾
       this.#flushPointer(e.clientX, e.clientY);
 
@@ -2887,9 +3491,9 @@ export class CanvasView {
       if (!moved) {
         const el = this.#nodeEls.get(id);
 
-        // ① 遮字态下点击 = 揭示这一张（长按已经处理过整支，不再重复）
+        // ① 遮字态下点击：首击只选中，再击揭示这一张（长按已经处理过整支，不再重复）
         if (el?.classList.contains("masked")) {
-          if (!this.#longPressed) {
+          if (!this.#longPressed && this.#shouldRevealOnClick(id, el, this.#isAxis(id))) {
             this.#callbacks.onRevealNode?.(id);
           }
           this.#longPressed = false;
@@ -2909,7 +3513,7 @@ export class CanvasView {
     });
 
     // Esc 取消拖线 / 批量连线（拦住主程序的「取消选中」，两者不要同时发生）
-    window.addEventListener("keydown", (e) => {
+    this.#listeners.listen(window, "keydown", (e) => {
       if (e.key !== "Escape") return;
       if (this.#linkDrag) {
         e.preventDefault();
@@ -2925,14 +3529,16 @@ export class CanvasView {
     });
 
     // 松开 Ctrl / ⌘ = 提交批量连线（一次撤销）
-    window.addEventListener("keyup", (e) => {
+    this.#listeners.listen(window, "keyup", (e) => {
       if ((e.key === "Control" || e.key === "Meta") && this.#chainSource) {
-        this.#commitChain();
+        // 没有目标不提交；从别的窗口切回来附带的 keyup 也不算松手
+        if (this.#chainTargets.size > 0 && document.hasFocus()) this.#commitChain();
+        else this.#cancelChain();
       }
     });
 
     // 焦点离开窗口 = 这一笔手势作废：浏览器不会再送 mouseup，粘着不放会留下悬空的卡
-    window.addEventListener("blur", () => {
+    this.#listeners.listen(window, "blur", () => {
       this.#endPan();
       this.#cancelLinkDrag();
       this.#cancelNodeDrag();
@@ -2943,7 +3549,8 @@ export class CanvasView {
     // 真实滚动位置被外力改掉时同步镜像（#applyScroll 已不再读 DOM 比较，见 #scrollLeft 注释）：
     // 用户直接拖滚动条、触摸原生滚动、浏览器把越界写入夹到边界都会走到这里。
     // 只读两个值写回镜像，不回写 DOM、不触发重绘，所以用 passive。
-    this.wrap.addEventListener(
+    this.#listeners.listen(
+      this.wrap,
       "scroll",
       () => {
         this.#syncScrollFromDom();
@@ -2952,10 +3559,13 @@ export class CanvasView {
     );
 
     // 滚轮 = 围绕光标缩放（与旧版一致，不需要按 Ctrl）
-    this.wrap.addEventListener(
+    this.#listeners.listen(
+      this.wrap,
       "wheel",
       (e) => {
         if (e.deltaY === 0) return;
+        // 浮层开着时不滚轮缩放画布，别把 preventDefault 拦在别人的滚动上
+        if (this.#overlayOpen()) return;
         e.preventDefault();
         this.#scheduleZoom(e.deltaY < 0 ? 1.1 : 0.9, e.clientX, e.clientY);
       },
@@ -3004,7 +3614,7 @@ export class CanvasView {
     for (const en of entries) {
       const el = en.target as HTMLElement;
       const id = el.dataset.id;
-      if (!id) continue;
+      if (!id || this.#nodeEls.get(id) !== el) continue;
       const box = this.#nodeBoxes.get(id);
       if (!box) continue;
       const bb = en.borderBoxSize?.[0];
@@ -3024,16 +3634,22 @@ export class CanvasView {
   #writeLink(entry: LinkEls): void {
     const a = this.#nodeBoxes.get(entry.from);
     const b = this.#nodeBoxes.get(entry.to);
-    if (!a || !b) return;
-
-    const d = linkPathD(a, b);
+    // ★ 缺一端就画空 d（见 linkPathDOrEmpty）：不能沿用上一帧的 d，
+    //   那条线会挂在已经不存在的卡片旁边，闪一帧才消失。
+    const d = linkPathDOrEmpty(a, b);
     if (d !== entry.d) {
       entry.d = d;
       entry.path.setAttribute("d", d);
       entry.hit.setAttribute("d", d);
     }
 
+    if (!a || !b) {
+      // 线没了，标签也跟着藏：线空着、标签还挂在老地方，就是一块飘着的字
+      if (entry.label) entry.label.style.display = "none";
+      return;
+    }
     if (entry.label) {
+      entry.label.style.display = "";
       this.#placeLinkLabel(entry.label, a, b);
     }
   }
@@ -3129,9 +3745,3 @@ export class CanvasView {
     this.#redrawLinksOf(this.#drag.id);
   }
 }
-
-
-
-
-
-

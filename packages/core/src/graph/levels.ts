@@ -24,13 +24,16 @@ export const UNREACHABLE_LEVEL = 999;
  * 计算每个节点的层级
  *
  * BFS 遍历，用游标（cursor）而不是 shift()，大图下性能更好。
+ *
+ * 调用方手上已经有这张图的邻接表就传进来（第二参数），省一次重建
+ * （渲染每一帧都会走这里，邻接表重建是全图扫描）。
  */
-export function levelsOf(map: MapDoc): Map<string, number> {
-  const adj = buildAdjacency(map);
+export function levelsOf(map: MapDoc, adj?: Adjacency): Map<string, number> {
+  const a = adj ?? buildAdjacency(map);
   const levels = new Map<string, number>();
 
   // 找根节点：优先 raw 标记，其次没有父节点的节点
-  const rootId = findRootId(map, adj);
+  const rootId = findRootId(map, a);
 
   if (rootId == null) {
     // 空图或没有节点：返回空
@@ -45,7 +48,7 @@ export function levelsOf(map: MapDoc): Map<string, number> {
   while (cursor < queue.length) {
     const cur = queue[cursor++]!;
     const curLevel = levels.get(cur) ?? 0;
-    for (const kid of adj.children.get(cur) ?? []) {
+    for (const kid of a.children.get(cur) ?? []) {
       // 已访问过的不重复（防环）
       if (levels.has(kid)) continue;
       levels.set(kid, curLevel + 1);
@@ -73,29 +76,88 @@ export function levelsOf(map: MapDoc): Map<string, number> {
  * 它留在原地、小树搬到下面，而不是拿数组里恰好靠前的小树当中心。
  */
 export function findRootId(map: MapDoc, adj: Adjacency): string | null {
-  // 1. raw 标记
-  for (const n of map.nodes) {
-    if (n.raw) return n.id;
-  }
-  // 2. 无父节点里挑最大的一棵
+  // 1. raw 标记  2. 无父节点的那些 —— 两件事一趟扫完（大图上别扫两遍全图）
   const roots: string[] = [];
   for (const n of map.nodes) {
+    if (n.raw) return n.id;
     if (!adj.hasParent.has(n.id)) roots.push(n.id);
   }
+  // 整张图都是环（没有无父节点）：拿第一个节点兜底
+  if (roots.length === 0) {
+    const first = map.nodes[0];
+    return first ? first.id : null;
+  }
   if (roots.length === 1) return roots[0]!;
+  // 2. 无父节点里挑子孙最多的那一棵
+  //    子树大小按邻接表缓存：邻接表换了才重算（地图一改就换）
+  const sizes = rootSubtreeSizes(adj);
   let best: string | null = null;
   let bestSize = -1;
   for (const id of roots) {
-    const size = reachableCount(adj, id);
+    const size = sizes.get(id) ?? reachableCount(adj, id);
     if (size > bestSize) {
       bestSize = size;
       best = id;
     }
   }
   if (best != null) return best;
-  // 3. 第一个
+  // 兜底：第一个
   const first = map.nodes[0];
   return first ? first.id : null;
+}
+
+/** 每个根节点的子树大小（按邻接表缓存） */
+const subtreeSizeCache = new WeakMap<Adjacency, Map<string, number>>();
+
+function rootSubtreeSizes(adj: Adjacency): Map<string, number> {
+  const cached = subtreeSizeCache.get(adj);
+  if (cached) return cached;
+  const sizes = computeRootSubtreeSizes(adj);
+  subtreeSizeCache.set(adj, sizes);
+  return sizes;
+}
+
+/**
+ * 一趟算完所有根的子树大小
+ *
+ * 原来是从每个根各跑一次 BFS（roots×N，大图上很贵）。
+ * 森林里每个节点只属于一个根，多源遍历一趟就够；
+ * 万一同一个节点被两个根认领（图里有环），就退回逐根 BFS，
+ * 保证和原来的结果一模一样（宁可慢，也不能挑错中心卡）。
+ */
+function computeRootSubtreeSizes(adj: Adjacency): Map<string, number> {
+  const roots: string[] = [];
+  for (const id of adj.byId.keys()) {
+    if (!adj.hasParent.has(id)) roots.push(id);
+  }
+  const sizes = new Map<string, number>();
+  for (const id of roots) sizes.set(id, 0);
+
+  const owner = new Map<string, string>();
+  const stack: string[] = [];
+  for (const id of roots) {
+    owner.set(id, id);
+    stack.push(id);
+  }
+  let ambiguous = false;
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const root = owner.get(cur)!;
+    sizes.set(root, (sizes.get(root) ?? 0) + 1);
+    for (const kid of adj.children.get(cur) ?? []) {
+      const prev = owner.get(kid);
+      if (prev !== undefined) {
+        if (prev !== root) ambiguous = true;
+        continue;
+      }
+      owner.set(kid, root);
+      stack.push(kid);
+    }
+  }
+  if (ambiguous) {
+    for (const id of roots) sizes.set(id, reachableCount(adj, id));
+  }
+  return sizes;
 }
 
 /** 沿父子连线能走到的节点数（含自己，按 visited 去重，环安全） */

@@ -86,11 +86,20 @@ export function hideAll(state: MaskState): void {
  * 规则：
  *   - 遮字没开启 → 永远可见
  *   - 中心卡（raw）→ 永远可见（原版规则：中心主题永远露着，它是「题干」）
+ *   - 时间轴上的时期卡（axis）→ 永远可见：它是题干的时间坐标，不是要背的内容
  *   - 其它 → 看 revealed 集合
  */
-export function isNodeVisible(state: MaskState, node: Node): boolean {
+function alwaysVisible(node: Node, centerId: string | null): boolean {
+  return node.raw === 1 || node.axis === 1 || (centerId !== null && node.id === centerId);
+}
+
+export function isNodeVisible(
+  state: MaskState,
+  node: Node,
+  centerId: string | null = null,
+): boolean {
   if (!state.active) return true;
-  if (node.raw) return true; // 中心卡永远露着
+  if (alwaysVisible(node, centerId)) return true;
   return state.revealed.has(node.id);
 }
 
@@ -102,16 +111,7 @@ export function isNodeVisible(state: MaskState, node: Node): boolean {
 export function computeMaskMap(state: MaskState, map: MapDoc, centerId: string | null): Map<string, boolean> {
   const out = new Map<string, boolean>();
   for (const n of map.nodes) {
-    if (!state.active) {
-      out.set(n.id, true);
-      continue;
-    }
-    // 中心卡永远可见
-    if (n.id === centerId || n.raw) {
-      out.set(n.id, true);
-      continue;
-    }
-    out.set(n.id, state.revealed.has(n.id));
+    out.set(n.id, isNodeVisible(state, n, centerId));
   }
   return out;
 }
@@ -131,8 +131,8 @@ export function maskProgress(
   let revealed = 0;
 
   for (const n of map.nodes) {
-    // 中心卡不算在内
-    if (n.id === centerId || n.raw) continue;
+    // 中心卡与时期卡不算在内：它们是题干，不是要背的内容
+    if (alwaysVisible(n, centerId)) continue;
     total++;
     if (state.revealed.has(n.id)) revealed++;
   }
@@ -148,5 +148,18 @@ export function maskProgress(
  * 复习时露出的「题干」必须和画布认定的中心卡是同一张。
  */
 export function findCenterId(map: MapDoc): string | null {
-  return findRootId(map, buildAdjacency(map));
+  const hit = centerIdCache.get(map);
+  if (hit && hit.nodes === map.nodes.length && hit.links === map.links.length) return hit.id;
+  const id = findRootId(map, buildAdjacency(map));
+  centerIdCache.set(map, { nodes: map.nodes.length, links: map.links.length, id });
+  return id;
 }
+
+/**
+ * 中心卡 id 缓存
+ *
+ * findCenterId 每次都要建一遍邻接表（扫全图）。写库是写时复制（整库克隆），
+ * map 换了引用缓存自然作废；同一张 map 就地增删节点/连线时（数组还是同一个），
+ * 盯住两个数组的长度，任何一处动了就重建 —— 少一遍全图扫描，判定跟从前一致。
+ */
+const centerIdCache = new WeakMap<MapDoc, { nodes: number; links: number; id: string | null }>();

@@ -67,18 +67,26 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
   };
 
   const renderFilters = (): void => {
-    filters.replaceChildren();
+    // 按钮只建一次：重建会把刚点下去的那颗按钮换掉，焦点掉回 body，键盘用户要重新 Tab 一遍
+    if (filters.childElementCount === 0) {
+      for (const f of FILTERS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.filter = f.key;
+        btn.textContent = f.label;
+        btn.addEventListener("click", () => {
+          filter = f.key;
+          renderFilters();
+          renderList();
+        });
+        filters.append(btn);
+      }
+    }
     for (const f of FILTERS) {
-      const btn = document.createElement("button");
-      btn.type = "button";
+      const btn = filters.querySelector<HTMLButtonElement>(`[data-filter="${f.key}"]`);
+      if (!btn) continue;
       btn.className = "mm-btn mm-btn-sm" + (filter === f.key ? " primary" : "");
-      btn.textContent = f.label;
-      btn.addEventListener("click", () => {
-        filter = f.key;
-        renderFilters();
-        renderList();
-      });
-      filters.append(btn);
+      btn.setAttribute("aria-pressed", String(filter === f.key));
     }
   };
 
@@ -97,41 +105,57 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
 
     for (const card of shown) {
       const type = cardType(card);
-      const row = document.createElement("label");
-      row.className = "mm-card-picker-row";
+      let row = rows.get(card.id);
+      if (!row) {
+        const label = document.createElement("label");
+        label.className = "mm-card-picker-row";
 
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.checked = selected.has(card.id);
-      box.addEventListener("change", () => {
-        if (box.checked) selected.add(card.id);
-        else selected.delete(card.id);
-        refreshStatus();
-      });
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.checked = selected.has(card.id);
+        box.dataset.cardId = card.id;
+        box.addEventListener("change", () => {
+          if (box.checked) selected.add(card.id);
+          else selected.delete(card.id);
+          refreshStatus();
+        });
 
-      const badge = document.createElement("span");
-      badge.className = "mm-type-badge " + type;
-      badge.textContent = type === "cloze" ? "挖空" : "问答";
+        const badge = document.createElement("span");
+        badge.className = "mm-type-badge " + type;
+        badge.textContent = type === "cloze" ? "挖空" : "问答";
 
-      const text = document.createElement("span");
-      text.className = "mm-card-picker-text";
-      const first = card.question.trim() || card.answer.trim().split("\n")[0] || "（空白卡）";
-      text.textContent = first;
+        const text = document.createElement("span");
+        text.className = "mm-card-picker-text";
+        const first = card.question.trim() || card.answer.trim().split("\n")[0] || "（空白卡）";
+        text.textContent = first;
 
-      const meta = document.createElement("span");
-      meta.className = "mm-card-picker-meta";
-      const marks = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
-      meta.textContent = type === "basic" ? `${marks} 处关键词` : `${marks} 处挖空`;
-      if (card.star) meta.textContent += " · ★";
+        const meta = document.createElement("span");
+        meta.className = "mm-card-picker-meta";
+        const marks = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
+        meta.textContent = type === "basic" ? `${marks} 处关键词` : `${marks} 处挖空`;
+        if (card.star) meta.textContent += " · ★";
 
-      row.append(box, badge, text, meta);
+        label.append(box, badge, text, meta);
+        row = label;
+        rows.set(card.id, label);
+      } else {
+        const box = row.querySelector<HTMLInputElement>("input");
+        if (box) box.checked = selected.has(card.id);
+      }
       list.append(row);
     }
   };
 
+  // 每张卡的行只建一次：筛选/搜索只在已有行之间挑，不反复重建 DOM
+  const rows = new Map<string, HTMLElement>();
+  let searchTimer = 0;
   search.addEventListener("input", () => {
-    keyword = normalizeQuery(search.value);
-    renderList();
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      searchTimer = 0;
+      keyword = normalizeQuery(search.value);
+      renderList();
+    }, 120);
   });
 
   renderFilters();

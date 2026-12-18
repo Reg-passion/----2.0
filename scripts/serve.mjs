@@ -11,8 +11,16 @@
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = resolve(process.cwd(), "dist/web");
+/**
+ * 静态目录：按「脚本自己的位置」算，不看 cwd
+ *
+ * ★ 以前写的是 resolve(process.cwd(), "dist/web")：在别的目录跑
+ *   `node D:\...\scripts\serve.mjs` 时，静态目录就变成了「别的项目的 dist/web」——
+ *   不是 404，就是把另一个项目的东西端出来。锚在脚本身上才对。
+ */
+const ROOT = resolve(fileURLToPath(new URL("../dist/web", import.meta.url)));
 const PORT = Number(process.env.PORT ?? 5273);
 /** 显式开了才允许往后找空端口；默认占位即失败，见 listen 的注释 */
 const PORT_SHIFT = process.env.PORT_SHIFT === "1";

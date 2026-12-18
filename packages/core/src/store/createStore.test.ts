@@ -147,3 +147,91 @@ describe("createStore 浅拷贝模式", () => {
     expect(notified).toBe(1);
   });
 });
+
+describe("createStore 选择器订阅与批量通知", () => {
+  it("selector 选出的值没变就不通知，变了才拿到新值", () => {
+    const s = createStore({ n: 1, other: 0 });
+    const seen: number[] = [];
+    s.subscribe((n: number) => seen.push(n), (st) => st.n);
+    s.update((d) => {
+      d.other = 1;
+    });
+    s.update((d) => {
+      d.n = 2;
+    });
+    expect(seen).toEqual([2]);
+  });
+
+  it("batch 把多次 update 合并成一次通知（按最终值）", () => {
+    const s = createStore({ a: 1, b: 1 });
+    let calls = 0;
+    let lastB = 0;
+    s.subscribe(
+      () => {
+        calls++;
+      },
+      (st) => st.a,
+    );
+    s.subscribe(
+      (b: number) => {
+        lastB = b;
+      },
+      (st) => st.b,
+    );
+    s.batch(() => {
+      s.update((d) => {
+        d.a = 2;
+      });
+      s.update((d) => {
+        d.a = 3;
+        d.b = 9;
+      });
+    });
+    expect(calls).toBe(1);
+    expect(lastB).toBe(9);
+  });
+
+  it("batch 期间取消订阅的监听器不会再被叫醒", () => {
+    const s = createStore({ n: 0 });
+    let calls = 0;
+    const unsub = s.subscribe(() => calls++);
+    s.batch(() => {
+      s.update((d) => {
+        d.n = 1;
+      });
+      unsub();
+    });
+    expect(calls).toBe(0);
+  });
+
+  it("replace 只换传入的字段", () => {
+    const s = createStore({ a: 1, b: 2 });
+    s.replace({ b: 5 });
+    expect(s.get()).toEqual({ a: 1, b: 5 });
+  });
+
+  it("replace 的嵌套对象按克隆模式再克隆一次，不跟 patch 共享引用", () => {
+    const s = createStore<{ a: { n: number }; b: number }>(
+      { a: { n: 1 }, b: 0 },
+      { clone: "shallow", cloneNested: (v) => ({ ...(v as object) }) },
+    );
+    const patch = { a: { n: 2 } };
+    s.replace(patch);
+    // 进了 state 的不能就是 patch 里那个对象
+    expect(s.get().a).toEqual({ n: 2 });
+    expect(s.get().a === patch.a).toBe(false);
+    // 调用方之后再改 patch，state 不许跟着变
+    patch.a.n = 99;
+    expect(s.get().a.n).toBe(2);
+  });
+
+  it("replace 在 deep 模式下也不共享引用", () => {
+    const s = createStore<{ a: { n: number } }>({ a: { n: 1 } });
+    const patch = { a: { n: 2 } };
+    s.replace(patch);
+    expect(s.get().a).toEqual({ n: 2 });
+    expect(s.get().a === patch.a).toBe(false);
+    patch.a.n = 99;
+    expect(s.get().a.n).toBe(2);
+  });
+});

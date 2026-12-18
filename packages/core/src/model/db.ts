@@ -90,6 +90,49 @@ export interface Node {
 
   /** 内容性质，可选。影响笔记区默认渲染样式 */
   kind?: NodeKind;
+
+  /**
+   * 时间轴节点（只在学科级关联总图上有意义）
+   *
+   * 标了的卡横排成一条主轴（一个时期 / 一个阶段），各自的子树垂在自己下面。
+   * 轴的顺序按 x 从左到右，连线由画布照位置画，不占 links。
+   */
+  axis?: 1;
+
+  /**
+   * 跨章引用：这张卡的内容来自另一章的某个节点
+   *
+   * text 存的是加入时的文字快照，只作兜底；显示时一律读源节点的当前文字，
+   * 所以源章改了字，总图跟着变。源节点被删时由 sweepOverviewRefs 摘掉 ref，
+   * 快照留成一张普通卡，内容不丢。
+   */
+  ref?: NodeRef;
+
+  /**
+   * 跳转目标：这张卡讲的东西，细节记在那一章的某张卡上
+   *
+   * 和 ref 正相反：ref 是把源卡内容搬过来显示（只读），goto 是这张卡写自己的话，
+   * 点卡上的跳转签才过去。目标可以是同一章，也可以是别的章。
+   * 目标被删时不清字段，改成显示「目标已删除」，用户自己决定要不要重指。
+   */
+  goto?: NodeRef;
+
+  /**
+   * 栏目标签：这条时间线上横着串起来的东西（矛盾 / 国情 / 任务 / 考点…）
+   *
+   * 每段导图里同一条栏目铺一张卡，画布按同名标签把卡横着连成一条虚线带。
+   * 标签只决定「跟谁连」，不管顺序：带的先后由卡自己的 x 决定。
+   */
+  tags?: string[];
+}
+
+/** 引用指向的源节点位置（subjectId 缺省 = 本学科；subMapId 缺省 = 章主图） */
+export interface NodeRef {
+  /** 源卡所在的学科；不写 = 引用方自己这一科（老数据全是这个形状） */
+  subjectId?: SubjectId;
+  chapterId: ChapterId;
+  nodeId: NodeId;
+  subMapId?: FileId;
 }
 
 export type NodeKind = "mem" | "rec";
@@ -169,6 +212,20 @@ export interface Card {
   type?: CardType;
   /** 重点卡 */
   star?: 1;
+  /**
+   * 加星前的原位：加星那一刻它在卡库里排第几（从 0 数）
+   *
+   * 取消星标时照着把它送回原处。
+   * 没有这个字段 = 不知道原位（老数据），取消星标就原地不动，不乱搬用户排好的顺序。
+   */
+  starHome?: number;
+  /**
+   * 加星前它紧跟在谁后面（那张卡的 id）
+   *
+   * 原位上头那张卡还在 → 取消星标回到它下面；
+   * 它被删了 → 退回用 starHome 记的下标。
+   */
+  starAfter?: string;
   /** 归在哪一章（随身记章节 id）；没有 = 还没分章。一张卡最多归一 章 */
   chapterId?: string;
 }
@@ -225,12 +282,20 @@ export interface Chapter {
   subMapOrder: FileId[];
 }
 
+/**
+ * 学科 —— 章之上还有一张跨章关联总图
+ *
+ * 章主图管「这一章内部怎么长」，总图管「跨章之间怎么连」：
+ * 一条时间线当主轴，各章的知识点以引用节点挂在轴上，章与章的关系用关系线连。
+ */
 export interface Subject {
   id: SubjectId;
   name: string;
   /** 章顺序 */
   order: ChapterId[];
   chapters: Record<string, Chapter>;
+  /** 关联总图（惰性建：没画过就缺省，旧存档一个字节都不用改） */
+  overview?: MapDoc;
   /** ★ 随身记在学科级 —— 每科恰好一本（多份旧笔记由 normalizeDB 并成一本） */
   notes: Record<string, Note>;
   /** 阅读器页面（一页文本 = 若干文本块），整科共用 */
@@ -261,6 +326,8 @@ export interface ViewState {
     subjectId: SubjectId | null;
     chapterId: ChapterId | null;
     subMapId: FileId | null;
+    /** 1 = 正在看学科级关联总图（chapterId 仍记着来路，退出时回那一章） */
+    overview?: 1;
   };
   /** 折叠状态：nodeId -> 是否收起 */
   collapsed: Record<string, boolean>;
@@ -271,6 +338,13 @@ export interface ViewState {
    * 手机上两级页面来回切；桌面侧栏常开，恒为 book
    */
   notesView: "home" | "book";
+  /**
+   * 卡库 / 造卡台当前选中的章节 id（卡本的章，不是导图的章）
+   *
+   * 造卡台必须先选章才能造卡：选中哪章，新卡就落哪章；null = 还没选。
+   * 存在视图态里，不进库内容、不进结构签名。
+   */
+  noteChapter?: string | null;
   /** 编辑 / 复习 */
   mode: "edit" | "review";
   /**
@@ -282,11 +356,12 @@ export interface ViewState {
   /** 左侧学科导轨是展开还是收起 */
   railOpen: boolean;
   /**
-   * 整理排版按哪种形状排：从左到右（默认）/ 放射 / 从上到下
+   * 整理排版按哪种形状排：从左到右（默认）/ 放射 / 从上到下 / 时间线
    *
    * 长句卡多的图放射会画成一条横带，手机上没法读，所以形状让用户挑。
+   * timeline 只在关联总图里给挑：轴节点横排成主轴，子树垂在下面。
    */
-  layoutMode: "radial" | "right" | "down";
+  layoutMode: "radial" | "right" | "down" | "timeline";
 }
 
 export interface Settings {
@@ -318,6 +393,7 @@ export function defaultViewState(): ViewState {
     collapsed: {},
     selectedNodeId: null,
     notesView: "home",
+    noteChapter: null,
     mode: "edit",
     pane: "map",
     railOpen: true,
@@ -328,4 +404,3 @@ export function defaultViewState(): ViewState {
 export function defaultSettings(): Settings {
   return { theme: "light", fontSize: "md" };
 }
-

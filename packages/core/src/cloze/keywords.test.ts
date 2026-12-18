@@ -1,4 +1,4 @@
-import { countMarks, findMarks } from "./keywords.ts";
+import { countHides, countMarks, findHides, findMarks, stripHiddenMarks } from "./keywords.ts";
 
 describe("关键词标记 findMarks", () => {
   it("【】里的词算关键词，位置含两侧括号", () => {
@@ -53,5 +53,45 @@ describe("关键词标记 findMarks", () => {
 
   it("空文本没有关键词", () => {
     expect(countMarks("")).toBe(0);
+  });
+});
+
+describe("隐藏标记 findHides / countHides / stripHiddenMarks", () => {
+  it("〖〗里的内容算隐藏，位置上记得对", () => {
+    const hides = findHides("提前〖社会主义本质论〗");
+    expect(hides).toHaveLength(1);
+    expect(hides[0]!.kind).toBe("hide");
+    expect(hides[0]!.text).toBe("社会主义本质论");
+    expect(hides[0]!.start).toBe(2);
+    expect(hides[0]!.end).toBe(11);
+  });
+
+  it("空标记不算", () => {
+    expect(countHides("〖〗")).toBe(0);
+    expect(countHides("〖 　〗")).toBe(0);
+  });
+
+  it("带标点的上限是 40（含标点），不带标点放宽到 60", () => {
+    expect(countHides("〖" + "字".repeat(36) + "，带标点〗")).toBe(1);
+    expect(countHides("〖" + "字".repeat(37) + "，带标点〗")).toBe(0);
+    expect(countHides("〖" + "字".repeat(60) + "〗")).toBe(1);
+    expect(countHides("〖" + "字".repeat(61) + "〗")).toBe(0);
+  });
+
+  it("和【关键词】互不干扰、位置不重叠", () => {
+    const text = "用【原理】去〖盖章〗，再【巩固】";
+    const marks = findMarks(text).map((m) => [m.kind ?? "kw", m.text]);
+    const hides = findHides(text).map((m) => m.text);
+    expect(marks).toEqual([
+      ["kw", "原理"],
+      ["kw", "巩固"],
+    ]);
+    expect(hides).toEqual(["盖章"]);
+    expect(findHides(text)[0]!.start).toBe(6);
+  });
+
+  it("stripHiddenMarks 去掉括号留内容，未配对也删", () => {
+    expect(stripHiddenMarks("是〖根本立场〗，〖没收尾")).toBe("是根本立场，没收尾");
+    expect(stripHiddenMarks("【关键词】不动")).toBe("【关键词】不动");
   });
 });

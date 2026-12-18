@@ -11,10 +11,11 @@
  *   挖空卡  只有一面：原文遮洞，点洞逐个揭示，点空白 / 空格 一次全揭示
  *           ——答案本来就是同一句原文，再翻一面只是把它显示第二遍
  *
- * 两种标记互不干扰：（）是挖空（要背出的答案），【】是关键词（背时盯住哪个词）。
+ * 三种标记互不干扰：（）是挖空（要背出的答案），【】是关键词（背时盯住哪个词），
+ * 〖〗是隐藏段（遮罩打开时收成 ▢、点一下才揭晓的口诀 / 整句话）。
  *
  * 背诵不记进度、不排复习计划——用户明确不要「掌握度」那套。
- * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住关键词 / 打乱 / 只看星标。
+ * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住标记 / 打乱 / 只看星标。
  */
 
 import type { Card, CardType, Note, NoteChapter, Subject } from "../../../core/src/model/db.ts";
@@ -28,8 +29,8 @@ import {
   noteStats,
   studyCards,
 } from "../../../core/src/notes/notes.ts";
-import { countHoles, findHoles, maskBlocks, maskHole, toPlainText } from "../../../core/src/cloze/parse.ts";
-import { countMarks, findMarks } from "../../../core/src/cloze/keywords.ts";
+import { countHoles, findHoles, toPlainText } from "../../../core/src/cloze/parse.ts";
+import { countHides, countMarks, findHides, findMarks, stripHiddenMarks } from "../../../core/src/cloze/keywords.ts";
 import {
   alertDialog,
   askText,
@@ -38,23 +39,15 @@ import {
   panelDialog,
 } from "../ui/dialogs.ts";
 import { dropIndexForFilteredRow } from "./dragOrder.ts";
+import { isPhone, phoneMedia } from "../ui/media.ts";
+import { pushLayer, removeLayer } from "../ui/layerStack.ts";
+import { appendClozeText, appendMarkText } from "./cardMarkup.ts";
+import { KwGeometryEpoch, KwLayer, insetPx, measureThenApply, staleAreas } from "./kwHighlight.ts";
+import { ListenerBag } from "../util/listeners.ts";
+import { subjectsSig } from "./subjectsSig.ts";
 
-const PHONE_MEDIA = "(max-width: 760px)";
-
-/**
- * 全局共用一个 MediaQueryList：matchMedia 每次调用都要解析一遍查询串，
- * 而 isPhone() 现在在打字路径上（sync 早退）每键都会问一次，别再重复解析。
- * 顺带让它一直有引用，断点 change 监听也就不会被回收。
- */
-let phoneQuery: MediaQueryList | null = null;
-function phoneMedia(): MediaQueryList {
-  phoneQuery ??= window.matchMedia(PHONE_MEDIA);
-  return phoneQuery;
-}
-
-function isPhone(): boolean {
-  return phoneMedia().matches;
-}
+/** 翻页里字号系数 --fit 的下限：再小就认不清字了，放不下的那部分留给卡内滚动 */
+const FEED_FIT_MIN = 0.65;
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
@@ -62,8 +55,8 @@ function escapeHtml(text: string): string {
 
 /** 多选行上的一行预览：扒掉（）【】标记、压成一行，太长留给 CSS 截断 */
 function plainPreview(text: string): string {
-  return toPlainText(text)
-    .replace(/[【】]/g, "")
+  return stripHiddenMarks(toPlainText(text))
+    .replace(/[【】〖〗]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -71,14 +64,15 @@ function plainPreview(text: string): string {
 /**
  * 编辑器里要显示的正文：合法【关键词】的括号藏起来，只留高亮文字。
  * 存储格式不动，仍是【】；这里只改显示。
+ * 先扫【关键词】（在原文上扫，下标对得上原文），再把切出来的普通段交给 hideMarkup。
  */
 function keywordMarkup(value: string): string {
   const marks = findMarks(value);
-  if (marks.length === 0) return escapeHtml(value);
+  if (marks.length === 0) return hideMarkup(value);
   let html = "";
   let at = 0;
   for (const mark of marks) {
-    html += escapeHtml(value.slice(at, mark.start));
+    html += hideMarkup(value.slice(at, mark.start));
     // 括号只做隐形占位（visibility:hidden 仍占字宽），否则折行位置会和
     // 真正带【】排版的 textarea 对不上，光标就会错位
     html +=
@@ -86,26 +80,47 @@ function keywordMarkup(value: string): string {
       `${escapeHtml(mark.text)}<span class="mm-kw-bracket">】</span></span>`;
     at = mark.end;
   }
-  html += escapeHtml(value.slice(at));
+  html += hideMarkup(value.slice(at));
   // 末尾换行会被 pre-wrap 吃掉，补一个零宽字符保住最后一行的高度
   if (value.endsWith("\n")) html += "\u200b";
   return html;
 }
 
-/** textarea 里第 index 个字符在屏幕上的位置（用同款样式量的隐藏镜像） */
+/** 纯文本段里把合法〖隐藏〗包成高亮（括号隐形占位），其余按原样转义 */
+function hideMarkup(text: string): string {
+  const hides = findHides(text);
+  if (hides.length === 0) return escapeHtml(text);
+  let html = "";
+  let at = 0;
+  for (const h of hides) {
+    html += escapeHtml(text.slice(at, h.start));
+    html +=
+      `<span class="mm-kw-edit hide"><span class="mm-kw-bracket">〖</span>` +
+      `${escapeHtml(h.text)}<span class="mm-kw-bracket">〗</span></span>`;
+    at = h.end;
+  }
+  html += escapeHtml(text.slice(at));
+  return html;
+}
+
+/** textarea 里第 index 个字符在屏幕上的位置（用同款样式量的隐藏镜像，复用同一个节点） */
+let caretMirror: HTMLDivElement | null = null;
 function caretPoint(
   ta: HTMLTextAreaElement,
   index: number,
 ): { left: number; top: number; height: number } {
   const cs = getComputedStyle(ta);
-  const mirror = document.createElement("div");
+  if (!caretMirror) {
+    caretMirror = document.createElement("div");
+    caretMirror.style.position = "fixed";
+    caretMirror.style.left = "0";
+    caretMirror.style.top = "0";
+    caretMirror.style.visibility = "hidden";
+    caretMirror.style.pointerEvents = "none";
+    caretMirror.style.boxSizing = "border-box";
+  }
+  const mirror = caretMirror;
   const s = mirror.style;
-  s.position = "fixed";
-  s.left = "0";
-  s.top = "0";
-  s.visibility = "hidden";
-  s.pointerEvents = "none";
-  s.boxSizing = "border-box";
   // clientWidth 已经扣掉边框和滚动条：镜像按它排版，折行位置才和 textarea 一模一样
   s.width = `${ta.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
   for (const prop of [
@@ -135,15 +150,15 @@ function caretPoint(
   ]) {
     s.setProperty(prop, cs.getPropertyValue(prop));
   }
-  mirror.textContent = ta.value.slice(0, index);
+  mirror.replaceChildren(document.createTextNode(ta.value.slice(0, index)));
   const marker = document.createElement("span");
   marker.textContent = ta.value.slice(index, index + 1) || "\u200b";
   mirror.append(marker);
-  document.body.append(mirror);
+  if (!mirror.isConnected) document.body.append(mirror);
   const box = marker.getBoundingClientRect();
   const taBox = ta.getBoundingClientRect();
   const height = parseFloat(cs.lineHeight) || box.height;
-  mirror.remove();
+  mirror.replaceChildren();
   return {
     left: taBox.left + box.left - ta.scrollLeft,
     top: taBox.top + box.top - ta.scrollTop,
@@ -164,7 +179,14 @@ export interface NoteViewCallbacks {
   /** 造卡台上点「卡库」：去看这个科目存好的卡 */
   onOpenCards?: () => void;
   /** 造卡台存一张：subjectId 是「按下保存那一刻」的科目，动画这 200ms 里换了科也不会串到别科 */
-  onSaveCard?: (question: string, answer: string, type: CardType, subjectId: string) => void;
+  /** 存一张：subjectId / chapterId 都是「按下保存那一刻」的，动画期间换科换章不串 */
+  onSaveCard?: (
+    question: string,
+    answer: string,
+    type: CardType,
+    subjectId: string,
+    chapterId: string,
+  ) => void;
   /** 快捷输入条回车：main 用 cardFromText 成卡；正看着某一章时 chapterId 非空，新卡直接归进去 */
   onQuickAdd?: (text: string, chapterId?: string | null) => void;
   /** ＋问答卡 / ＋挖空卡；同上，章节视图里建的卡直接归进这一章 */
@@ -199,8 +221,20 @@ export interface NoteViewCallbacks {
   onDeleteChapter?: (chapterId: string, subjectId: string) => void;
   /** chapterId = null 表示移出章节 */
   onAssignChapter?: (cardIds: string[], chapterId: string | null, subjectId: string) => void;
+  /**
+   * 跨科目复制 / 转移卡片；返回真正处理了几张。
+   * mode = copy 源库保留（目标里是独立副本），move 从源库移除。
+   */
+  onTransferCards?: (
+    cardIds: string[],
+    targetSubjectId: string,
+    mode: "copy" | "move",
+    subjectId: string,
+  ) => number;
   /** 粘贴导入；正看着某一章时 chapterId 非空，导进来的卡直接归进这一章 */
   onImport?: (chapterId?: string | null) => void;
+  /** 换造卡台 / 卡库当前选中的章（null = 还没选）；新卡一律落这一章 */
+  onSelectDeckChapter?: (chapterId: string | null) => void;
 }
 
 export interface NoteViewOptions {
@@ -211,6 +245,8 @@ export interface NoteViewOptions {
 export interface NotesViewFlags {
   /** 手机上是否停在造卡台（桌面无意义，侧栏常开） */
   home: boolean;
+  /** 造卡台当前选中的章（卡本的章 id）；没选 / 指向已删的章 → null */
+  noteChapter?: string | null;
 }
 
 interface PendingEdit {
@@ -227,8 +263,12 @@ interface KeywordArea {
   field: "question" | "answer";
   refresh: () => void;
   sync: () => void;
-  /** 只重算滚动条让位（resize / 刚插进文档时用，不重建高亮内容） */
-  syncGeometry: () => void;
+  /** 量一次让位宽度（纯读）：显示层右边该让出多少 px */
+  measureInset: () => number;
+  /** 把量到的让位宽度写回显示层（纯写，值没变就不动 DOM） */
+  applyInset: (px: number) => void;
+  /** 上次量的布局代号：跟当前代号对不上，这一张的缓存就过期了 */
+  geoStamp: number;
 }
 
 interface StudySession {
@@ -241,6 +281,8 @@ interface StudySession {
   kwHidden: boolean;
   /** 遮住状态下被单独点开的关键词 */
   kwRevealed: Set<string>;
+  /** 遮住状态下被单独点开的隐藏段（〖〗） */
+  hideRevealed: Set<string>;
   starOnly: boolean;
   shuffle: boolean;
   /** 背哪一章；null = 整库（开始背诵那一刻定下，中途不变） */
@@ -274,6 +316,10 @@ export class NoteView {
   #cb: NoteViewCallbacks;
   #subjects: Subject[] = [];
   #currentSid: string | null = null;
+  /** 造卡台当前选中的章（main 从 ViewState.noteChapter 喂进来）；无效 → 见 #deckChapterId() */
+  #deckChapter: string | null = null;
+  /** 造卡台顶部的章选择 chip */
+  #deckChapterChip: HTMLButtonElement;
   #home = false;
   #content: HTMLElement;
   // 造卡台
@@ -282,9 +328,13 @@ export class NoteView {
   #deckStage: HTMLElement;
   #deckCardHost: HTMLElement;
   #deckSaveBtn: HTMLButtonElement;
+  /** 造卡台底部「⇪ 导入」：没选章时禁用（导入的卡也得有章可落） */
+  #deckImportBtn: HTMLButtonElement;
   #deckFoot: HTMLElement;
   #deckMode: CardType = "basic";
   #deckBusy = false;
+  /** 存卡飞出的定时器；换科 / 离开时要能取消，别让旧卡晚 200ms 落进新页面 */
+  #deckTimer: number | null = null;
   /** 刚存完一张：下次重渲染给新卡 .enter 入场动画，且不带旧草稿 */
   #deckSaved = false;
   #deckKey: string | null = null;
@@ -294,14 +344,51 @@ export class NoteView {
   #sheetCount: HTMLElement;
   /** 弹层没开着时列表不建，数据变了就把这里置真，开弹层那一下再补（见 #renderSubjects） */
   #sheetStale = true;
+  /** 弹层那一串 DOM 的指纹：看得见的内容没变就别重画（见 #renderSubjectsIfChanged） */
+  #subjectsSig = "";
+  /** 打开弹层前的焦点元素：关掉后把焦点还回去，键盘用户不至于掉到 body */
+  #sheetOpener: HTMLElement | null = null;
+  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
+  #sheetLayerId: number | null = null;
+  #sheetCloseBtn: HTMLButtonElement | null = null;
   #titleEl: HTMLElement | null = null;
   #metaEl: HTMLElement | null = null;
-  #structureKey: string | null = null;
+  /** 上一次画出来的结构快照：章（id+名）与卡（id+类型+归属章），用来判断要不要重建列表 */
+  #structChapters: Array<{ id: string; name: string }> = [];
+  #structCards: Array<{ id: string; type: string; chapterId: string }> = [];
+  #structEmpty = false;
+  #structValid = false;
   #study: StudySession | null = null;
   #pending = new Map<string, PendingEdit>();
+  /** 上一次已经同步进输入框的文本：只有变过的卡才去查 DOM */
+  #syncedFields = new Map<string, { question: string; answer: string }>();
   #kwAreas = new WeakMap<HTMLTextAreaElement, KeywordArea>();
   #kwSyncFrame = 0;
-  #markFloat: HTMLButtonElement;
+  /** 几何合批的合帧句柄：待量的那些排进来，下一帧统一量一次 */
+  #kwGeoFrame = 0;
+  /** 整屏重扫的合帧句柄（卡库重画 / 窗口尺寸变了）：跟合批分开，两边各排各的 */
+  #kwScanFrame = 0;
+  /** 待量的那些：textarea → 它那一张（同一批里只量一次） */
+  #kwGeoPending = new Map<HTMLTextAreaElement, KeywordArea>();
+  /** 布局代号：换主题/字号/字体/尺寸/筛选都让它 +1，几何缓存一律作废 */
+  #kwGeoEpoch = new KwGeometryEpoch();
+  /** 主题 / 字号变化的观察者：根元素属性一变就让几何缓存作废 */
+  #kwThemeRO: MutationObserver | null = null;
+  /** 面板宽度变化的观察者：导轨收放 / 面板拖宽这类「窗口没变、里面变了」的布局改动 */
+  #kwSizeRO: ResizeObserver | null = null;
+  /** 上一次量到的面板宽度：只有宽度真的变了才让几何缓存作废 */
+  #kwPaneWidth = -1;
+  /** 选区旁浮出的一组按钮：标成关键词【】 / 标成隐藏〖〗 */
+  #markFloat: HTMLDivElement;
+  /**
+   * 常驻监听的登记簿（window / document / 面板上的那些）
+   *
+   * 卡上的按钮、行上的监听不用记：元素被重画换掉时监听跟着元素一起没。
+   * 挂在 window / document 上的不一样 —— 元素走了监听还在，不摘就是永久泄漏。
+   */
+  #listeners = new ListenerBag();
+  /** 拆过一次就不再拆（dispose 允许重复调用） */
+  #disposed = false;
   #markCtx: KeywordArea | null = null;
   #cardDrag: CardDrag | null = null;
   #quickInput: HTMLInputElement | null = null;
@@ -319,6 +406,26 @@ export class NoteView {
   #pickCountEl: HTMLElement | null = null;
   #pickCreateBtn: HTMLButtonElement | null = null;
   #pickAssignBtn: HTMLButtonElement | null = null;
+  #pickTransferBtn: HTMLButtonElement | null = null;
+
+  // 手机端卡库的「一屏一张」翻页：独立于背诵 #study，只在 ≤760px 的卡库里生效
+  #feedIndex = 0;
+  #feedHost: HTMLElement | null = null;
+  #feedScroller: HTMLElement | null = null;
+  #feedIds: string[] = [];
+  #feedScrollRaf = 0;
+  // 进度条那条线（短视频那一条）：--feed-p = 当前第几张 / 共几张
+  #feedProgressEl: HTMLElement | null = null;
+  // 翻页里被点开「编辑」的卡：默认只读，点了才换成编辑行
+  #feedEditing = new Set<string>();
+  // 翻页区最底下那条「怎么翻」的说明：只在第一张出现，翻过一次就收
+  #feedHintEl: HTMLElement | null = null;
+  #feedHintDone = false;
+  // 整张卡要塞进一屏：量容器、定字号的节奏由这两个管
+  #feedRO: ResizeObserver | null = null;
+  #feedFitRaf = 0;
+  // 页头那颗放大镜：搜索框默认收起，点一下才露出来
+  #feedSearchOpen = false;
 
   constructor(opts: NoteViewOptions) {
     this.#cb = opts.callbacks ?? {};
@@ -340,11 +447,21 @@ export class NoteView {
     this.#deckChip.title = "换科目 / 新建科目";
     this.#deckChip.addEventListener("click", () => this.#openSubjectSheet());
 
+    this.#deckChapterChip = document.createElement("button");
+    this.#deckChapterChip.type = "button";
+    this.#deckChapterChip.className = "mm-deck-chip mm-deck-chapter";
+    this.#deckChapterChip.title = "选择要造卡的章节";
+    this.#deckChapterChip.addEventListener("click", () => void this.#openDeckChapterPicker());
+
     this.#deckLib = document.createElement("button");
     this.#deckLib.type = "button";
     this.#deckLib.className = "mm-deck-lib";
     this.#deckLib.title = "看这个科目的卡库";
     this.#deckLib.addEventListener("click", () => this.#cb.onOpenCards?.());
+
+    const deckTopRow2 = document.createElement("div");
+    deckTopRow2.className = "mm-deck-top mm-deck-top-row2";
+    deckTopRow2.append(this.#deckChapterChip);
 
     deckTop.append(this.#deckChip, this.#deckLib);
 
@@ -375,8 +492,15 @@ export class NoteView {
     deckImport.title = "把讲义原文粘贴切成卡片";
     deckImport.addEventListener("click", () => {
       this.flush();
-      this.#cb.onImport?.();
+      // 造卡台的导入也归当前选中的章；没选章 → 不导（弹窗层还会再兜一次）
+      const chapterId = this.#deckChapterId();
+      if (!chapterId) {
+        void alertDialog("先选一个章节（点上方「章节」chip），再导入。", "还没有选章节");
+        return;
+      }
+      this.#cb.onImport?.(chapterId);
     });
+    this.#deckImportBtn = deckImport;
 
     this.#deckSaveBtn = document.createElement("button");
     this.#deckSaveBtn.type = "button";
@@ -387,7 +511,7 @@ export class NoteView {
 
     this.#deckFoot.append(deckImport, this.#deckSaveBtn);
 
-    deck.append(deckTop, this.#deckStage, this.#deckFoot);
+    deck.append(deckTop, deckTopRow2, this.#deckStage, this.#deckFoot);
 
     // ── 科目弹层（造卡台顶部芯片唤起）──
     this.#sheetWrap = document.createElement("div");
@@ -421,6 +545,7 @@ export class NoteView {
     sheetClose.textContent = "✕";
     sheetClose.setAttribute("aria-label", "关闭科目列表");
     sheetClose.addEventListener("click", () => this.#closeSubjectSheet());
+    this.#sheetCloseBtn = sheetClose;
 
     const sheetCreate = document.createElement("button");
     sheetCreate.type = "button";
@@ -454,24 +579,34 @@ export class NoteView {
     opts.root.append(this.pane);
 
     // 背诵快捷键：只在背诵模式生效；输入框/下拉里不抢键
-    window.addEventListener("keydown", (e) => this.#onKeyDown(e));
-    window.addEventListener("beforeunload", () => this.flush());
+    this.#listeners.listen(window, "keydown", (e) => this.#onKeyDown(e));
+    this.#listeners.listen(window, "beforeunload", () => this.flush());
 
-    // ── 选区旁浮出的「标记」按钮 ──
-    this.#markFloat = document.createElement("button");
-    this.#markFloat.type = "button";
-    this.#markFloat.className = "mm-btn primary mm-btn-sm mm-kw-float";
-    this.#markFloat.textContent = "标记";
-    this.#markFloat.title = "把选中的文字标成关键词（存成【】）";
-    // 别让按钮抢走 textarea 的选区
+    // ── 选区旁浮出的一组「标记」按钮：关键词【】 / 隐藏〖〗 ──
+    this.#markFloat = document.createElement("div");
+    this.#markFloat.className = "mm-kw-float";
+    const kwBtn = document.createElement("button");
+    kwBtn.type = "button";
+    kwBtn.className = "mm-btn primary mm-btn-sm";
+    kwBtn.textContent = "标记";
+    kwBtn.title = "把选中的文字标成关键词（存成【】）";
+    kwBtn.addEventListener("click", () => this.#markSelection("kw"));
+    const hideBtn = document.createElement("button");
+    hideBtn.type = "button";
+    hideBtn.className = "mm-btn mm-btn-sm";
+    hideBtn.textContent = "隐藏";
+    hideBtn.title = "把选中的文字标成隐藏段（存成〖〗），背的时候遮住、点一下才揭晓";
+    hideBtn.addEventListener("click", () => this.#markSelection("hide"));
+    // 别让按钮抢走 textarea 的选区（整组一起拦）
     this.#markFloat.addEventListener("mousedown", (e) => e.preventDefault());
-    this.#markFloat.addEventListener("click", () => this.#markSelection());
+    this.#markFloat.append(kwBtn, hideBtn);
     document.body.append(this.#markFloat);
 
     // 鼠标拖选常常在 textarea 外松手，所以监听放在 document 上
-    document.addEventListener("mouseup", () => this.#syncMarkFloat());
-    window.addEventListener("keyup", () => this.#syncMarkFloat());
-    document.addEventListener(
+    this.#listeners.listen(document, "mouseup", () => this.#syncMarkFloat());
+    this.#listeners.listen(window, "keyup", () => this.#syncMarkFloat());
+    this.#listeners.listen(
+      document,
       "scroll",
       () => {
         if (!this.#markCtx) return;
@@ -479,20 +614,52 @@ export class NoteView {
       },
       true,
     );
-    window.addEventListener("blur", () => this.#hideMarkFloat());
-    window.addEventListener("resize", () => {
+    this.#listeners.listen(window, "blur", () => this.#hideMarkFloat());
+    this.#listeners.listen(window, "resize", () => {
       this.#hideMarkFloat();
-      // 宽度一变，滚动条出现与否会变，显示层要让出同样的宽度
+      // 宽度一变，滚动条出现与否会变，显示层要让出同样的宽度：几何缓存一律作废
+      this.#kwGeoEpoch.invalidate();
       if (this.#kwSyncFrame) cancelAnimationFrame(this.#kwSyncFrame);
       this.#kwSyncFrame = requestAnimationFrame(() => {
         this.#kwSyncFrame = 0;
         this.#syncKeywordGeometry();
       });
     });
+    // 主题 / 字号一换，框的折行和纵向滚动条出没都可能变，几何缓存必须作废：
+    // 根元素上挂着 data-theme（主题）、data-font（字号），字号还写在 --fs-k 里
+    if (typeof MutationObserver === "function") {
+      this.#kwThemeRO = new MutationObserver(() => this.#invalidateKeywordGeometry());
+      this.#kwThemeRO.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme", "data-font", "style"],
+      });
+    }
+    // 字体加载完折行会变（让位宽度跟着变），同样得作废
+    if (document.fonts) {
+      this.#listeners.listen(document.fonts, "loadingdone", () => this.#invalidateKeywordGeometry());
+    }
+    // 面板宽度一变（导轨收放、面板拖宽、页面缩放），框里的折行和纵向滚动条出没都可能变：
+    // 这种「窗口没变、里面变了」的改动不会触发 resize 事件，靠 ResizeObserver 盯宽度。
+    // 只认宽度：高度变（卡片增减）不影响让位宽度，不必重量。
+    if (typeof ResizeObserver === "function") {
+      this.#kwSizeRO = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const w = entry.contentRect.width;
+          if (w === this.#kwPaneWidth) continue;
+          this.#kwPaneWidth = w;
+          this.#invalidateKeywordGeometry();
+        }
+      });
+      this.#kwSizeRO.observe(this.pane);
+    }
     // 跨断点回桌面要补算：手机端 sync() 早退（镜像层被 CSS 藏了），层里可能还是
     // 切到手机之前那份旧正文；一旦回到桌面，那层就是用户唯一能看见的字，
     // 不重算就会「高亮层是旧字、textarea 是新字」错位。切到手机则什么都不用做。
-    phoneMedia().addEventListener("change", (e) => {
+    this.#listeners.listen(phoneMedia(), "change", (e) => {
+      // 跨断点：翻页容器 / 长列表谁上场归 .feeding 说了算。
+      // 只有「卡库真的画在屏上」才算：造卡台在手机上也会在后台重画卡库，
+      // 那时候整屏给的是造卡台，不能把底栏收掉
+      this.pane.classList.toggle("feeding", e.matches && !this.#home && this.#libList !== null);
       if (e.matches) return;
       for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
         this.#kwAreas.get(ta)?.sync();
@@ -514,16 +681,67 @@ export class NoteView {
       if (!this.pane.contains(el)) return;
       el.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
-    this.pane.addEventListener("focusin", (e) => {
+    this.#listeners.listen(this.pane, "focusin", (e) => {
       if (!isPhone()) return;
-      if (!(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) return;
+      const target = e.target;
+      if (!(target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement)) return;
       // 键盘要过一两帧才把布局压下去，等压完再滚；之后 visualViewport 的 resize 再兜一次
-      requestAnimationFrame(() => requestAnimationFrame(reveal));
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (document.activeElement === target) reveal();
+        }),
+      );
     });
-    window.visualViewport?.addEventListener("resize", reveal);
+    if (window.visualViewport) this.#listeners.listen(window.visualViewport, "resize", reveal);
   }
 
   // ─────────────────────────── 公开 API ───────────────────────────
+
+  /**
+   * 拆掉常驻监听与观察器（视图不再用的时候叫一次）
+   *
+   * 视图平时是「一个会话一个」，页面还在就不必拆；但真拆的时候必须干净：
+   *   - window / document 上的监听摘不掉 = 页面活多久就泄漏多久；
+   *   - MutationObserver / ResizeObserver 不 disconnect = 它们一直盯着，早没人管了还在回调；
+   *   - 标记浮层挂在 document.body 上（不在面板里），不摘就留在页面上；
+   *   - 在飞的帧不取消 = 回调里摸的是已经拆掉的视图。
+   *
+   * ★ 幂等：重复调用只生效一次（第二次是空动作）。
+   */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+
+    this.#listeners.dispose();
+    this.#kwThemeRO?.disconnect();
+    this.#kwThemeRO = null;
+    this.#kwSizeRO?.disconnect();
+    this.#kwSizeRO = null;
+    this.#feedRO?.disconnect();
+    this.#feedRO = null;
+
+    // 标记浮层挂在 body 上（浮在输入框旁边），面板被拆了它也得跟着走
+    this.#markFloat.remove();
+
+    if (this.#deckTimer !== null) {
+      window.clearTimeout(this.#deckTimer);
+      this.#deckTimer = null;
+    }
+    if (this.#libTimer !== null) {
+      window.clearTimeout(this.#libTimer);
+      this.#libTimer = null;
+    }
+    for (const id of [this.#kwSyncFrame, this.#kwGeoFrame, this.#kwScanFrame]) {
+      if (id) cancelAnimationFrame(id);
+    }
+    this.#kwSyncFrame = 0;
+    this.#kwGeoFrame = 0;
+    this.#kwScanFrame = 0;
+
+    // 拖到一半拆掉：手柄状态也得清，否则下次进来还攥着上一张卡
+    this.#abortDrag();
+    this.#markCtx = null;
+  }
 
   /** 主应用每次数据变化都会调这个 */
   setSubjects(subjects: Subject[], currentSubjectId: string | null, flags: NotesViewFlags): void {
@@ -535,9 +753,14 @@ export class NoteView {
     if (changed) {
       this.#flushAll();
       this.#study = null;
-      // 哨兵必须是 null 而不是空库指纹 "#"：两边相等会跳过重绘，
+      if (this.#deckTimer !== null) window.clearTimeout(this.#deckTimer);
+      this.#deckTimer = null;
+      this.#deckBusy = false;
+      this.#deckSaved = false;
+      this.#deckStage.classList.remove("saving");
+      // 哨兵必须是「无效」而不是空库快照：两边相等会跳过重绘，
       // 屏上留下上一科的卡，打字全丢进不存在的卡 id 里
-      this.#structureKey = null;
+      this.#structValid = false;
       // 筛选是「这一科里」的事：换科还留着旧关键词，手机上又只有一个被 CSS 藏掉的
       // 清筛按钮，看起来就像卡库被清空了
       if (this.#libTimer !== null) clearTimeout(this.#libTimer);
@@ -546,11 +769,16 @@ export class NoteView {
       this.#libChapter = null;
       this.#selecting = false;
       this.#selected.clear();
+      this.#syncedFields.clear();
+      // 翻页也从头开始：上一科翻到第 40 张，换了科还停在第 40 张只会是一片空白
+      this.#feedIndex = 0;
+      this.#feedIds = [];
+      this.#feedEditing.clear();
     }
 
     if (flags.home !== this.#home) {
       this.#home = flags.home;
-      this.#structureKey = null;
+      this.#structValid = false;
       resetScroll = true;
       // 回造卡台就收掉多选：再回来时不该还挂着一排勾
       if (this.#home) {
@@ -562,11 +790,13 @@ export class NoteView {
 
     this.#subjects = subjects;
     this.#currentSid = currentSubjectId;
-    this.#renderSubjects();
+    // 选中的章由 main 喂进来；指向别科 / 已删的章 → 视为没选（见 #deckChapterId）
+    this.#deckChapter = flags.noteChapter ?? null;
+    this.#renderSubjectsIfChanged();
     this.#syncDeckHead();
 
-    // 造卡台只在「科目或卡数」变了时重建；平时重绘不动它，草稿才留得住
-    const deckKey = `${currentSubjectId ?? ""}:${this.#notebook()?.cards.length ?? 0}`;
+    // 造卡台只在「科目 / 卡数 / 当前章」变了时重建；平时重绘不动它，草稿才留得住
+    const deckKey = `${currentSubjectId ?? ""}:${this.#notebook()?.cards.length ?? 0}:${this.#deckChapterId() ?? ""}`;
     if (deckKey !== this.#deckKey) {
       this.#deckKey = deckKey;
       this.#renderDeck();
@@ -576,14 +806,14 @@ export class NoteView {
     // 章被删了（本页删的、撤销的、别处改的）：筛选落空就当「全部」，别让列表看着像整库空了
     if (book && this.#libChapter && !chaptersOf(book).some((ch) => ch.id === this.#libChapter)) {
       this.#libChapter = null;
-      this.#structureKey = null;
+      this.#structValid = false;
     }
 
-    const key = book ? this.#signature(book) : "empty";
+    const sameStructure = this.#structureMatches(book);
     // 背诵中不要被文本 / 星标保存打断；但结构真的变了（撤销删卡、建章、导入）要跟上
-    if (!changed && this.#study && book && key === this.#structureKey) return;
+    if (!changed && this.#study && book && sameStructure) return;
 
-    if (key !== this.#structureKey) {
+    if (!sameStructure) {
       this.#renderContent(resetScroll);
     } else {
       this.#updateHead();
@@ -601,6 +831,51 @@ export class NoteView {
   activeChapterId(): string | null {
     const book = this.#notebook();
     return book ? this.#activeChapter(book)?.id ?? null : null;
+  }
+
+  /** 当前科里这个章节还在不在（章节可能是别处删了，跳转前先用它兜底） */
+  hasChapter(chapterId: string): boolean {
+    const book = this.#notebook();
+    return Boolean(book && chaptersOf(book).some((ch) => ch.id === chapterId));
+  }
+
+  /**
+   * 全局搜索跳转落到卡库：清掉页内搜索与章节筛选，重建列表，
+   * 再把那一行滚进视野、闪一下边框。
+   *
+   * 调用方要先切好科目、等 setSubjects 跑完（本方法只在当前科上生效），
+   * 并保证卡库页可见（桌面由 CSS 常显，手机要 notesView = "book"）。
+   */
+  locateCard(cardId: string): boolean {
+    const book = this.#notebook();
+    if (!book || !book.cards.some((card) => card.id === cardId)) return false;
+    this.flush();
+    this.#libQuery = "";
+    if (this.#libInput) this.#libInput.value = "";
+    this.#libChapter = null;
+    this.#renderContent(true);
+    // 手机卡库：屏上真正在翻的是 .mm-lib-feed 那一层，它的行才是「看得见的那张」
+    const feeding = this.pane.classList.contains("feeding");
+    const searchRoot = feeding && this.#feedScroller ? this.#feedScroller : this.#libList;
+    const row = [...searchRoot?.querySelectorAll<HTMLElement>(".mm-note-card[data-card-id]") ?? []].find(
+      (el) => el.dataset.cardId === cardId,
+    );
+    if (!row) return false;
+    const reveal = (): void => {
+      row.scrollIntoView({ block: "center", inline: "nearest" });
+    };
+    requestAnimationFrame(reveal);
+    // 卡库刚整块重建，字号 / 镜像层可能晚一帧才量好布局：再兜一帧
+    requestAnimationFrame(() => requestAnimationFrame(reveal));
+    row.classList.add("flash");
+    row.addEventListener(
+      "animationend",
+      () => {
+        row.classList.remove("flash");
+      },
+      { once: true },
+    );
+    return true;
   }
 
   // ─────────────────────────── 数据定位 ───────────────────────────
@@ -627,15 +902,47 @@ export class NoteView {
    * 星标不进这里：它为一张钮拆掉整个列表不值得（滚动位置、光标全丢），
    * 点星时自己改按钮，页头统计走 #updateHead()。
    * 章节名和卡上的归属要进：芯片、分组和按章背诵都靠它们。
+   *
+   * 逐项比、遇到不同就停，不拼整串：打字时每 220ms 都会走一趟，
+   * 几百张卡拼字符串的分配比比较本身贵得多。
    */
-  #signature(note: Note): string {
-    const chapters = chaptersOf(note)
-      .map((ch) => `${ch.id}:${ch.name}`)
-      .join(",");
-    const cards = note.cards
-      .map((card) => `${card.id}:${cardType(card)}:${card.chapterId ?? ""}`)
-      .join("|");
-    return `${chapters}#${cards}`;
+  #structureMatches(note: Note | null): boolean {
+    if (!this.#structValid) return false;
+    if (!note) return this.#structEmpty;
+    if (this.#structEmpty) return false;
+    const chapters = chaptersOf(note);
+    if (chapters.length !== this.#structChapters.length) return false;
+    for (let i = 0; i < chapters.length; i += 1) {
+      const ch = chapters[i]!;
+      const prev = this.#structChapters[i]!;
+      if (ch.id !== prev.id || ch.name !== prev.name) return false;
+    }
+    const cards = note.cards;
+    if (cards.length !== this.#structCards.length) return false;
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i]!;
+      const prev = this.#structCards[i]!;
+      if (card.id !== prev.id || cardType(card) !== prev.type || (card.chapterId ?? "") !== prev.chapterId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  #rememberStructure(note: Note | null): void {
+    this.#structValid = true;
+    this.#structEmpty = note === null;
+    if (!note) {
+      this.#structChapters = [];
+      this.#structCards = [];
+      return;
+    }
+    this.#structChapters = chaptersOf(note).map((ch) => ({ id: ch.id, name: ch.name }));
+    this.#structCards = note.cards.map((card) => ({
+      id: card.id,
+      type: cardType(card),
+      chapterId: card.chapterId ?? "",
+    }));
   }
 
   #metaText(note: Note): string {
@@ -662,6 +969,95 @@ export class NoteView {
     return bits.join(" · ");
   }
 
+  /** 造卡台有效当前章：存在且在本科的章列表里才算，否则 null（= 还没选） */
+  #deckChapterId(): string | null {
+    const book = this.#notebook();
+    if (!book || !this.#deckChapter) return null;
+    return chaptersOf(book).some((ch) => ch.id === this.#deckChapter) ? this.#deckChapter : null;
+  }
+
+  /** 造卡台顶部章 chip 的文字与显隐 */
+  #syncDeckChapterChip(): void {
+    const subject = this.#currentSubject();
+    const book = this.#notebook();
+    const chapters = book ? chaptersOf(book) : [];
+    const chapterId = this.#deckChapterId();
+    const chapter = chapterId ? chapters.find((ch) => ch.id === chapterId) : null;
+    this.#deckChapterChip.style.display = subject ? "" : "none";
+    if (!subject) return;
+    if (chapter) {
+      const count = book ? cardsInChapter(book, chapter.id).length : 0;
+      this.#deckChapterChip.textContent = `${chapter.name} · ${count} ▾`;
+      this.#deckChapterChip.title = `新卡落进「${chapter.name}」，点这里换章节`;
+    } else if (chapters.length === 0) {
+      this.#deckChapterChip.textContent = "＋ 建第一个章";
+      this.#deckChapterChip.title = "还没有章节，先建一个才能造卡";
+    } else {
+      this.#deckChapterChip.textContent = "选章节 ▾";
+      this.#deckChapterChip.title = "先选一个章节，再开始造卡";
+    }
+  }
+
+  /** 打开章节选择弹层：列各章 + 「＋ 新建章节…」；选中后通知 main 写视图态 */
+  async #openDeckChapterPicker(): Promise<void> {
+    const subject = this.#currentSubject();
+    const book = this.#notebook();
+    if (!subject) return;
+    this.flush();
+    const chapters = book ? chaptersOf(book) : [];
+    const current = this.#deckChapterId();
+
+    if (chapters.length === 0) {
+      await this.#createChapterFlow();
+      return;
+    }
+
+    const body = document.createElement("div");
+    body.className = "mm-chapter-target";
+    const group = `mm-deck-chapter-${Math.random().toString(36).slice(2, 8)}`;
+    for (const ch of chapters) {
+      const count = book ? cardsInChapter(book, ch.id).length : 0;
+      const row = document.createElement("label");
+      row.className = "mm-chapter-target-row";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = group;
+      radio.value = ch.id;
+      radio.checked = ch.id === current;
+      const text = document.createElement("span");
+      text.className = "mm-transfer-mode-label";
+      text.textContent = `${ch.name} · ${count} 张`;
+      row.append(radio, text);
+      body.append(row);
+    }
+
+    const ok = await panelDialog({
+      title: "选择造卡的章节",
+      body,
+      okText: "确定",
+      focus: "cancel",
+    });
+    if (!ok) return;
+    const checked = body.querySelector<HTMLInputElement>(`input[name="${group}"]:checked`);
+    if (!checked) return;
+    this.#cb.onSelectDeckChapter?.(checked.value);
+  }
+
+  /** 「＋ 新建章节…」：问名字 → 建空章 → 选中它 */
+  async #createChapterFlow(): Promise<void> {
+    const sid = this.#currentSid;
+    if (!sid) return;
+    const name = await askText({
+      title: "新建章节",
+      placeholder: "例如：第九章 习概导论",
+      okText: "创建",
+    });
+    if (!name?.trim()) return;
+    const id = this.#cb.onCreateChapter?.(name.trim(), [], sid);
+    if (!id) return;
+    this.#cb.onSelectDeckChapter?.(id);
+  }
+
   // ─────────────────────────── 造卡台 ───────────────────────────
 
   #syncDeckHead(): void {
@@ -671,11 +1067,14 @@ export class NoteView {
     this.#deckLib.textContent = `卡库 · ${book ? book.cards.length : 0}`;
     this.#deckLib.style.display = subject ? "" : "none";
     this.#sheetCount.textContent = String(this.#subjects.length);
+    this.#syncDeckChapterChip();
   }
 
   /** 重建造卡台上的当前卡。草稿（没存过的字）会原样带回新卡里 */
   #renderDeck(): void {
     const host = this.#deckCardHost;
+    if (this.#deckTimer !== null) window.clearTimeout(this.#deckTimer);
+    this.#deckTimer = null;
     this.#deckStage.classList.remove("saving");
     this.#deckBusy = false;
 
@@ -704,6 +1103,51 @@ export class NoteView {
     }
 
     this.#deckFoot.style.display = "";
+
+    // 必须先选章才能造卡：没选且本科还没章 → 引导建第一个章；有章没选 → 引导选章
+    const deckChapter = this.#deckChapterId();
+    if (!deckChapter) {
+      // 可能正等着存卡动画收尾：把这次清理掉，草稿照旧带走
+      if (this.#deckTimer !== null) window.clearTimeout(this.#deckTimer);
+      this.#deckTimer = null;
+      this.#deckStage.classList.remove("saving");
+      this.#deckBusy = false;
+      host.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "mm-deck-empty";
+      const text = document.createElement("div");
+      text.className = "mm-note-empty-text";
+      const chapters = chaptersOf(this.#notebook() ?? ({} as Note));
+      text.textContent =
+        chapters.length === 0
+          ? "这个科目还没有章节。\n先建一个章节，再开始造卡。"
+          : "先选一个章节，再开始造卡。\n新卡会落进选中的章节。";
+      const btns = document.createElement("div");
+      btns.className = "mm-note-empty-actions";
+      if (chapters.length === 0) {
+        const b = document.createElement("button");
+        b.className = "mm-btn primary";
+        b.textContent = "＋ 新建章节";
+        b.addEventListener("click", () => void this.#createChapterFlow());
+        btns.append(b);
+      } else {
+        const b1 = document.createElement("button");
+        b1.className = "mm-btn primary";
+        b1.textContent = "选择章节";
+        b1.addEventListener("click", () => void this.#openDeckChapterPicker());
+        const b2 = document.createElement("button");
+        b2.className = "mm-btn";
+        b2.textContent = "＋ 新建章节";
+        b2.addEventListener("click", () => void this.#createChapterFlow());
+        btns.append(b1, b2);
+      }
+      empty.append(text, btns);
+      host.append(empty);
+      this.#deckSaveBtn.disabled = true;
+      this.#deckImportBtn.disabled = true;
+      return;
+    }
+    this.#deckImportBtn.disabled = false;
 
     // 没在存卡动画里就带走草稿：无关的数据变化不该让用户白打字
     const draft: Record<string, string> = {};
@@ -747,7 +1191,11 @@ export class NoteView {
       fields.append(
         q,
         this.#deckDivider("背面 · 答案"),
-        this.#deckArea("a", 3, "写要点。答案里可用【关键词】标出背时想盯住的词。"),
+        this.#deckArea(
+          "a",
+          3,
+          "写要点。答案里可用【关键词】标出背时想盯住的词；想遮住时才揭晓的内容用〖〗。",
+        ),
       );
     } else {
       const ta = this.#deckArea(
@@ -810,12 +1258,29 @@ export class NoteView {
     ta.rows = rows;
     ta.placeholder = placeholder;
     ta.addEventListener("input", () => {
-      // 自适应高度：内容长了卡就长，划动舞台自己会滚
-      ta.style.height = "auto";
-      ta.style.height = `${ta.scrollHeight}px`;
+      // 自适应高度：内容长了卡就长，划动舞台自己会滚；合并到下一帧，避免每键读 scrollHeight 强制回流
+      this.#scheduleGrow(ta);
       this.#refreshDeckReady();
     });
     return ta;
+  }
+
+  #growRaf = 0;
+  #growTargets: HTMLTextAreaElement[] = [];
+
+  #scheduleGrow(ta: HTMLTextAreaElement): void {
+    if (!this.#growTargets.includes(ta)) this.#growTargets.push(ta);
+    if (this.#growRaf) return;
+    this.#growRaf = requestAnimationFrame(() => {
+      this.#growRaf = 0;
+      const targets = this.#growTargets;
+      this.#growTargets = [];
+      for (const t of targets) {
+        if (!t.isConnected) continue;
+        t.style.height = "auto";
+        t.style.height = `${t.scrollHeight}px`;
+      }
+    });
   }
 
   #readDeckFields(): { question: string; answer: string } {
@@ -859,20 +1324,10 @@ export class NoteView {
       tip("还没挖空：用（）把要背的词圈起来。");
     }
 
-    let cursor = 0;
-    for (const hole of holes) {
-      if (hole.start > cursor) {
-        preview.append(document.createTextNode(text.slice(cursor, hole.start)));
-      }
-      const span = document.createElement("span");
-      span.className = "mm-cloze revealed";
-      span.textContent = hole.raw;
-      preview.append(span);
-      cursor = hole.end;
-    }
-    if (cursor < text.length) {
-      preview.append(document.createTextNode(text.slice(cursor)));
-    }
+    appendClozeText(preview, text, {
+      revealed: () => true,
+      blank: false,
+    });
   }
 
   #refreshDeckReady(): void {
@@ -883,7 +1338,7 @@ export class NoteView {
         break;
       }
     }
-    this.#deckSaveBtn.disabled = !has || this.#deckBusy;
+    this.#deckSaveBtn.disabled = !has || this.#deckBusy || !this.#deckChapterId();
   }
 
   /**
@@ -896,6 +1351,8 @@ export class NoteView {
     if (!sid) return false;
     const { question, answer } = this.#readDeckFields();
     if (!question && !answer) return false;
+    const chapterId = this.#deckChapterId();
+    if (!chapterId) return false;
     this.#deckBusy = true;
     this.#deckSaveBtn.disabled = true;
 
@@ -907,9 +1364,16 @@ export class NoteView {
     }
 
     // 科目认这一刻的：动画期间用户可能已经点了别的科，落卡不能跟着跑
-    window.setTimeout(() => {
+    this.#deckTimer = window.setTimeout(() => {
+      this.#deckTimer = null;
+      if (this.#currentSid !== sid || this.#deckChapterId() !== chapterId || !this.pane.isConnected) {
+        this.#deckBusy = false;
+        this.#deckSaved = false;
+        this.#deckStage.classList.remove("saving");
+        return;
+      }
       this.#deckSaved = true;
-      this.#cb.onSaveCard?.(question, answer, this.#deckMode, sid);
+      this.#cb.onSaveCard?.(question, answer, this.#deckMode, sid, chapterId);
       // onSaveCard 会触发主应用同步 → setSubjects → 重建造卡台。
       // 万一调用方没刷，这里兜底清场；保持 deckSaved，让 renderDeck 走存卡后路径（不捡旧草稿）
       if (this.#deckSaved) this.#renderDeck();
@@ -1012,10 +1476,18 @@ export class NoteView {
 
   #openSubjectSheet(): void {
     if (!this.#sheetWrap.hidden) return;
+    this.#sheetOpener =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.#sheetWrap.hidden = false;
+    // 登记进统一浮层栈：科目弹层盖在背诵/别的浮层上面时，Esc 和返回键都先关它
+    this.#sheetLayerId = pushLayer(() => this.#closeSubjectSheet());
     // 列表平时不建（见 #renderSubjects）：打开这一下才补上当前科目和卡数
     if (this.#sheetStale) this.#renderSubjects();
-    requestAnimationFrame(() => this.#sheetWrap.classList.add("open"));
+    // 焦点紧接着收进弹层：放在 rAF 里会让「刚打开就 Tab」落到遮罩背后的页面
+    this.#sheetCloseBtn?.focus();
+    requestAnimationFrame(() => {
+      if (!this.#sheetWrap.hidden) this.#sheetWrap.classList.add("open");
+    });
   }
 
   /** 返回键用：弹层开着就收掉。收了返回 true */
@@ -1027,8 +1499,15 @@ export class NoteView {
 
   #closeSubjectSheet(): void {
     if (this.#sheetWrap.hidden) return;
+    if (this.#sheetLayerId !== null) {
+      removeLayer(this.#sheetLayerId);
+      this.#sheetLayerId = null;
+    }
     this.#sheetWrap.classList.remove("open");
     this.#sheetWrap.hidden = true;
+    const opener = this.#sheetOpener;
+    this.#sheetOpener = null;
+    if (opener?.isConnected) opener.focus();
   }
 
   #renderSubjects(): void {
@@ -1048,15 +1527,48 @@ export class NoteView {
       empty.className = "mm-notes-empty";
       empty.textContent = "还没有科目。\n点「＋ 新建科目」开始。";
       list.append(empty);
+      this.#subjectsSig = subjectsSig(this.#currentSid, []);
       return;
     }
 
-    for (const subject of this.#subjects) {
-      list.append(this.#subjectRow(subject));
+    // 统计文字算一次，既给行用也给指纹用（#subjectMeta 要数卡片，别算两遍）
+    const metas = this.#subjects.map((s) => this.#subjectMeta(s));
+    for (const [i, subject] of this.#subjects.entries()) {
+      list.append(this.#subjectRow(subject, metas[i]!));
     }
+    this.#subjectsSig = subjectsSig(
+      this.#currentSid,
+      this.#subjects.map((s, i) => ({ id: s.id, name: s.name, meta: metas[i]! })),
+    );
   }
 
-  #subjectRow(subject: Subject): HTMLElement {
+  /**
+   * 科目弹层那一串 DOM：看得见的内容没变就别重画
+   *
+   * 每趟渲染（改一张卡、切一次页签）都会走到这儿，但弹层里的行只有三样看得见：
+   * 科目名、那段统计、当前科目的高亮。三样都没变，重画出来的 DOM 跟上一趟一模一样。
+   *
+   * 只在弹层开着的时候算指纹：关着时列表本来就不建（见 #renderSubjects），
+   * 这会儿给每门科目数一遍卡片是白数。
+   */
+  #renderSubjectsIfChanged(): void {
+    if (this.#sheetWrap.hidden) {
+      this.#renderSubjects();
+      return;
+    }
+    if (this.#currentSubjectsSig() === this.#subjectsSig) return;
+    this.#renderSubjects();
+  }
+
+  /** 科目弹层现在看得见的内容的指纹（名字 / 统计 / 当前科目高亮） */
+  #currentSubjectsSig(): string {
+    return subjectsSig(
+      this.#currentSid,
+      this.#subjects.map((s) => ({ id: s.id, name: s.name, meta: this.#subjectMeta(s) })),
+    );
+  }
+
+  #subjectRow(subject: Subject, metaText: string): HTMLElement {
     const row = document.createElement("div");
     row.className = "mm-subject-item" + (subject.id === this.#currentSid ? " active" : "");
     row.dataset.subjectId = subject.id;
@@ -1072,7 +1584,7 @@ export class NoteView {
 
     const meta = document.createElement("span");
     meta.className = "mm-subject-meta";
-    meta.textContent = this.#subjectMeta(subject);
+    meta.textContent = metaText;
 
     pick.append(title, meta);
     pick.addEventListener("click", () => {
@@ -1100,6 +1612,11 @@ export class NoteView {
 
   #renderContent(resetScroll = false): void {
     this.#hideMarkFloat();
+    // 整块换内容会把滚动位置冲回 0：先记下来，等新内容建好再放回去。
+    // 换科 / 换章是整屏换内容，滚动本来就该从头开始，不记。
+    // ★ 加星 / 取消星标挪的是卡，视角不动（2026-12-07 用户定的口径）：
+    //   列表重画后把滚动位置原样放回去，用户眼前那一屏不被拽走。
+    const keepScroll = resetScroll ? 0 : this.#content.scrollTop;
     // 换科 / 换章是整屏换内容，滚动从头开始；改卡、删卡这类列表重建留在原位
     if (resetScroll) this.#content.scrollTop = 0;
     // 整块内容要换成新的：手上那场拖拽的监听和自动滚动先收掉，别留下挂死的 #cardDrag
@@ -1118,34 +1635,54 @@ export class NoteView {
     this.#pickCountEl = null;
     this.#pickCreateBtn = null;
     this.#pickAssignBtn = null;
+    this.#pickTransferBtn = null;
+    // 手机卡库翻页容器同样整块换掉，旧引用作废
+    this.#feedHost = null;
+    this.#feedScroller = null;
+    this.#feedProgressEl = null;
+    this.#feedHintEl = null;
+    this.#feedIds = [];
+    if (this.#feedScrollRaf) cancelAnimationFrame(this.#feedScrollRaf);
+    this.#feedScrollRaf = 0;
+    this.#feedRO?.disconnect();
+    this.#feedRO = null;
+    if (this.#feedFitRaf) cancelAnimationFrame(this.#feedFitRaf);
+    this.#feedFitRaf = 0;
 
     const subject = this.#currentSubject();
     const book = this.#notebook();
     // 手机上背诵时收起造卡台，把整屏留给卡片
     this.pane.classList.toggle("studying", Boolean(this.#study && book));
+    // 翻页只在手机上接管，而且得等卡库真的画出来（见 #renderEditor）：
+    // 背诵 / 没有科目 / 没有卡库这三条路都没有翻页容器，挂着 .feeding 会误收底栏
+    this.pane.classList.toggle("feeding", false);
+    this.pane.classList.toggle("searching", false);
+    this.#feedSearchOpen = false;
 
     if (this.#study && book) {
-      this.#structureKey = this.#signature(book);
+      this.#rememberStructure(book);
       this.#renderStudy(book);
       return;
     }
 
     if (!subject) {
       this.#study = null;
-      this.#structureKey = "empty";
+      this.#rememberStructure(null);
       this.#renderNoSubject();
       return;
     }
 
     if (!book) {
       this.#study = null;
-      this.#structureKey = "empty";
+      this.#rememberStructure(null);
       this.#renderEmptyBook(subject);
       return;
     }
 
-    this.#structureKey = this.#signature(book);
+    this.#rememberStructure(book);
     this.#renderEditor(subject, book);
+    // 位置放回去：改卡、删卡、加星、撤销这些重建不该把正在看的那一行甩走
+    if (keepScroll > 0) this.#content.scrollTop = keepScroll;
   }
 
   #renderNoSubject(): void {
@@ -1185,7 +1722,7 @@ export class NoteView {
     empty.className = "mm-note-empty-state";
     const text = document.createElement("div");
     text.className = "mm-note-empty-text";
-    text.textContent = "这个科目的卡库还是空的。\n回造卡台做几张卡，回来就能背。";
+    text.textContent = "这个科目的卡库还是空的。\n先在页头「＋ 新建章节」建一个章节，再往章节里造卡。";
     const row = document.createElement("div");
     row.className = "mm-note-empty-actions";
 
@@ -1204,10 +1741,15 @@ export class NoteView {
     b3.textContent = "⇪ 粘贴导入";
     b3.addEventListener("click", () => {
       this.flush();
-      this.#cb.onImport?.();
+      this.#cb.onImport?.(this.#libChapter ?? this.#deckChapterId());
     });
 
-    row.append(b1, b2, b3);
+    const b4 = document.createElement("button");
+    b4.className = "mm-btn";
+    b4.textContent = "＋ 新建章节";
+    b4.addEventListener("click", () => void this.#createChapterFlow());
+
+    row.append(b4, b1, b2, b3);
     empty.append(text, row);
     this.#content.append(head, empty, this.#quickAddBar());
   }
@@ -1219,16 +1761,20 @@ export class NoteView {
    * 它正等着 220ms 定时器把用户手里的字交给主应用，盖回去等于吞字。
    */
   #syncFields(note: Note): void {
-    // 一次遍历把行按卡号归堆：几百张卡的库每敲一次字都全子树查两遍的话，手就顿住了
-    const rowEls = this.#content.querySelectorAll<HTMLElement>(".mm-note-card");
-    if (rowEls.length === 0) return;
-    const rows = new Map<string, HTMLElement>();
-    for (const row of rowEls) {
-      if (row.dataset.cardId) rows.set(row.dataset.cardId, row);
-    }
+    // 只对内容真的变过的卡查 DOM；几百张卡的库每敲一次字都整棵子树找一遍的话手就顿住
+    let rows: Map<string, HTMLElement> | null = null;
     for (const card of note.cards) {
       if (this.#pending.has(card.id)) continue;
+      const prev = this.#syncedFields.get(card.id);
+      if (prev && prev.question === card.question && prev.answer === card.answer) continue;
+      if (!rows) {
+        rows = new Map<string, HTMLElement>();
+        for (const row of this.#content.querySelectorAll<HTMLElement>(".mm-note-card")) {
+          if (row.dataset.cardId) rows.set(row.dataset.cardId, row);
+        }
+      }
       const row = rows.get(card.id);
+      this.#syncedFields.set(card.id, { question: card.question, answer: card.answer });
       if (!row) continue;
       for (const field of ["question", "answer"] as const) {
         const el = row.querySelector(`[data-field="${field}"]`);
@@ -1243,6 +1789,14 @@ export class NoteView {
           const countEl = row.querySelector(".mm-cloze-count");
           if (countEl) countEl.textContent = `${countHoles(el.value)} 处挖空`;
         }
+      }
+    }
+    // 删掉的卡不能一直留在表里：卡库越用越大时这张表会只涨不降。
+    // 只有表比卡多时才建 alive 集合，平时打字不白分配一个 Set。
+    if (this.#syncedFields.size > note.cards.length) {
+      const alive = new Set(note.cards.map((card) => card.id));
+      for (const id of this.#syncedFields.keys()) {
+        if (!alive.has(id)) this.#syncedFields.delete(id);
       }
     }
   }
@@ -1278,8 +1832,15 @@ export class NoteView {
     const back = document.createElement("button");
     back.type = "button";
     back.className = "mm-note-back";
-    back.textContent = "‹ 造卡";
     back.title = "回造卡台";
+    // 翻页模式页头只留箭头（CSS 藏掉后半截），桌面照旧显示四个字
+    const backMark = document.createElement("span");
+    backMark.className = "mm-note-back-mark";
+    backMark.textContent = "‹";
+    const backText = document.createElement("span");
+    backText.className = "mm-note-back-text";
+    backText.textContent = " 造卡";
+    back.append(backMark, backText);
     back.addEventListener("click", () => this.#cb.onBackToHome?.());
 
     const kicker = document.createElement("div");
@@ -1299,9 +1860,24 @@ export class NoteView {
     renameBtn.className = "mm-card-icon-btn";
     renameBtn.textContent = "✎";
     renameBtn.title = "重命名科目";
-    renameBtn.addEventListener("click", () => this.#cb.onRenameSubject?.(subject.id));
+    renameBtn.addEventListener("click", (e) => {
+      // 别顺着冒泡去开科目弹层（整行是换科入口，见下）
+      e.stopPropagation();
+      this.#cb.onRenameSubject?.(subject.id);
+    });
 
-    titleRow.append(this.#titleEl, renameBtn);
+    // 手机卡库：点科目名换科目。造卡台那颗科目芯片在卡库页够不着，
+    // 换科得先回造卡台再点一下；桌面不设，左侧导轨本来就常开
+    const switchMark = document.createElement("span");
+    switchMark.className = "mm-note-title-switch";
+    switchMark.textContent = "▾";
+    switchMark.setAttribute("aria-hidden", "true");
+
+    titleRow.append(this.#titleEl, switchMark, renameBtn);
+    titleRow.addEventListener("click", () => {
+      if (!isPhone()) return;
+      this.#openSubjectSheet();
+    });
 
     this.#metaEl = document.createElement("div");
     this.#metaEl.className = "mm-note-meta";
@@ -1314,35 +1890,151 @@ export class NoteView {
 
     const chapter = book ? this.#activeChapter(book) : null;
 
+    const chaptersHere = book ? chaptersOf(book) : [];
     const importBtn = document.createElement("button");
     importBtn.className = "mm-btn";
     importBtn.textContent = "⇪ 粘贴导入";
     importBtn.title = "把讲义原文切成卡片";
+    importBtn.disabled = !chapter && !this.#deckChapterId() && chaptersHere.length > 0;
     importBtn.addEventListener("click", () => {
       this.flush();
-      // 章节视图里导入的卡直接归这一章，免得导完还得回总库再勾
-      this.#cb.onImport?.(chapter?.id ?? null);
+      // 章节视图里导入的卡直接归这一章；「全部」时归当前选中的章
+      this.#cb.onImport?.(chapter?.id ?? this.#deckChapterId());
     });
 
-    const scopeCount = !book
-      ? 0
-      : chapter
-        ? cardsInChapter(book, chapter.id).length
-        : book.cards.length;
+    const scopeCount = !book ? 0 : book.cards.length;
+    const studyCount = chapter ? cardsInChapter(book!, chapter.id).length : scopeCount;
 
     const studyBtn = document.createElement("button");
     studyBtn.className = "mm-btn primary";
-    studyBtn.textContent = chapter ? "▶ 背这一章" : "▶ 开始背诵";
+    studyBtn.textContent = "▶ 背诵";
     studyBtn.disabled = scopeCount === 0;
-    studyBtn.title = chapter ? `只背「${chapter.name}」里的 ${scopeCount} 张卡` : "";
+    studyBtn.title =
+      chapter && book
+        ? `背「${chapter.name}」的 ${studyCount} 张，或选其他范围`
+        : "选择背诵范围：整科或某一章";
     studyBtn.addEventListener("click", () => {
+      this.flush();
       const target = this.#notebook();
-      if (target) void this.#startStudy(target, chapter?.id ?? null);
+      if (target) void this.#pickStudyScope(target);
     });
 
-    actions.append(importBtn, studyBtn);
+    const newChapterBtn = document.createElement("button");
+    newChapterBtn.className = "mm-btn";
+    newChapterBtn.textContent = "＋ 新建章节";
+    newChapterBtn.title = "新建一个章节";
+    newChapterBtn.addEventListener("click", () => void this.#createChapterFlow());
+
+    actions.append(importBtn, newChapterBtn, studyBtn);
+
+    // 手机翻页模式的页头工具：搜索框默认收起，勾选归章也收成一颗图标，
+    // 页头只留一行，把屏高让给卡片（CSS 只在 .feeding 里显示它们）
+    const feedTools = document.createElement("div");
+    feedTools.className = "mm-feed-tools";
+
+    const searchBtn = document.createElement("button");
+    searchBtn.type = "button";
+    searchBtn.className = "mm-card-icon-btn mm-feed-tool";
+    searchBtn.title = "搜这一科的卡";
+    searchBtn.setAttribute("aria-label", "搜这一科的卡");
+    searchBtn.append(this.#magnifierIcon());
+    searchBtn.addEventListener("click", () => {
+      this.#feedSearchOpen = !this.#feedSearchOpen;
+      if (this.#feedSearchOpen) {
+        this.pane.classList.add("searching");
+        this.#libInput?.focus();
+        return;
+      }
+      // 收起：带着字的筛选一并清掉，免得留着一个看不见的筛选
+      if (this.#libQuery) {
+        this.#libQuery = "";
+        if (this.#libInput) this.#libInput.value = "";
+        const target = this.#notebook();
+        if (target) this.#renderList(target);
+      }
+      this.pane.classList.remove("searching");
+    });
+
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "mm-card-icon-btn mm-feed-tool";
+    pickBtn.textContent = "☑";
+    pickBtn.title = "勾几张卡，给它们起个章节名";
+    pickBtn.setAttribute("aria-label", pickBtn.title);
+    pickBtn.addEventListener("click", () => this.#enterSelection());
+
+    feedTools.append(searchBtn, pickBtn);
+    actions.prepend(feedTools);
     head.append(heading, actions);
     return head;
+  }
+
+  /** 放大镜（页头那颗搜索开关）：内联 SVG，不指望 emoji 字体 */
+  #magnifierIcon(): SVGSVGElement {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const lens = document.createElementNS(ns, "circle");
+    lens.setAttribute("cx", "11");
+    lens.setAttribute("cy", "11");
+    lens.setAttribute("r", "6.5");
+    const handle = document.createElementNS(ns, "path");
+    handle.setAttribute("d", "M20 20l-4.6-4.6");
+    svg.append(lens, handle);
+    return svg;
+  }
+
+  /** 「开始背诵」弹层：整科（一键全章）或某一章 */
+  async #pickStudyScope(book: Note): Promise<void> {
+    const chapters = chaptersOf(book);
+    if (book.cards.length === 0) {
+      await alertDialog("这个卡库还没有卡片。回造卡台做几张再来背。", "没法开始背诵");
+      return;
+    }
+    const body = document.createElement("div");
+    body.className = "mm-chapter-target";
+    const group = `mm-study-scope-${Math.random().toString(36).slice(2, 8)}`;
+    const options: Array<{ id: string | null; label: string; count: number }> = [
+      { id: null, label: "整科 · 所有章节", count: book.cards.length },
+      ...chapters.map((ch) => ({
+        id: ch.id,
+        label: ch.name,
+        count: cardsInChapter(book, ch.id).length,
+      })),
+    ];
+    options.forEach((opt, i) => {
+      const row = document.createElement("label");
+      row.className = "mm-chapter-target-row";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = group;
+      radio.value = opt.id ?? "";
+      radio.checked = opt.id === this.#libChapter || (!this.#libChapter && i === 0);
+      const text = document.createElement("span");
+      text.className = "mm-transfer-mode-label";
+      text.textContent = `${opt.label} · ${opt.count} 张`;
+      row.append(radio, text);
+      body.append(row);
+    });
+    const ok = await panelDialog({
+      title: "选择背诵范围",
+      body,
+      okText: "开始背诵",
+      focus: "cancel",
+    });
+    if (!ok) return;
+    const checked = body.querySelector<HTMLInputElement>(`input[name="${group}"]:checked`);
+    if (!checked) return;
+    const chapterId = checked.value === "" ? null : checked.value;
+    const fresh = this.#notebook() ?? book;
+    void this.#startStudy(fresh, chapterId);
   }
 
   #renderEditor(subject: Subject, book: Note): void {
@@ -1381,6 +2073,9 @@ export class NoteView {
     list.className = "mm-note-card-list";
     this.#libList = list;
 
+    // 手机端卡库：一屏一张的翻页容器（桌面不放；由 CSS 决定显隐）
+    const feed = this.#feedShell();
+
     // 快捷输入条：手机端常驻（桌面 CSS 藏掉），回车成卡
     this.#content.append(
       head,
@@ -1388,8 +2083,14 @@ export class NoteView {
       this.#libSearchRow(),
       this.#chapterBar(book),
       list,
+      feed,
       this.#quickAddBar(),
     );
+    // 翻页只在手机上接管：桌面（>760px）CSS 把 .mm-lib-feed 藏掉，列表照常。
+    // 造卡台在手机上也会在后台画这份卡库，但整屏给的是造卡台，不能算翻页
+    const feeding = isPhone() && !this.#home;
+    this.pane.classList.toggle("feeding", feeding);
+    this.pane.classList.toggle("searching", feeding && (this.#feedSearchOpen || this.#libQuery !== ""));
     this.#renderList(book);
     // 卡片刚插进文档才有布局；补一次让位同步，显示层才能让出滚动条的宽度
     this.#syncKeywordGeometry();
@@ -1435,6 +2136,9 @@ export class NoteView {
     const q = normalizeQuery(raw);
     if (q === this.#libQuery) return;
     this.#libQuery = q;
+    // 筛选换了：屏上哪些行变了、框宽也可能跟着变（保守起见都当变了），
+    // 让位宽度不能沿用旧的 —— 几何缓存一律作废
+    this.#invalidateKeywordGeometry();
     const book = this.#notebook();
     if (book) this.#renderList(book);
   }
@@ -1516,6 +2220,8 @@ export class NoteView {
     if (id === this.#libChapter) return;
     this.flush();
     this.#libChapter = id;
+    // 换章也是换筛选：屏上换了哪些行、框宽都可能跟着变，让位宽度不能沿用旧的
+    this.#invalidateKeywordGeometry();
     this.#renderContent(true);
   }
 
@@ -1551,10 +2257,20 @@ export class NoteView {
       this.#pickAssignBtn = null;
     }
 
+    let transfer: HTMLButtonElement | null = null;
+    if (this.#subjects.some((s) => s.id !== this.#currentSid)) {
+      transfer = makeBtn("复制 / 移到…");
+      transfer.title = "把这些卡复制一份到其他科目，或整体转移过去";
+      transfer.addEventListener("click", () => void this.#transferSelection());
+      this.#pickTransferBtn = transfer;
+    } else {
+      this.#pickTransferBtn = null;
+    }
+
     const cancel = makeBtn("取消");
     cancel.addEventListener("click", () => this.#exitSelection());
 
-    bar.append(count, all, create, ...(assign ? [assign] : []), cancel);
+    bar.append(count, all, create, ...(assign ? [assign] : []), ...(transfer ? [transfer] : []), cancel);
     this.#syncPickBar();
   }
 
@@ -1563,6 +2279,7 @@ export class NoteView {
     if (this.#pickCountEl) this.#pickCountEl.textContent = `已选 ${n} 张`;
     if (this.#pickCreateBtn) this.#pickCreateBtn.disabled = n === 0;
     if (this.#pickAssignBtn) this.#pickAssignBtn.disabled = n === 0;
+    if (this.#pickTransferBtn) this.#pickTransferBtn.disabled = n === 0;
   }
 
   #enterSelection(): void {
@@ -1653,6 +2370,122 @@ export class NoteView {
     // 归进哪章就停在哪章看结果；移出则留在原视图，卡从当前筛选里消失是预期
     if (target) this.#libChapter = target;
     this.#renderContent();
+  }
+
+  /** 复制 / 移到其他科目：先挑目标科目，再选复制还是转移；取消返回 undefined */
+  async #transferSelection(): Promise<void> {
+    const book = this.#notebook();
+    if (!book || this.#selected.size === 0) return;
+    const targets = this.#subjects.filter((s) => s.id !== this.#currentSid);
+    if (targets.length === 0) {
+      await alertDialog("先在左侧新建一个科目，卡才有地方可去。", "只有一个科目");
+      return;
+    }
+
+    const picked = await this.#askTransferTarget(targets, this.#selected.size);
+    if (!picked) return;
+
+    // 弹框期间数据可能被撤销 / 别处改过：只拿此刻还存在的卡去转
+    const latest = this.#notebook();
+    if (!latest) return;
+    const ids = [...this.#selected].filter((id) => latest.cards.some((card) => card.id === id));
+    if (ids.length === 0) return;
+    const targetName = targets.find((s) => s.id === picked.subjectId)?.name ?? "目标科目";
+
+    this.flush();
+    const moved =
+      this.#cb.onTransferCards?.(ids, picked.subjectId, picked.mode, this.#owningSid()) ??
+      ids.length;
+    this.#selecting = false;
+    this.#selected.clear();
+    this.#renderContent();
+
+    await alertDialog(
+      picked.mode === "copy"
+        ? `已复制 ${moved} 张卡到「${targetName}」，本科的卡原样保留。\n复制出来的是独立副本，两边各自修改、互不影响。`
+        : `已把 ${moved} 张卡移到「${targetName}」，本科卡库里已移除。\n章节归属不会带过去，本科导图上挂着的关联也已解除。`,
+      picked.mode === "copy" ? "复制完成" : "转移完成",
+    );
+  }
+
+  /**
+   * 复制 / 移到哪个科目：科目单选 + 模式单选
+   *
+   * 默认复制：用户最常做的是「同一批卡两个科目都要背」，
+   * 转移是会从本科消失的动作，放在第二项、不抢默认焦点。
+   */
+  async #askTransferTarget(
+    targets: Subject[],
+    count: number,
+  ): Promise<{ subjectId: string; mode: "copy" | "move" } | undefined> {
+    const body = document.createElement("div");
+    body.className = "mm-transfer";
+
+    const list = document.createElement("div");
+    list.className = "mm-chapter-target mm-transfer-subjects";
+    const subjectGroup = `mm-transfer-subject-${Math.random().toString(36).slice(2, 8)}`;
+    targets.forEach((subject, i) => {
+      const row = document.createElement("label");
+      row.className = "mm-chapter-target-row";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = subjectGroup;
+      radio.value = subject.id;
+      radio.checked = i === 0;
+      const name = document.createElement("span");
+      name.className = "mm-transfer-name";
+      name.textContent = subject.name;
+      const meta = document.createElement("span");
+      meta.className = "mm-transfer-meta";
+      const n = notebookOf(subject)?.cards.length ?? 0;
+      meta.textContent = n > 0 ? `${n} 张卡` : "还没有卡";
+      row.append(radio, name, meta);
+      list.append(row);
+    });
+
+    const divider = document.createElement("div");
+    divider.className = "mm-transfer-divider";
+
+    const modes = document.createElement("div");
+    modes.className = "mm-chapter-target mm-transfer-modes";
+    const modeGroup = `mm-transfer-mode-${Math.random().toString(36).slice(2, 8)}`;
+    const modeOptions: Array<{ value: "copy" | "move"; label: string; desc: string }> = [
+      { value: "copy", label: "复制一份", desc: "本科保留；两边是独立副本，各改各的" },
+      { value: "move", label: "转移过去", desc: "本科移除；导图上挂着的关联一并解除" },
+    ];
+    for (const [i, opt] of modeOptions.entries()) {
+      const row = document.createElement("label");
+      row.className = "mm-chapter-target-row";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = modeGroup;
+      radio.value = opt.value;
+      radio.checked = i === 0;
+      const text = document.createElement("span");
+      text.className = "mm-transfer-mode";
+      const label = document.createElement("span");
+      label.className = "mm-transfer-mode-label";
+      label.textContent = opt.label;
+      const desc = document.createElement("span");
+      desc.className = "mm-transfer-mode-desc";
+      desc.textContent = opt.desc;
+      text.append(label, desc);
+      row.append(radio, text);
+      modes.append(row);
+    }
+
+    body.append(list, divider, modes);
+
+    const ok = await panelDialog({
+      title: `复制 / 移到其他科目 · 已选 ${count} 张`,
+      body,
+      okText: "确定",
+    });
+    if (!ok) return undefined;
+    const subject = body.querySelector<HTMLInputElement>(`input[name="${subjectGroup}"]:checked`);
+    const mode = body.querySelector<HTMLInputElement>(`input[name="${modeGroup}"]:checked`);
+    if (!subject || !mode) return undefined;
+    return { subjectId: subject.value, mode: mode.value === "move" ? "move" : "copy" };
   }
 
   /** 归入哪一章：单选列表（章节 + 「移出章节」）；取消返回 undefined */
@@ -1824,11 +2657,358 @@ export class NoteView {
       }
       empty.append(text, actions);
       list.replaceChildren(empty);
+      // 筛空了：手机翻页容器也得清掉，别留着上一轮的那些页
+      this.#renderFeed([]);
       return;
     }
 
-    // 序号和上移下移都用「库里第几张」的真下标：筛着的行号不是行号
-    list.replaceChildren(...shown.map((entry) => this.#renderCardRow(entry.card, entry.index, total)));
+    // 序号用「库里第几张」的真下标：筛着的行号不是行号
+    const visibleIds = shown.map((entry) => entry.card.id);
+    const visiblePos = new Map(visibleIds.map((id, i) => [id, i]));
+    // 敲搜索词时每次按键都整表重建会把正在看的行全部重新挂一遍：
+    // 同 id 的行且签名没变就复用旧节点，只换排序 / 增删
+    const oldRows = new Map<string, { el: HTMLElement; sig: string }>();
+    for (const el of list.querySelectorAll<HTMLElement>(":scope > .mm-note-card")) {
+      const id = el.dataset.cardId;
+      const sig = el.dataset.rowSig;
+      if (id && sig) oldRows.set(id, { el, sig });
+    }
+    const nextRows: HTMLElement[] = [];
+    for (const entry of shown) {
+      const sig = `${entry.card.question}\u0001${entry.card.answer}\u0001${entry.card.type}\u0001${
+        entry.card.star ? 1 : 0
+      }\u0001${entry.index}\u0001${total}\u0001${this.#selecting ? 1 : 0}\u0001${visiblePos.get(
+        entry.card.id,
+      )}`;
+      const cached = oldRows.get(entry.card.id);
+      if (cached && cached.sig === sig) {
+        nextRows.push(cached.el);
+        continue;
+      }
+      const row = this.#renderCardRow(entry.card, entry.index, total, visibleIds);
+      row.dataset.cardId = entry.card.id;
+      row.dataset.rowSig = sig;
+      nextRows.push(row);
+    }
+    // 按新顺序摆：先放回同 id 的行，多余的从 DOM 摘掉
+    for (const el of nextRows) list.append(el);
+    const keep = new Set(nextRows);
+    for (const { el } of oldRows.values()) {
+      if (!keep.has(el)) el.remove();
+    }
+    // 手机端的「一屏一张」翻页容器跟同一份 shown 走
+    this.#renderFeed(shown);
+  }
+
+  // ─────────────────────── 手机卡库：一屏一张的翻页 ───────────────────────
+
+  /**
+   * 翻页壳：一条细进度线，下面是竖向 scroll-snap 的滚动区，最底下一行翻页说明。
+   * 桌面不放：CSS 在 ≤760px 之外把 .mm-lib-feed 藏掉，列表 shim 照旧。
+   */
+  #feedShell(): HTMLElement {
+    const host = document.createElement("div");
+    host.className = "mm-lib-feed";
+
+    const bar = document.createElement("div");
+    bar.className = "mm-lib-feed-bar";
+
+    // 短视频那一条线：滑到第几张就走到哪
+    const progress = document.createElement("div");
+    progress.className = "mm-lib-feed-progress";
+    const fill = document.createElement("span");
+    progress.append(fill);
+    this.#feedProgressEl = fill;
+
+    bar.append(progress);
+
+    const scroller = document.createElement("div");
+    scroller.className = "mm-lib-feed-scroller";
+    this.#feedScroller = scroller;
+    // 滚到位 → 记下第几张：进度文案 + #feedIndex 都跟着它走
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        if (this.#feedScrollRaf) return;
+        this.#feedScrollRaf = requestAnimationFrame(() => {
+          this.#feedScrollRaf = 0;
+          this.#syncFeedFromScroll();
+        });
+      },
+      { passive: true },
+    );
+
+    // 说明占着固定高度（收起时只是看不见），卡片高度不跟着跳
+    const hint = document.createElement("div");
+    hint.className = "mm-lib-feed-hint";
+    hint.textContent = "下滑下一张 · 上滑上一张";
+    this.#feedHintEl = hint;
+
+    host.append(bar, scroller, hint);
+    this.#feedHost = host;
+
+    // 页头一压缩、软键盘一顶，卡片可用高度就变了：跟着容器尺寸重新量字号
+    if (typeof ResizeObserver !== "undefined") {
+      this.#feedRO?.disconnect();
+      this.#feedRO = new ResizeObserver(() => this.#scheduleFeedFit());
+      this.#feedRO.observe(scroller);
+    }
+    return host;
+  }
+
+  /**
+   * 把屏上该出现的卡铺进翻页容器。
+   * 每张卡包在一页定格高的 .mm-lib-feed-page 里；默认是只读的阅读卡，
+   * 点「编辑」的那张（或正在勾选归章时）才是同一套编辑行。
+   */
+  #renderFeed(shown: Array<{ card: Card; index: number }>): void {
+    const scroller = this.#feedScroller;
+    if (!scroller) return;
+    const total = this.#notebook()?.cards.length ?? shown.length;
+    const ids = shown.map((entry) => entry.card.id);
+    // 换章 / 换筛选 / 删卡后原来的下标可能落空：按 id 认回，认不回就夹回合法区间
+    const prevId = this.#feedIds[this.#feedIndex];
+    let next = prevId ? ids.indexOf(prevId) : -1;
+    if (next < 0) next = Math.min(Math.max(this.#feedIndex, 0), Math.max(ids.length - 1, 0));
+    this.#feedIds = ids;
+    this.#feedIndex = next;
+    // 被筛掉 / 删掉的卡，编辑态跟着一起收
+    const alive = new Set(ids);
+    for (const id of this.#feedEditing) {
+      if (!alive.has(id)) this.#feedEditing.delete(id);
+    }
+
+    const pages: HTMLElement[] = [];
+    for (const entry of shown) {
+      const page = document.createElement("div");
+      page.className = "mm-lib-feed-page";
+      page.dataset.cardId = entry.card.id;
+      // 多选（勾卡归章）时还是那一排勾选行；平时默认只读，点「编辑」才换回编辑行
+      const editing = this.#selecting || this.#feedEditing.has(entry.card.id);
+      const row = editing
+        ? this.#renderCardRow(entry.card, entry.index, total, ids)
+        : this.#renderFeedReader(entry.card, entry.index);
+      if (editing && !this.#selecting) {
+        const head = row.querySelector(".mm-note-card-head");
+        const del = head?.querySelector(".mm-card-icon-btn.danger") ?? null;
+        head?.insertBefore(this.#feedDoneButton(entry.card), del);
+      }
+      row.classList.add("mm-note-card-feed");
+      page.append(row);
+      pages.push(page);
+    }
+    scroller.replaceChildren(...pages);
+    this.#syncFeedCount();
+    this.#feedHintEl?.classList.toggle("gone", this.#feedHintDone || this.#feedIndex > 0);
+    this.#scheduleFeedFit();
+
+    // 恢复滚到当前这张：直接 set scrollTop 最准（snap 对齐的就是它）
+    requestAnimationFrame(() => {
+      if (!scroller.isConnected) return;
+      const page = scroller.children[this.#feedIndex] as HTMLElement | undefined;
+      if (page) scroller.scrollTop = page.offsetTop;
+    });
+  }
+
+  #syncFeedCount(): void {
+    const n = this.#feedIds.length;
+    this.#feedProgressEl?.style.setProperty(
+      "--feed-p",
+      n > 0 ? String((this.#feedIndex + 1) / n) : "0",
+    );
+  }
+
+  /** 容器高度变了（页头压缩、软键盘、旋屏）就重新量；一帧只量一次 */
+  #scheduleFeedFit(): void {
+    if (this.#feedFitRaf) return;
+    this.#feedFitRaf = requestAnimationFrame(() => {
+      this.#feedFitRaf = 0;
+      this.#fitFeedPages();
+    });
+  }
+
+  /**
+   * 整张卡要完整落在一屏里：量内容高，超过可用高就把这一页的字号系数 --fit 调小。
+   * 放得下就原样（1）；缩到下限还放不下，才留给 .mm-feed-body 自己滚。
+   */
+  #fitFeedPages(): void {
+    const scroller = this.#feedScroller;
+    // 造卡台在后台也画着这份卡库：那时整块 display:none，量出来全是 0
+    if (!scroller || !scroller.isConnected || scroller.clientHeight === 0) return;
+
+    // 先只读量一遍（一次布局）；只有真放不下的才动样式
+    const pages = Array.from(scroller.children) as HTMLElement[];
+    // 先把上一次定的字号全撤掉，再统一量：读之前不夹写，免得逐页强制布局
+    for (const page of pages) {
+      page.querySelector<HTMLElement>(".mm-feed-inner")?.style.removeProperty("--fit");
+      delete page.dataset.fit;
+    }
+    const over: Array<{ page: HTMLElement; inner: HTMLElement; room: number; full: number }> = [];
+    for (const page of pages) {
+      const body = page.querySelector<HTMLElement>(".mm-feed-body");
+      const inner = page.querySelector<HTMLElement>(".mm-feed-inner");
+      if (!body || !inner) continue;
+      const room = body.clientHeight;
+      const full = inner.scrollHeight;
+      if (room > 0 && full > room) over.push({ page, inner, room, full });
+    }
+
+    for (const job of over) {
+      // 换行文字的高度大致跟着字号的平方走：先按平方根估一个，再往下试
+      let s = Math.max(FEED_FIT_MIN, Math.sqrt(job.room / job.full) - 0.02);
+      job.inner.style.setProperty("--fit", s.toFixed(3));
+      while (s > FEED_FIT_MIN && job.inner.scrollHeight > job.room) {
+        s = Math.max(FEED_FIT_MIN, s - 0.04);
+        job.inner.style.setProperty("--fit", s.toFixed(3));
+      }
+      job.page.dataset.fit = s.toFixed(2);
+    }
+  }
+
+  /** 只重画翻页容器：手机上长列表本来就藏着，不必为一张卡把整块列表重建一遍 */
+  #refreshFeed(): void {
+    const book = this.#notebook();
+    if (!book || !this.#feedScroller) return;
+    this.#renderFeed(this.#shownEntries(book));
+  }
+
+  /** 编辑行右上角的「完成」：把没落盘的字冲进库，再换回只读的阅读卡 */
+  #feedDoneButton(card: Card): HTMLButtonElement {
+    const done = document.createElement("button");
+    done.type = "button";
+    done.className = "mm-btn mm-btn-sm mm-feed-done";
+    done.textContent = "完成";
+    done.title = "改完了，换回只读";
+    done.addEventListener("click", () => {
+      this.flush();
+      this.#feedEditing.delete(card.id);
+      this.#refreshFeed();
+    });
+    return done;
+  }
+
+  /**
+   * 翻页里的阅读卡：默认只读。
+   *
+   * 手指在长答案上滑动只是滚字，不会像编辑行那样一碰就弹键盘把半张卡顶出屏幕；
+   * 关键词照常高亮，挖空按原文显示。要改点右上角「编辑」，改完点「完成」。
+   */
+  #renderFeedReader(card: Card, index: number): HTMLElement {
+    const type = cardType(card);
+    const row = document.createElement("article");
+    row.className = "mm-note-card mm-feed-reader";
+    row.dataset.cardId = card.id;
+
+    const head = document.createElement("div");
+    head.className = "mm-note-card-head";
+
+    const num = document.createElement("span");
+    num.className = "mm-note-card-num";
+    num.textContent = String(index + 1);
+
+    const badge = document.createElement("span");
+    badge.className = "mm-type-badge " + type;
+    badge.textContent = type === "cloze" ? "挖空卡" : "问答卡";
+
+    const spacer = document.createElement("span");
+    spacer.className = "mm-spacer";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "mm-btn mm-btn-sm mm-feed-edit";
+    editBtn.textContent = "编辑";
+    editBtn.title = "改这张卡";
+    editBtn.addEventListener("click", () => {
+      this.#feedEditing.add(card.id);
+      this.#refreshFeed();
+    });
+
+    head.append(num, badge, spacer, this.#starButton(card), editBtn);
+
+    const body = document.createElement("div");
+    body.className = "mm-feed-body";
+    const inner = document.createElement("div");
+    inner.className = "mm-feed-inner";
+
+    if (type === "basic") {
+      const q = document.createElement("div");
+      q.className = "mm-feed-q";
+      if (card.question.trim()) {
+        this.#appendMarks(q, card, "question", { mask: false, holes: false });
+      } else {
+        q.textContent = "（这张卡还没有写问题）";
+        q.classList.add("mm-feed-empty");
+      }
+      const a = document.createElement("div");
+      a.className = "mm-feed-a";
+      if (card.answer.trim()) {
+        this.#appendMarks(a, card, "answer", { mask: false, holes: true });
+      } else {
+        a.textContent = "（这张卡还没有写答案）";
+        a.classList.add("mm-feed-empty");
+      }
+      inner.append(q, a);
+    } else {
+      if (card.question.trim()) {
+        const ctx = document.createElement("div");
+        ctx.className = "mm-feed-context";
+        ctx.textContent = card.question;
+        inner.append(ctx);
+      }
+      const text = document.createElement("div");
+      text.className = "mm-feed-a";
+      if (card.answer.trim()) {
+        this.#appendCloze(text, card, { revealAll: true, interactive: false });
+      } else {
+        text.textContent = "（这张卡还没有写原文）";
+        text.classList.add("mm-feed-empty");
+      }
+      inner.append(text);
+    }
+
+    body.append(inner);
+    row.append(head, body);
+    return row;
+  }
+
+  /** 滚动停下后按滚动位置反推现在是第几张（scroll-snap 保证落点对准一张的顶边） */
+  #syncFeedFromScroll(): void {
+    const scroller = this.#feedScroller;
+    if (!scroller || scroller.children.length === 0) return;
+    const y = scroller.scrollTop;
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < scroller.children.length; i++) {
+      const page = scroller.children[i] as HTMLElement;
+      const d = Math.abs(page.offsetTop - y);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (best !== this.#feedIndex) {
+      this.#feedIndex = best;
+      this.#feedHintDone = true;
+      this.#feedHintEl?.classList.add("gone");
+      this.#syncFeedCount();
+    }
+  }
+
+  /** 键盘 / 按钮翻页：滚到下一张（滚到位后 scroll 事件会把 #feedIndex 同步回来） */
+  #pageFeed(delta: number): void {
+    const scroller = this.#feedScroller;
+    if (!scroller) return;
+    const last = scroller.children.length - 1;
+    if (last < 0) return;
+    const next = Math.min(Math.max(this.#feedIndex + delta, 0), last);
+    if (next === this.#feedIndex) return;
+    const page = scroller.children[next] as HTMLElement | undefined;
+    if (!page) return;
+    this.#feedIndex = next;
+    this.#feedHintDone = true;
+    this.#feedHintEl?.classList.add("gone");
+    this.#syncFeedCount();
+    scroller.scrollTo({ top: page.offsetTop, behavior: "smooth" });
   }
 
   #emptyAddButton(label: string, type: CardType): HTMLButtonElement {
@@ -1853,15 +3033,19 @@ export class NoteView {
       // 重绘会换掉正在编辑的行，先把手头没落盘的字冲掉，别丢 220ms 窗口里的输入
       this.flush();
       input.value = "";
-      // 正筛着某一章时，随手记的卡也直接归进这一章；
-      // 搜索词一并清掉，否则新卡不命中就看不见，滚动到底也是白滚
-      const chapterId = this.#libChapter;
+      // 新卡归哪章：正筛着某一章 → 这一章；「全部」→ 当前选中的造卡章；
+      // 都没有 → 不落未分章（main 那边也会兜底拒绝）
+      const chapterId = this.#libChapter ?? this.#deckChapterId();
       if (this.#libQuery) {
         this.#libQuery = "";
         if (this.#libInput) this.#libInput.value = "";
       }
       this.#selecting = false;
       this.#selected.clear();
+      if (!chapterId) {
+        void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再记卡。", "还没有选章节");
+        return;
+      }
       this.#cb.onQuickAdd?.(value, chapterId);
       // 重绘会换掉这一条、滚动也会归零：滚到底露出刚记的卡，焦点送回新输入框方便连续记
       setTimeout(() => {
@@ -1893,9 +3077,13 @@ export class NoteView {
       this.#libQuery = "";
       if (this.#libInput) this.#libInput.value = "";
     }
-    // 正看着某一章：补的卡直接落进这一章，不用再回「全部」勾一次；
-    // 在「全部」里建的卡仍然是未分章
-    const chapterId = this.#libChapter;
+    // 新卡归哪章：正看着某一章 → 这一章；「全部」→ 当前选中的造卡章；
+    // 都没有 → 不落未分章
+    const chapterId = this.#libChapter ?? this.#deckChapterId();
+    if (!chapterId) {
+      void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再建卡。", "还没有选章节");
+      return;
+    }
     this.#selecting = false;
     this.#selected.clear();
     this.#cb.onAddCard?.(type, chapterId);
@@ -1907,8 +3095,41 @@ export class NoteView {
     }, 0);
   }
 
-  #renderCardRow(card: Card, index: number, total: number): HTMLElement {
+  /** 加星 / 取消星标：挪的是卡的位置，列表会整块重画（编辑行和翻页里的阅读卡共用） */
+  #starButton(card: Card): HTMLButtonElement {
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = "mm-card-icon-btn" + (card.star ? " star" : "");
+    starBtn.textContent = card.star ? "★" : "☆";
+    starBtn.title = card.star
+      ? "取消星标：卡回到加星前的位置"
+      : "加星：卡往上挪到上一张星号卡下面（可只看星标背诵）";
+    starBtn.addEventListener("click", () => {
+      // 加星/取消都要挪位置 → 整块列表会重画，先把别处没落盘的字冲进库，别被重建吞掉
+      this.flush();
+      // 顺序变了 → signature 变了，列表整个重画，按钮长什么样由新 DOM 说了算；
+      // 这里先自己翻一面，手感不等重画
+      const on = !starBtn.classList.contains("star");
+      starBtn.classList.toggle("star", on);
+      starBtn.textContent = on ? "★" : "☆";
+      starBtn.title = on
+        ? "取消星标：卡回到加星前的位置"
+        : "加星：卡往上挪到上一张星号卡下面（可只看星标背诵）";
+      this.#cb.onToggleStar?.(card.id, this.#owningSid());
+      // 视角不动：挪的是卡，不是用户正在看的那一屏
+    });
+    return starBtn;
+  }
+
+  #renderCardRow(card: Card, index: number, total: number, visibleIds?: string[]): HTMLElement {
     if (this.#selecting) return this.#renderPickRow(card, index);
+    // 上移 / 下移按屏上可见的邻居走：筛着的时候只认屏上这一串，
+    // 目标下标再换算回全库位置
+    const visible = visibleIds ?? [];
+    const visiblePos = visible.indexOf(card.id);
+    const prevVisibleId = visiblePos > 0 ? visible[visiblePos - 1] : undefined;
+    const nextVisibleId =
+      visiblePos >= 0 && visiblePos < visible.length - 1 ? visible[visiblePos + 1] : undefined;
 
     const row = document.createElement("article");
     row.className = "mm-note-card";
@@ -1952,48 +3173,54 @@ export class NoteView {
     const spacer = document.createElement("span");
     spacer.className = "mm-spacer";
 
-    const starBtn = document.createElement("button");
-    starBtn.className = "mm-card-icon-btn" + (card.star ? " star" : "");
-    starBtn.textContent = card.star ? "★" : "☆";
-    starBtn.title = card.star ? "取消星标" : "加星（可只看星标背诵）";
-    starBtn.addEventListener("click", () => {
-      this.#flushCard(card.id);
-      // 星标不进 signature，列表不会重渲染：这颗钮自己翻面，页头「N 星标」由 #updateHead() 补
-      const on = !starBtn.classList.contains("star");
-      starBtn.classList.toggle("star", on);
-      starBtn.textContent = on ? "★" : "☆";
-      starBtn.title = on ? "取消星标" : "加星（可只看星标背诵）";
-      this.#cb.onToggleStar?.(card.id, this.#owningSid());
-    });
+    const starBtn = this.#starButton(card);
 
     const upBtn = document.createElement("button");
+    upBtn.type = "button";
     upBtn.className = "mm-card-icon-btn updown";
     upBtn.textContent = "↑";
     upBtn.title = "上移";
-    upBtn.disabled = index === 0;
+    upBtn.setAttribute("aria-label", "上移");
+    upBtn.disabled = visibleIds ? prevVisibleId === undefined : index === 0;
     upBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      this.#cb.onMoveCard?.(card.id, -1, this.#owningSid());
+      if (prevVisibleId) {
+        const target = this.#realIndexOf(prevVisibleId);
+        if (target >= 0) this.#cb.onReorderCard?.(card.id, target, this.#owningSid());
+      } else {
+        this.#cb.onMoveCard?.(card.id, -1, this.#owningSid());
+      }
     });
 
     const downBtn = document.createElement("button");
+    downBtn.type = "button";
     downBtn.className = "mm-card-icon-btn updown";
     downBtn.textContent = "↓";
     downBtn.title = "下移";
-    downBtn.disabled = index === total - 1;
+    downBtn.setAttribute("aria-label", "下移");
+    downBtn.disabled = visibleIds ? nextVisibleId === undefined : index === total - 1;
     downBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      this.#cb.onMoveCard?.(card.id, 1, this.#owningSid());
+      if (nextVisibleId) {
+        const nextIndex = this.#realIndexOf(nextVisibleId);
+        // moveCardTo 的下标是「摘掉自己之后」的插入位：插到下一张可见卡后面 = 它的原下标
+        if (nextIndex >= 0) this.#cb.onReorderCard?.(card.id, nextIndex, this.#owningSid());
+      } else {
+        this.#cb.onMoveCard?.(card.id, 1, this.#owningSid());
+      }
     });
 
     const delBtn = document.createElement("button");
+    delBtn.type = "button";
     delBtn.className = "mm-card-icon-btn danger";
     delBtn.textContent = "✕";
     delBtn.title = "删除这张卡";
+    delBtn.setAttribute("aria-label", "删除这张卡");
     delBtn.addEventListener("click", async () => {
+      const preview = plainPreview(card.question || card.answer).slice(0, 24);
       const ok = await confirmDialog({
         title: "删除卡片",
-        message: `删除第 ${index + 1} 张卡？`,
+        message: preview ? `删除「${preview}」这张卡？` : "删除这张卡？",
         okText: "删除",
         danger: true,
       });
@@ -2021,7 +3248,7 @@ export class NoteView {
         card,
         "answer",
         5,
-        "输入要点。选中想盯住的词 → 点「标记」，背的时候可以把它遮住。",
+        "输入要点。选中想盯住的词 → 点「标记」；想遮住时才揭晓的内容用〖〗包起来。",
         () => refreshCount(),
       );
       const qTa = qArea.ta;
@@ -2046,27 +3273,35 @@ export class NoteView {
       const tools = document.createElement("div");
       tools.className = "mm-cloze-tools";
 
-      // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留
-      const markBtn = document.createElement("button");
-      markBtn.className = "mm-btn mm-btn-sm mm-kw-bottom-mark";
-      markBtn.textContent = "标记关键词";
-      markBtn.title = "选中文字后点这里包上【】；没选就插入空标记，光标已经在括号里，直接填词";
+      // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留。
+      // 下拉选标成哪一类：关键词【】（盯住的词）或 隐藏〖〗（遮罩时才收成 ▢、点一下揭晓）。
+      const markKind = document.createElement("select");
+      markKind.className = "mm-btn mm-btn-sm mm-kw-bottom-mark";
+      markKind.title = "先选中文字，再选包成哪类标记";
+      const optKw = document.createElement("option");
+      optKw.value = "kw";
+      optKw.textContent = "标成关键词【】";
+      const optHide = document.createElement("option");
+      optHide.value = "hide";
+      optHide.textContent = "标成隐藏〖〗";
+      markKind.append(optKw, optHide);
 
       const kwCount = document.createElement("span");
       kwCount.className = "mm-cloze-count";
       refreshCount = (): void => {
         const n = countMarks(qTa.value) + countMarks(aTa.value);
-        kwCount.textContent = n > 0 ? `${n} 处关键词` : "还没标关键词";
+        const h = countHides(qTa.value) + countHides(aTa.value);
+        kwCount.textContent =
+          h > 0 ? `${n} 处关键词 · ${h} 处隐藏` : n > 0 ? `${n} 处关键词` : "还没标关键词";
       };
 
-      // 用 mousedown 阻止默认，别让按钮抢走 textarea 的选区
-      markBtn.addEventListener("mousedown", (e) => e.preventDefault());
-      markBtn.addEventListener("click", () => {
+      const insertMark = (kind: "kw" | "hide"): void => {
         const ta = target;
         const start = ta.selectionStart ?? ta.value.length;
         const end = ta.selectionEnd ?? start;
         const selected = ta.value.slice(start, end);
-        const inserted = selected ? `【${selected}】` : "【】";
+        const [open, close] = kind === "hide" ? ["〖", "〗"] : ["【", "】"];
+        const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
         ta.setRangeText(inserted, start, end, "end");
         const caret = selected ? start + inserted.length - 1 : start + 1;
         ta.focus();
@@ -2076,9 +3311,23 @@ export class NoteView {
         refreshCount();
         if (field === "question") qArea.sync();
         else aArea.sync();
-      });
+      };
 
-      tools.append(markBtn, kwCount);
+      // 用 mousedown 阻止默认，别让下拉抢走 textarea 的选区
+      markKind.addEventListener("mousedown", (e) => e.preventDefault());
+      // 手机下拉菜单里点回「当前已选中」的项不会触发 change，所以连 click 一起听；
+      // 一次选择里两者可能先后都到，用时间戳去重，保证只标一次
+      let lastApplyAt = 0;
+      const applyKind = (): void => {
+        const now = Date.now();
+        if (now - lastApplyAt < 80) return;
+        lastApplyAt = now;
+        insertMark(markKind.value === "hide" ? "hide" : "kw");
+      };
+      markKind.addEventListener("change", applyKind);
+      markKind.addEventListener("click", applyKind);
+
+      tools.append(markKind, kwCount);
       fields.append(tools);
       refreshCount();
     } else {
@@ -2307,7 +3556,9 @@ export class NoteView {
         return;
       }
       const index = this.#dropIndexOf(list, row, drag.startPos);
-      if (index !== drag.startIndex) this.#cb.onReorderCard?.(drag.cardId, index, this.#owningSid());
+      if (index >= 0 && index !== drag.startIndex) {
+        this.#cb.onReorderCard?.(drag.cardId, index, this.#owningSid());
+      }
     };
 
     // 只留手柄上的 pointerdown；move / up / cancel 全挂 window：
@@ -2454,23 +3705,51 @@ export class NoteView {
 
     // 显示层的正文要跟字立刻变（它就是用户看见的那行字），但「让出滚动条宽度」
     // 要读布局：放到下一帧合一次，别让每一下敲字都同步拉一次重排（老机型打字发黏）
-    let insetRight = "";
-    let geoQueued = false;
-    const syncGeometry = (): void => {
-      geoQueued = false;
+    const layer = new KwLayer();
+    let syncFrame = 0;
+    let area!: KeywordArea;
+
+    /** 量一次让位宽度（纯读）：右边框 + 纵向滚动条占掉的那条 */
+    const measureInset = (): number => {
       // 手机端 .mm-kw-highlight 被 CSS 整个 display:none 掉，算出来的几何没人看得见；
       // 而这里要 getComputedStyle + 读 offsetWidth/clientWidth，是强制同步布局，白烧
-      if (isPhone()) return;
+      if (isPhone()) return -1;
       const cs = getComputedStyle(ta);
       const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
       const borderRight = parseFloat(cs.borderRightWidth) || 0;
       // 出现纵向滚动条后正文变窄，显示层也要让出同样的宽度，否则折行错位
-      const gutter = Math.max(0, ta.offsetWidth - ta.clientWidth - borderLeft - borderRight);
-      const right = `${borderRight + gutter}px`;
-      if (right !== insetRight) {
-        insetRight = right;
-        display.style.right = right;
+      return insetPx(borderLeft, borderRight, ta.offsetWidth, ta.clientWidth);
+    };
+
+    /** 把量到的让位宽度写回显示层（纯写，值没变就不动 DOM） */
+    const applyInset = (px: number): void => {
+      const next = layer.insetToWrite(px);
+      if (next !== null) display.style.right = next;
+    };
+
+    /** 排进几何合批：正文变了就排（下一帧统一量一次） */
+    const queueGeometry = (): void => {
+      // 正文变了 → 折行变了 → 纵向滚动条出没可能变了 → 这一张的让位宽度得重量
+      area.geoStamp = -1;
+      this.#queueKeywordGeometry(area);
+    };
+
+    const paint = (): void => {
+      if (isPhone()) return;
+      // 正文没变：只同步滚动，不重建显示层。每张卡各有一层高亮，
+      // 重建一次就是一次 HTML 解析 + 一次布局 —— 只重建被改的那一张，别的卡一块都不碰
+      if (!layer.commit(ta.value)) {
+        display.scrollTop = ta.scrollTop;
+        display.scrollLeft = ta.scrollLeft;
+        return;
       }
+      const next = layer.htmlToWrite(keywordMarkup(ta.value));
+      if (next !== null) display.innerHTML = next;
+      display.scrollTop = ta.scrollTop;
+      display.scrollLeft = ta.scrollLeft;
+      // 正文变了：折行变了，滚动条出没可能变了 → 这一张的让位宽度要重量。
+      // 排进合批（下一帧统一量），不在这里同步读布局
+      queueGeometry();
     };
 
     const sync = (): void => {
@@ -2478,16 +3757,16 @@ export class NoteView {
       // innerHTML 解析 + 强制布局。早退放在方法内部，这样 #syncFields 等所有调用点
       // 都一起受益。跨回桌面时由构造函数里 PHONE_MEDIA 的 change 监听补一次。
       if (isPhone()) return;
-      display.innerHTML = keywordMarkup(ta.value);
-      display.scrollTop = ta.scrollTop;
-      display.scrollLeft = ta.scrollLeft;
-      if (!geoQueued) {
-        geoQueued = true;
-        requestAnimationFrame(syncGeometry);
-      }
+      // 同一帧里连续输入 / 外部同步合并成一次；内容没变直接跳过
+      if (syncFrame) return;
+      syncFrame = requestAnimationFrame(() => {
+        syncFrame = 0;
+        paint();
+      });
     };
 
-    this.#kwAreas.set(ta, { ta, cardId: card.id, field, refresh, sync, syncGeometry });
+    area = { ta, cardId: card.id, field, refresh, sync, measureInset, applyInset, geoStamp: -1 };
+    this.#kwAreas.set(ta, area);
 
     ta.addEventListener("input", () => {
       this.#queueUpdate(card.id, { [field]: ta.value });
@@ -2510,13 +3789,90 @@ export class NoteView {
     return { wrap, ta, sync };
   }
 
+  /**
+   * 整屏重扫几何：卡库重画、窗口尺寸变了之后用
+   *
+   * 口径：一次量完整屏 —— 先把整屏的让位宽度都量出来，再统一写回去。
+   * 原来是一张一张「量→写」：写会让布局失效，下一张的读就被逼成一次强制回流，
+   * 200 张卡就是 200 次强制布局，整屏滚动会明显发涩。
+   * 这里只量几何，不碰高亮正文：重建正文是另一件事（见 paint）。
+   */
   #syncKeywordGeometry(): void {
     // 手机端整层镜像被 CSS 藏掉，几何算出来没有任何人用；而这里每个 textarea 都要
     // 强制同步布局，100 张问答卡 = 200 次查询挤在同一帧。跨回桌面由构造函数里
-    // PHONE_MEDIA 的 change 监听逐个补 sync()（sync 内部会重排 syncGeometry）。
+    // PHONE_MEDIA 的 change 监听逐个补 sync()（sync 内部会重排几何）。
     if (isPhone()) return;
+    // 合到下一帧再量：列表刚建完就同步读布局会把整趟渲染卡在强制回流上
+    if (this.#kwScanFrame) return;
+    this.#kwScanFrame = requestAnimationFrame(() => {
+      this.#kwScanFrame = 0;
+      if (isPhone()) return;
+      const areas: KeywordArea[] = [];
+      for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
+        const area = this.#kwAreas.get(ta);
+        if (area) areas.push(area);
+      }
+      this.#measureKeywordAreas(areas);
+    });
+  }
+
+  /** 把这一张排进几何合批：下一帧统一量一次 */
+  #queueKeywordGeometry(area: KeywordArea): void {
+    this.#kwGeoPending.set(area.ta, area);
+    this.#scheduleKeywordGeometry();
+  }
+
+  /** 排合批那一帧：同一批里已经排过的就不再重复排 */
+  #scheduleKeywordGeometry(): void {
+    if (this.#kwGeoFrame) return;
+    this.#kwGeoFrame = requestAnimationFrame(() => {
+      this.#kwGeoFrame = 0;
+      this.#flushKeywordGeometry();
+    });
+  }
+
+  /** 合批那一帧：把排队的那些量一遍 */
+  #flushKeywordGeometry(): void {
+    if (isPhone()) return;
+    const pending = [...this.#kwGeoPending.values()];
+    this.#kwGeoPending.clear();
+    this.#measureKeywordAreas(pending);
+  }
+
+  /**
+   * 量这一批的让位宽度：缓存作数的直接跳过，剩下的先全量再全写
+   *
+   * 口径：
+   *   - 布局代号没变的（缓存还有效）不读布局，也就不强制重排
+   *   - 要量的先全部量完再统一写：N 张卡只强制一次布局，不是一张卡一次
+   */
+  #measureKeywordAreas(areas: KeywordArea[]): void {
+    const epoch = this.#kwGeoEpoch.current;
+    const stale = staleAreas(areas, (a) => a.geoStamp, epoch).filter((a) => a.ta.isConnected);
+    measureThenApply(
+      stale,
+      (area) => area.measureInset(),
+      (area, px) => {
+        area.geoStamp = epoch;
+        area.applyInset(px);
+      },
+    );
+  }
+
+  /**
+   * 布局变了：几何缓存一律作废
+   *
+   * 什么算布局变了：换主题 / 换字号 / 字体加载完 / 窗口尺寸变了 / 筛选换了。
+   * 代号 +1 之后，之前量过的让位宽度就不作数了；屏上还挂着的那些排进合批，
+   * 下一帧重量一遍（一批一次强制布局，不是一张卡一次）。
+   */
+  #invalidateKeywordGeometry(): void {
+    this.#kwGeoEpoch.invalidate();
     for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
-      this.#kwAreas.get(ta)?.syncGeometry();
+      const area = this.#kwAreas.get(ta);
+      if (!area) continue;
+      area.geoStamp = -1;
+      this.#queueKeywordGeometry(area);
     }
   }
 
@@ -2568,7 +3924,7 @@ export class NoteView {
     this.#markFloat.classList.remove("on");
   }
 
-  #markSelection(): void {
+  #markSelection(kind: "kw" | "hide"): void {
     const ctx = this.#markCtx;
     if (!ctx) return;
     const ta = ctx.ta;
@@ -2579,7 +3935,8 @@ export class NoteView {
       return;
     }
     const selected = ta.value.slice(start, end);
-    const inserted = `【${selected}】`;
+    const [open, close] = kind === "hide" ? ["〖", "〗"] : ["【", "】"];
+    const inserted = `${open}${selected}${close}`;
     ta.setRangeText(inserted, start, end, "end");
     const caret = start + inserted.length - 1;
     ta.focus();
@@ -2600,6 +3957,7 @@ export class NoteView {
     }
     Object.assign(item.patch, patch);
     if (item.timer) clearTimeout(item.timer);
+    // 220ms（不是 200）：多出来的这点让连续打字更容易并成一次写库
     item.timer = setTimeout(() => this.#flushCard(cardId), 220);
   }
 
@@ -2644,6 +4002,7 @@ export class NoteView {
       allRevealed: false,
       kwHidden: false,
       kwRevealed: new Set(),
+      hideRevealed: new Set(),
       starOnly: false,
       shuffle: false,
       chapterId,
@@ -2663,9 +4022,15 @@ export class NoteView {
 
     // 每翻一页都会整屏重画，按 id 线性找会把大卡库翻成 O(m·n)
     const byId = new Map(note.cards.map((c) => [c.id, c]));
-    const cards = s.ids
-      .map((id) => byId.get(id))
-      .filter((c): c is Card => Boolean(c));
+    // 删除的卡会让索引错位：顺手把 s.ids 同步成现存卡，保证 index/进度/翻页都按同一份列表算
+    const cards = s.ids.map((id) => byId.get(id)).filter((c): c is Card => Boolean(c));
+    const aliveIds = cards.map((c) => c.id);
+    if (aliveIds.length !== s.ids.length) {
+      const curId = s.ids[s.index];
+      const nextIndex = curId ? aliveIds.indexOf(curId) : -1;
+      s.ids = aliveIds;
+      s.index = nextIndex >= 0 ? nextIndex : Math.min(s.index, Math.max(0, cards.length - 1));
+    }
 
     if (cards.length === 0) {
       this.#study = null;
@@ -2792,12 +4157,13 @@ export class NoteView {
     flipBtn.addEventListener("click", () => this.#toggleFlip());
 
     const kwCount = type === "basic" ? countMarks(card.answer) : 0;
+    const hideCount = type === "basic" ? countHides(card.question) + countHides(card.answer) : 0;
     const kwBtn = document.createElement("button");
     kwBtn.className = "mm-btn mm-btn-sm";
     kwBtn.dataset.role = "kw";
-    kwBtn.textContent = s.kwHidden ? "📌 放出关键词" : "📌 遮住关键词";
-    kwBtn.title = "背的时候把关键词收成 ▢，想不起来再点开";
-    kwBtn.style.display = kwCount > 0 && s.flipped ? "" : "none";
+    kwBtn.textContent = s.kwHidden ? "📌 放出标记" : "📌 遮住标记";
+    kwBtn.title = "背的时候把【关键词】和〖隐藏〗收成 ▢，想不起来再点开";
+    kwBtn.style.display = (kwCount + hideCount > 0 && s.flipped) ? "" : "none";
     kwBtn.addEventListener("click", () => this.#toggleKwHidden());
 
     const hint = document.createElement("span");
@@ -2910,7 +4276,9 @@ export class NoteView {
       const q = document.createElement("div");
       q.className = "mm-study-question";
       if (card.question.trim()) {
-        this.#appendMarks(q, card, "question", { mask: false, holes: false });
+        // 正面同样吃「遮住标记」：问题里标了〖…〗的段，遮住时收成 ▢、点一下单独揭晓；
+        // 没打开遮罩时照常显示（不强制隐藏正面）。
+        this.#appendMarks(q, card, "question", { mask: Boolean(s?.kwHidden), holes: false });
       } else {
         q.textContent = "（未填写问题）";
       }
@@ -2974,50 +4342,20 @@ export class NoteView {
     card: Pick<Card, "id" | "answer">,
     opts: { revealAll: boolean; interactive: boolean },
   ): void {
-    const text = card.answer;
-    const holes = findHoles(text);
-
-    if (holes.length === 0) {
-      parent.append(document.createTextNode(text));
-      return;
-    }
-
-    let cursor = 0;
-    holes.forEach((hole, i) => {
-      if (hole.start > cursor) {
-        parent.append(document.createTextNode(text.slice(cursor, hole.start)));
-      }
-
-      const s = this.#study;
-      const key = `${card.id}:${i}`;
-      const revealed = opts.revealAll || Boolean(s?.revealed.has(key));
-
-      const span = document.createElement("span");
-      span.className = "mm-cloze" + (revealed ? " revealed" : "") + (!hole.answer ? " blank" : "");
-      span.textContent = revealed ? hole.raw : maskHole(hole.answer);
-      span.title = revealed ? (opts.interactive ? "点击遮住" : "已揭示") : "点击揭示";
-
-      if (opts.interactive) {
-        span.classList.add("can-click");
-        span.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.#toggleHole(card, key);
-        });
-      }
-
-      parent.append(span);
-      cursor = hole.end;
+    appendClozeText(parent, card.answer, {
+      revealed: (i) =>
+        opts.revealAll || Boolean(this.#study?.revealed.has(`${card.id}:${i}`)),
+      interactive: opts.interactive,
+      onToggle: (i) => this.#toggleHole(card, `${card.id}:${i}`),
+      title: (revealed) =>
+        revealed ? (opts.interactive ? "点击遮住" : "已揭示") : "点击揭示",
     });
-
-    if (cursor < text.length) {
-      parent.append(document.createTextNode(text.slice(cursor)));
-    }
   }
 
   /**
-   * 渲染带【关键词】的文本
+   * 渲染带【关键词】/〖隐藏〗的文本
    *
-   * mask = 遮住状态：关键词收成 ▢，点一个放一个。此时点击必须被 span 吃掉，
+   * mask = 遮住状态：关键词和隐藏段都收成 ▢，点一个放一个。此时点击必须被 span 吃掉，
    * 否则会冒到背面上去触发「翻回正面」。
    * holes = 普通文本段里还可能夹着（）挖空（答案有，问题没有）。
    */
@@ -3027,47 +4365,34 @@ export class NoteView {
     field: "question" | "answer",
     opts: { mask: boolean; holes: boolean },
   ): void {
-    const text = card[field];
-    const marks = findMarks(text);
-    if (marks.length === 0) {
-      this.#appendPlain(parent, text, opts.holes);
-      return;
-    }
-
-    const s = this.#study;
-    let cursor = 0;
-    marks.forEach((m, i) => {
-      if (m.start > cursor) {
-        this.#appendPlain(parent, text.slice(cursor, m.start), opts.holes);
-      }
-
-      const key = `${card.id}:${i}`;
-      const shown = !opts.mask || Boolean(s?.kwRevealed.has(key));
-
-      const span = document.createElement("span");
-      span.className = "mm-kw" + (shown ? "" : " masked");
-      span.textContent = shown ? m.text : maskBlocks(m.text.length);
-      span.title = opts.mask ? (shown ? "点击遮住" : "点击揭示") : "关键词";
-
-      if (opts.mask) {
-        span.classList.add("can-click");
-        span.addEventListener("click", (e) => {
-          e.stopPropagation();
-          const st = this.#study;
-          if (!st) return;
-          if (st.kwRevealed.has(key)) st.kwRevealed.delete(key);
-          else st.kwRevealed.add(key);
-          this.#refreshBackBody();
-        });
-      }
-
-      parent.append(span);
-      cursor = m.end;
+    // 点开/收起之后重建的是「当前渲染的这面」：正面（问答卡问题）or 背面
+    const refresh =
+      field === "question" && !this.#study?.flipped
+        ? () => this.#refreshFrontCloze()
+        : () => this.#refreshBackBody();
+    appendMarkText(parent, card[field], {
+      shown: (i) =>
+        !opts.mask || Boolean(this.#study?.kwRevealed.has(`${card.id}:${i}`)),
+      interactive: opts.mask,
+      onToggle: (i) => {
+        const st = this.#study;
+        if (!st) return;
+        const key = `${card.id}:${i}`;
+        if (st.kwRevealed.has(key)) st.kwRevealed.delete(key);
+        else st.kwRevealed.add(key);
+        refresh();
+      },
+      hideShown: (i) => !opts.mask || Boolean(this.#study?.hideRevealed.has(`${card.id}:${i}`)),
+      onToggleHide: (i) => {
+        const st = this.#study;
+        if (!st) return;
+        const key = `${card.id}:${i}`;
+        if (st.hideRevealed.has(key)) st.hideRevealed.delete(key);
+        else st.hideRevealed.add(key);
+        refresh();
+      },
+      plain: (p, t) => this.#appendPlain(p, t, opts.holes),
     });
-
-    if (cursor < text.length) {
-      this.#appendPlain(parent, text.slice(cursor), opts.holes);
-    }
   }
 
   #appendPlain(parent: HTMLElement, text: string, holes: boolean): void {
@@ -3108,6 +4433,7 @@ export class NoteView {
     s.allRevealed = false;
     s.kwHidden = false;
     s.kwRevealed.clear();
+    s.hideRevealed.clear();
   }
 
   /** 当前正在背的那张卡 */
@@ -3127,12 +4453,14 @@ export class NoteView {
     this.#syncStudyControls();
   }
 
-  /** 问答卡背面：遮住 / 放出【关键词】 */
+  /** 问答卡：遮住 / 放出【关键词】和〖隐藏〗（正面问题、背面答案一起） */
   #toggleKwHidden(): void {
     const s = this.#study;
     if (!s) return;
     s.kwHidden = !s.kwHidden;
     s.kwRevealed.clear();
+    s.hideRevealed.clear();
+    this.#refreshFrontCloze();
     this.#refreshBackBody();
     this.#syncStudyControls();
   }
@@ -3182,8 +4510,10 @@ export class NoteView {
     const kwBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="kw"]');
     if (kwBtn) {
       const kwCount = card && !isCloze ? countMarks(card.answer) : 0;
-      kwBtn.style.display = kwCount > 0 && s.flipped ? "" : "none";
-      kwBtn.textContent = s.kwHidden ? "📌 放出关键词" : "📌 遮住关键词";
+      const hideCount =
+        card && !isCloze ? countHides(card.question) + countHides(card.answer) : 0;
+      kwBtn.style.display = (kwCount + hideCount > 0 && s.flipped) ? "" : "none";
+      kwBtn.textContent = s.kwHidden ? "📌 放出标记" : "📌 遮住标记";
     }
 
     const inner = this.#content.querySelector(".mm-flip-inner");
@@ -3216,6 +4546,7 @@ export class NoteView {
       allRevealed: false,
       kwHidden: false,
       kwRevealed: new Set(),
+      hideRevealed: new Set(),
       starOnly,
       shuffle,
       chapterId,
@@ -3261,19 +4592,58 @@ export class NoteView {
 
   #onKeyDown(e: KeyboardEvent): void {
     // 科目弹层盖在最上面：Esc 先收它，别一路顺手把背诵也退了（它只有点遮罩这一条关法）
+    // （浮层栈已经先收它了，这里是兜底）
     if (e.key === "Escape" && !this.#sheetWrap.hidden) {
       e.preventDefault();
       this.#closeSubjectSheet();
       return;
     }
+    if (e.defaultPrevented) return;
+    if (e.isComposing || e.key === "Process") return;
+    // 长按连发：翻面 / 切换揭示不值得连发，下一张卡会瞬间跳过去
+    if (e.repeat) return;
+    // 模态框 / 菜单 / 浮层盖在背卡片上：左右键 / 空格不该穿透去翻背后的卡
+    if (document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-card-peek")) return;
+    // 卡片正上方如果压着一块可见的帘子（抽屉遮罩、手机「＋」弹层），也不该翻
+    for (const veil of document.querySelectorAll<HTMLElement>(
+      ".mm-rail-scrim, .mm-sheet-mask, .mm-menu-scrim",
+    )) {
+      if (veil.isConnected && getComputedStyle(veil).pointerEvents !== "none") return;
+    }
     const s = this.#study;
-    if (!s) return;
+    if (!s) {
+      // 手机卡库的翻页容器里：上下键 = 上一张 / 下一张（桌面没这块，自然走不到）
+      if (this.pane.classList.contains("feeding") && this.#feedScroller?.isConnected) {
+        // 科目弹层开着时别穿透去翻背后的卡（它的遮罩不在上面那串 veil 里）
+        if (!this.#sheetWrap.hidden) return;
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+        if (e.key === "ArrowDown" || e.key === "PageDown") {
+          e.preventDefault();
+          this.#pageFeed(1);
+          return;
+        }
+        if (e.key === "ArrowUp" || e.key === "PageUp") {
+          e.preventDefault();
+          this.#pageFeed(-1);
+          return;
+        }
+      }
+      return;
+    }
     if (this.pane.style.display === "none") return;
     if (!this.pane.isConnected) return;
 
     const target = e.target instanceof HTMLElement ? e.target : null;
     if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
-    if ((e.key === " " || e.key === "Enter") && target?.closest("button")) return;
+    if (
+      (e.key === " " || e.key === "Enter") &&
+      target?.closest(
+        "button, a, summary, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='radio'], [role='switch'], [role='checkbox']",
+      )
+    ) {
+      return;
+    }
 
     if (e.key === "Escape") {
       e.preventDefault();

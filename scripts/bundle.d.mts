@@ -11,4 +11,24 @@ export interface BundleResult {
   order: string[];
 }
 
-export declare function bundle(): BundleResult;
+export interface BundleOptions {
+  /** 项目根（默认 process.cwd()），测试用临时 fixture */
+  root?: string;
+  /** 编译产物目录（默认 join(root, "dist/web")） */
+  dist?: string;
+  /** false = 跳过 build.json 清单比对（配合 root/dist 覆盖做 fixture 测试） */
+  verifyManifest?: boolean;
+}
+
+export declare function bundle(options?: BundleOptions): BundleResult;
+
+/** 检查产物代码区是否残留模块语法（模板文本 / 字符串里的不算）；干净返回 null */
+export declare function findResidualModuleSyntax(code: string): string | null;
+
+/**
+ * 把模块路径编码成一个合法且唯一的标识符片段
+ *
+ * 单射：不同路径不会撞出同一个名字（老做法把所有非 [\w$] 换成 "_"，
+ * "a-b.js" 与 "a_b.js" 会撞）。
+ */
+export declare function encodeModulePath(rel: string): string;

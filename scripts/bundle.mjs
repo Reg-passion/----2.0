@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
+import { collectSourceFiles, sourceFingerprint } from "./build-info.mjs";
 
 /**
  * 零依赖 ESM 单文件打包
@@ -43,18 +44,215 @@ const UNSUPPORTED_IMPORT_RE = /^[ \t]*import\s+(?:\*\s+as\s+\w+|\w+)\s*(?:,\s*\{
  * 剥的时候只删 `export ` 这个前缀（含其后的空白），关键字和名字原样留着：
  * 之前试过把关键字一起换成 `$1$2`，结果 `function emptyMapDoc` 变成 `emptyMapDoc(`，语法直接崩。
  */
-const EXPORT_DECL_RE = /^([ \t]*)export\s+(?=(?:const|let|var|class|async\s+function|function)\b)/gm;
+const EXPORT_DECL_RE =
+  /^([ \t]*)(\*\/[ \t]*)?export\s+(?=(?:const|let|var|class|async\s+function|function)\b)/gm;
 /** 用来看「这个模块导出了哪些名字」，只在统计导出表时用 */
 const EXPORT_NAME_RE =
   /^[ \t]*export\s+(?:(?:const|let|var|class)\s+|(?:async\s+)?function\s*\*?\s*)([\w$]+)/gm;
-/** `export { a, b as c };` 聚合导出 */
-const EXPORT_LIST_RE = /^[ \t]*export\s*\{([^}]*)\};?[ \t]*$/gm;
+/**
+ * `export { a, b as c };` 聚合导出
+ *
+ * ★ 行尾可以带一句 `// 说明`：早先用 `...$` 收尾，`export {a}; // 说明` 就整行不匹配 ——
+ *   导出表里少这一项、剥导出时也剥不掉，最后报「拼接不完整」这种看不懂的错。
+ *   这里用前瞻把行尾注释排除在匹配之外（注释本身留在产物里，只剥 export 那段）。
+ */
+const EXPORT_LIST_RE = /^[ \t]*export\s*\{([^}]*)\};?[ \t]*(?=\/\/|$)/gm;
 /** 任何其它 export 形态都拒绝 */
 const OTHER_EXPORT_RE = /^[ \t]*export\s+(?:default|\*)/m;
+/**
+ * `export { a } from "./b.js"` 再导出
+ *
+ * ★ 这种形态既不匹配 EXPORT_LIST_RE（导出表要跨模块转发）也不匹配 OTHER_EXPORT_RE，
+ *   旧版会把它静默漏掉 —— 直到最后「产物里还有残留的export 语句」才报错，
+ *   报错点离真正的问题很远。这里提前识别，给一句人话。
+ */
+const REEXPORT_RE = /^[ \t]*export\s*\{[^}]*\}\s*from\s*["']/m;
 const DYNAMIC_IMPORT_RE = /(?:^|[^.\w$])import\s*\(/m;
+const IMPORT_META_RE = /(?:^|[^.\w$])import\s*\.\s*meta\b/m;
 
-function readModule(rel) {
-  const abs = join(DIST, rel);
+/** 判断这个位置上的 `/` 是正则字面量开头还是除号（向后看上一个有效记号） */
+function isRegexStart(src, i) {
+  let j = i - 1;
+  while (j >= 0 && /\s/.test(src[j])) j--;
+  if (j < 0) return true;
+  const ch = src[j];
+  if ("=(:,[!&|?{};>~+-*%^`".includes(ch)) return true;
+  if (/[\w$]/.test(ch)) {
+    let k = j;
+    while (k >= 0 && /[\w$]/.test(src[k])) k--;
+    const word = src.slice(k + 1, j + 1);
+    return [
+      "return",
+      "typeof",
+      "case",
+      "delete",
+      "in",
+      "of",
+      "void",
+      "instanceof",
+      "new",
+      "do",
+      "else",
+      "yield",
+      "await",
+    ].includes(word);
+  }
+  return false;
+}
+
+/**
+ * 标出源码里真正属于代码的字符（1 = 代码，0 = 注释 / 字符串 / 模板字面量文本 / 正则）
+ *
+ * 后面的 import / export 正则改写只对 mask 为 1 的位置动手，避免把模板字符串或注释里的
+ * `export ...` 文本当成真语句删掉。模板里的 `${...}` 表达式照样算代码。
+ */
+function codeMask(src) {
+  const code = new Uint8Array(src.length);
+  const n = src.length;
+  let i = 0;
+
+  function skipLineComment() {
+    i += 2;
+    while (i < n && src[i] !== "\n") i++;
+  }
+  function skipBlockComment() {
+    i += 2;
+    while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+    i = Math.min(n, i + 2);
+  }
+  function skipString(q) {
+    i++;
+    while (i < n) {
+      if (src[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (src[i] === q) {
+        i++;
+        return;
+      }
+      i++;
+    }
+  }
+  function skipRegex() {
+    i++;
+    let inClass = false;
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) {
+        i++;
+        return;
+      }
+      i++;
+    }
+  }
+  function scanTemplate() {
+    i++;
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        i++;
+        return;
+      }
+      if (c === "$" && src[i + 1] === "{") {
+        // ${ 本身也算代码区：否则紧贴花括号的 `import(` / `import.meta` 匹配起点落在 mask=0 的 { 上会被漏检
+        code[i] = 1;
+        code[i + 1] = 1;
+        i += 2;
+        scanCode(true);
+        continue;
+      }
+      i++;
+    }
+  }
+  function scanCode(stopAtBrace) {
+    let depth = 0;
+    while (i < n) {
+      const c = src[i];
+      if (c === "/" && src[i + 1] === "/") {
+        skipLineComment();
+        continue;
+      }
+      if (c === "/" && src[i + 1] === "*") {
+        skipBlockComment();
+        continue;
+      }
+      if (c === "/" && isRegexStart(src, i)) {
+        skipRegex();
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        skipString(c);
+        continue;
+      }
+      if (c === "`") {
+        scanTemplate();
+        continue;
+      }
+      if (c === "{") {
+        depth++;
+        code[i] = 1;
+        i++;
+        continue;
+      }
+      if (c === "}") {
+        if (stopAtBrace && depth === 0) {
+          code[i] = 1;
+          i++;
+          return;
+        }
+        if (depth > 0) depth--;
+        code[i] = 1;
+        i++;
+        continue;
+      }
+      code[i] = 1;
+      i++;
+    }
+  }
+
+  scanCode(false);
+  return code;
+}
+
+/** 正则只取起点落在代码区的匹配 */
+function* codeMatches(src, re, mask) {
+  const copy = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+  for (const m of src.matchAll(copy)) {
+    if (mask[m.index]) yield m;
+  }
+}
+
+function hasCodeMatch(src, re, mask) {
+  for (const m of codeMatches(src, re, mask)) {
+    if (m) return true;
+  }
+  return false;
+}
+
+function replaceCode(src, re, replacer) {
+  const mask = codeMask(src);
+  let out = "";
+  let last = 0;
+  for (const m of codeMatches(src, re, mask)) {
+    out += src.slice(last, m.index) + replacer(m);
+    last = m.index + m[0].length;
+  }
+  return out + src.slice(last);
+}
+
+function readModule(dist, rel) {
+  const abs = join(dist, rel);
   if (!existsSync(abs)) throw new Error(`[bundle] 找不到模块：${rel}`);
   return readFileSync(abs, "utf8");
 }
@@ -80,38 +278,58 @@ function parseNames(list) {
 }
 function importsOf(rel, src) {
   const out = [];
-  IMPORT_RE.lastIndex = 0;
-  for (const m of src.matchAll(IMPORT_RE)) {
-    const target = posix.normalize(posix.join(posix.dirname(rel), m[2]));
+  const mask = codeMask(src);
+  for (const m of codeMatches(src, IMPORT_RE, mask)) {
+    const target = resolveTarget(rel, m[2]);
     out.push({ target, names: parseNames(m[1]) });
   }
-  SIDE_EFFECT_RE.lastIndex = 0;
-  for (const m of src.matchAll(SIDE_EFFECT_RE)) {
-    const target = posix.normalize(posix.join(posix.dirname(rel), m[1]));
+  for (const m of codeMatches(src, SIDE_EFFECT_RE, mask)) {
+    const target = resolveTarget(rel, m[1]);
     if (!out.some((x) => x.target === target)) out.push({ target, names: [] });
   }
   return out;
 }
 
-/** 收集本模块自己声明的导出名：`export function f` / `export const X` / `export { a, b as c }` */
+/**
+ * 把 import 说明符解析成产物目录内的相对路径
+ *
+ * ★ 必须挡住越界的说明符：`../../../../etc/hosts.js` 这种会在 join 之后
+ *   变成一个跑到产物目录外面的路径，读文件时就会把仓库外的文件读进产物。
+ *   现在越界直接报错，不给「读到了再说」的机会。
+ */
+function resolveTarget(rel, spec) {
+  const target = posix.normalize(posix.join(posix.dirname(rel), spec));
+  if (target.startsWith("/") || target === ".." || target.startsWith("../")) {
+    throw new Error(`[bundle] ${rel} 的导入越出了产物目录：${spec}`);
+  }
+  return target;
+}
+
+/**
+ * 收集本模块导出的 { local, exported }：
+ * `export function f` → { f, f }；`export { a as b }` → { a, b }
+ */
 function exportsOf(src) {
-  const names = new Set();
-  EXPORT_NAME_RE.lastIndex = 0;
-  for (const m of src.matchAll(EXPORT_NAME_RE)) names.add(m[1]);
-  EXPORT_LIST_RE.lastIndex = 0;
-  for (const m of src.matchAll(EXPORT_LIST_RE)) {
+  const byExported = new Map();
+  const mask = codeMask(src);
+  for (const m of codeMatches(src, EXPORT_NAME_RE, mask)) {
+    byExported.set(m[1], { local: m[1], exported: m[1] });
+  }
+  for (const m of codeMatches(src, EXPORT_LIST_RE, mask)) {
     for (const part of m[1].split(",")) {
       const t = part.trim();
       if (!t) continue;
       const as = t.split(/\s+as\s+/);
-      names.add((as[1] ?? as[0]).trim());
+      const local = (as[0] ?? "").trim();
+      const exported = (as[1] ?? as[0] ?? "").trim();
+      if (local && exported) byExported.set(exported, { local, exported });
     }
   }
-  return [...names];
+  return [...byExported.values()];
 }
 
 /** 拓扑排序：依赖排在使用者前面。DFS 顺带查环。 */
-function topoSort(entry) {
+function topoSort(entry, dist) {
   const order = [];
   const state = new Map();
   const stack = [];
@@ -123,15 +341,22 @@ function topoSort(entry) {
       const cycle = [...stack.slice(stack.indexOf(rel)), rel].join(" → ");
       throw new Error(`[bundle] 发现循环依赖，需要真正的打包器：${cycle}`);
     }
-    const src = readModule(rel);
-    if (UNSUPPORTED_IMPORT_RE.test(src)) {
+    const src = readModule(dist, rel);
+    const mask = codeMask(src);
+    if (hasCodeMatch(src, UNSUPPORTED_IMPORT_RE, mask)) {
       throw new Error(`[bundle] ${rel} 用了 default 或命名空间导入，手写打包器不支持`);
     }
-    if (OTHER_EXPORT_RE.test(src)) {
+    if (hasCodeMatch(src, OTHER_EXPORT_RE, mask)) {
       throw new Error(`[bundle] ${rel} 用了 export default / export * from，手写打包器不支持`);
     }
-    if (DYNAMIC_IMPORT_RE.test(src)) {
+    if (hasCodeMatch(src, REEXPORT_RE, mask)) {
+      throw new Error(`[bundle] ${rel} 用了 export { ... } from（再导出），手写打包器不支持`);
+    }
+    if (hasCodeMatch(src, DYNAMIC_IMPORT_RE, mask)) {
       throw new Error(`[bundle] ${rel} 里有动态 import()，需要真正的打包器做分块`);
+    }
+    if (hasCodeMatch(src, IMPORT_META_RE, mask)) {
+      throw new Error(`[bundle] ${rel} 用了 import.meta，普通 <script> 打包不支持`);
     }
     state.set(rel, 1);
     stack.push(rel);
@@ -147,15 +372,33 @@ function topoSort(entry) {
 
 /**
  * 把模块名压成一个合法、唯一、不撞库的标识符
- * `packages/core/src/store/persist.js` → `m$packages_core_src_store_persist`
+ * `packages/core/src/store/persist.js` → `m$packages_2f_core_2f_src_2f_store_2f_persist`
+ *
+ * ★ 编码必须单射（旧版不单射）：旧版把所有非 [\w$] 字符一律换成 "_"，
+ *   于是 packages/core/src/a-b.js 和 packages/core/src/a_b.js 都变成
+ *   m$packages_core_src_a_b —— 两个模块共用一个函数名，产物里第二个悄悄覆盖第一个，
+ *   构建照样报成功，页面上的错却是「某个函数 undefined」。
+ *   现在：普通字母数字与 $ 原样保留，"_" 编码成 "_u"，其它字符编码成 "_xx_"（两位十六进制）。
+ *   解码时 "_" 后面要么是 "u"（还原成 _），要么是十六进制数字到下一个 "_"（还原成那个字符），
+ *   两种形态不会混淆 → 不同路径不会撞出同一个名字。
  */
+export function encodeModulePath(rel) {
+  let out = "";
+  for (const ch of rel.replace(/\.js$/, "")) {
+    if (/[A-Za-z0-9$]/.test(ch)) out += ch;
+    else if (ch === "_") out += "_u";
+    else out += "_" + ch.codePointAt(0).toString(16).padStart(2, "0") + "_";
+  }
+  return out;
+}
+
 function modName(rel) {
-  return "m$" + rel.replace(/\.js$/, "").replace(/[^\w$]/g, "_");
+  return "m$" + encodeModulePath(rel);
 }
 
 /** 模块导出的缓存槽：模块函数只在求值顺序里跑一次，导出表存这里给别的模块解构 */
 function modSlot(rel) {
-  return "$x$" + rel.replace(/\.js$/, "").replace(/[^\w$]/g, "_");
+  return "$x$" + encodeModulePath(rel);
 }
 
 /**
@@ -167,13 +410,16 @@ function modSlot(rel) {
  *   函数对象，解构出来全是 undefined（实测：KEYS 变 undefined，boot() 里 KEYS.db 直接 TypeError）。
  *   模块函数只在按拓扑序求值时跑一次，返回值写进 $x$ 槽，后续谁引用都读槽。
  */
-function wrapModule(rel, src) {
+function wrapModule(rel, src, dist) {
   const exported = exportsOf(src);
   const imports = importsOf(rel, src);
 
-  let body = src.replace(IMPORT_RE, "").replace(SIDE_EFFECT_RE, "").replace(EXPORT_LIST_RE, "");
-  // 只删 `export ` 前缀，关键字与名字原样保留
-  body = body.replace(EXPORT_DECL_RE, "$1");
+  // 每步都重新做一次代码区遮罩（删完上一批语句后下标会变）
+  let body = replaceCode(src, IMPORT_RE, () => "");
+  body = replaceCode(body, SIDE_EFFECT_RE, () => "");
+  body = replaceCode(body, EXPORT_LIST_RE, () => "");
+  // 只删 `export ` 前缀，关键字与名字原样保留（$2 是可能贴在 export 前面的 `*/`）
+  body = replaceCode(body, EXPORT_DECL_RE, (m) => `${m[1]}${m[2] ?? ""}`);
 
   const head = imports
     .flatMap((dep) => {
@@ -185,13 +431,143 @@ function wrapModule(rel, src) {
     })
     .join("\n");
 
-  const tail = exported.length > 0 ? `\nreturn { ${exported.join(", ")} };` : "\nreturn undefined;";
+  const tail =
+    exported.length > 0
+      ? `\nreturn { ${exported
+          .map((e) => (e.local === e.exported ? e.exported : `${e.exported}: ${e.local}`))
+          .join(", ")} };`
+      : "\nreturn undefined;";
 
   return `function ${modName(rel)}() {\n${head}\n${body.trimEnd()}${tail}\n}`;
 }
 
-export function bundle() {
-  const order = topoSort(ENTRY);
+/**
+ * 产物里的孤儿 .js —— 源文件已经删了，产物里还留着
+ *
+ * tsc 不清理旧产物（只有 clean-dist 才清），所以删掉一个 .ts 之后，dist/web 里
+ * 会留着对应的 .js。它不会被拼进 bundle（拓扑序只从入口往下走），但它说明
+ * 「这份产物和当前源码已经不是一份了」—— 那正是最危险的形态：页面跑的是删之前的旧代码。
+ * 以前只查「每个 .ts 有对应 .js」，反过来的孤儿没人查。
+ */
+function findOrphanJs(root, dist) {
+  const orphans = [];
+  const walk = (relDir) => {
+    const abs = join(dist, relDir);
+    let entries;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(rel);
+        continue;
+      }
+      if (!rel.endsWith(".js")) continue;
+      // bundle.js 是拼出来的产物本身，不是某个 .ts 编译出来的，不算孤儿
+      if (rel === "bundle.js") continue;
+      const srcRel = rel.replace(/\.js$/, ".ts");
+      if (!existsSync(join(root, srcRel))) orphans.push(rel);
+    }
+  };
+  walk("");
+  return orphans;
+}
+
+/**
+ * 编译产物新鲜度校验
+ *
+ * tsc 没重跑就拼 bundle.js，等于把旧 JS 换个名字发出去，页面看着是新版实际是老代码。
+ * 这里按源码 mtime 对比对应 dist 产物（.ts 与 .css 都查）；另外默认还核对 build.json 里的源码指纹
+ * （build-assets 自己调用时刚跑完 tsc，传 verifyManifest:false 跳过旧清单比对）。
+ */
+function assertDistFresh(options, root, dist) {
+  const stale = [];
+  for (const rel of collectSourceFiles(root)) {
+    if (rel.endsWith(".ts")) {
+      const jsRel = rel.replace(/\.ts$/, ".js");
+      const jsAbs = join(dist, jsRel);
+      if (!existsSync(jsAbs)) {
+        stale.push(`${jsRel} 缺失`);
+        continue;
+      }
+      const srcMs = statSync(join(root, rel)).mtimeMs;
+      const distMs = statSync(jsAbs).mtimeMs;
+      if (srcMs > distMs + 1) stale.push(`${rel} 比编译产物新`);
+    } else if (rel.endsWith(".css")) {
+      // 样式不进 tsc，是 build-assets 直接拷进产物的：拷贝路径与源文件同相对路径。
+      // 以前这一关只看 .ts，改了样式不重跑构建也照样把旧样式发出去。
+      const cssAbs = join(dist, rel);
+      if (!existsSync(cssAbs)) {
+        stale.push(`${rel} 缺失`);
+        continue;
+      }
+      const srcMs = statSync(join(root, rel)).mtimeMs;
+      const distMs = statSync(cssAbs).mtimeMs;
+      if (srcMs > distMs + 1) stale.push(`${rel} 比产物样式新`);
+    }
+  }
+  if (stale.length > 0) {
+    throw new Error(
+      `[bundle] dist/web 已过期（${stale.slice(0, 5).join("；")}${stale.length > 5 ? ` 等 ${stale.length} 处` : ""}），请先跑 npm run build`,
+    );
+  }
+  const orphans = findOrphanJs(root, dist);
+  if (orphans.length > 0) {
+    throw new Error(
+      `[bundle] dist/web 里有源文件已删的孤儿产物（${orphans.slice(0, 5).join("；")}${orphans.length > 5 ? ` 等 ${orphans.length} 处` : ""}），请先跑 npm run build`,
+    );
+  }
+  if (options.verifyManifest === false) return;
+  const manifest = join(dist, "build.json");
+  if (!existsSync(manifest)) {
+    throw new Error("[bundle] 缺少 dist/web/build.json，请先跑 npm run build");
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(readFileSync(manifest, "utf8"));
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed.sourceHash !== "string" || parsed.sourceHash !== sourceFingerprint(root)) {
+    throw new Error("[bundle] dist/web 的源码指纹与当前源码不一致，请先跑 npm run build");
+  }
+}
+
+/**
+ * 检查拼接后的产物里是否还残留模块语法
+ *
+ * 只看代码区：模板文本 / 字符串 / 注释里出现行首 import/export 是合法内容，不能误报。
+ * 返回残留的类型（给报错用），干净时返回 null。
+ */
+const RESIDUAL_PATTERNS = [
+  ["静态 import", /^[ \t]*import\s*[\{*"']/m],
+  ["export 语句", /^[ \t]*(?:\*\/)?[ \t]*export\s+(?:\{|default|\*|const|let|var|function|class|async)/m],
+];
+
+export function findResidualModuleSyntax(code) {
+  const mask = codeMask(code);
+  for (const [label, re] of RESIDUAL_PATTERNS) {
+    if (hasCodeMatch(code, re, mask)) return label;
+  }
+  return null;
+}
+
+export function bundle(options = {}) {
+  const root = options.root ?? ROOT;
+  const dist = options.dist ?? join(root, "dist/web");
+  assertDistFresh(options, root, dist);
+  const order = topoSort(ENTRY, dist);
+  // 兜底：模块名必须两两不同（编码本身是单射，这里是防以后有人改编码）
+  const nameOwner = new Map();
+  for (const rel of order) {
+    const name = modName(rel);
+    const prev = nameOwner.get(name);
+    if (prev) throw new Error(`[bundle] 模块名冲突：${prev} 与 ${rel} 都编码成 ${name}`);
+    nameOwner.set(name, rel);
+  }
   const parts = [];
 
   parts.push(`/* 由 scripts/bundle.mjs 从 ${order.length} 个 ESM 模块拼成，请勿手改 */`);
@@ -202,7 +578,7 @@ export function bundle() {
 
   for (const rel of order) {
     parts.push(`\n/* ==== ${rel} ==== */`);
-    parts.push(wrapModule(rel, readModule(rel)));
+    parts.push(wrapModule(rel, readModule(dist, rel), dist));
   }
 
   parts.push("\n/* 按拓扑序求值：依赖先于使用者，与浏览器模块求值顺序一致 */");
@@ -212,12 +588,11 @@ export function bundle() {
   const code = parts.join("\n");
 
   // 最后一道保险：拼接后不该再有任何模块语法残留
-  for (const [label, re] of [
-    ["静态 import", /^[ \t]*import\s*[\{*"']/m],
-    ["export 语句", /^[ \t]*export\s+(?:\{|default|\*|const|let|var|function|class|async)/m],
-  ]) {
-    if (re.test(code)) throw new Error(`[bundle] 产物里还有残留的${label}，拼接不完整`);
-  }
+  // `[ \t]*(?:\*\/)?` 不是多余的：tsc 偶尔会把一句 JSDoc 和紧跟的声明挤到同一行
+  // （`… */ export function refSite(`），只认行首白名单的话这种 export 会被漏检，
+  // 产物里留一句 `export` 就是整包 SyntaxError，浏览器白屏而构建照样报成功。
+  const residual = findResidualModuleSyntax(code);
+  if (residual) throw new Error(`[bundle] 产物里还有残留的${residual}，拼接不完整`);
 
   return { code, order };
 }

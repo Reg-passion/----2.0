@@ -1,0 +1,17 @@
+// 测试用到的少量 Node 内置模块声明（仓库不装 @types/node）
+// 独立成「脚本」声明文件：test-globals.d.ts 是模块（export {}），
+// 在模块里的 declare module "node:fs" 会变成模块扩展而不是环境声明。
+
+declare module "node:fs" {
+  export function mkdirSync(path: string, options?: { recursive?: boolean }): void;
+  export function mkdtempSync(prefix: string): string;
+  export function writeFileSync(path: string, data: string): void;
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
+  export function utimesSync(path: string, atime: Date, mtime: Date): void;
+}
+declare module "node:os" {
+  export function tmpdir(): string;
+}
+declare module "node:path" {
+  export function join(...parts: string[]): string;
+}

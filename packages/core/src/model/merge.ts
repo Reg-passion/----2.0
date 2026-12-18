@@ -13,7 +13,10 @@
 
 import type { Card, DB, Node, Subject } from "./db.ts";
 import { makeBlockId, makeNoteId } from "./ids.ts";
-import { sameCard } from "./normalize.ts";
+import { CardIndex, sameCard } from "./cardIdentity.ts";
+import { walkSubjectNodes } from "./traverse.ts";
+import { notebookOf } from "../notes/notes.ts";
+import { sweepOverviewRefs } from "../graph/overview.ts";
 
 export interface MergeResult {
   /** 新增学科 */
@@ -24,28 +27,8 @@ export interface MergeResult {
   cards: number;
   /** 两边重复、保持现状没动的章 + 卡数（章按同 ID，卡按内容一字不差） */
   same: number;
-}
-
-/** 卡内容指纹：与 sameCard 同一套字段，用来快速找「只是 id 不同」的同一张卡 */
-function cardFingerprint(card: Card): string {
-  return JSON.stringify([card.question, card.answer, card.type ?? "", card.star ?? 0]);
-}
-
-/** 学科的随身记（normalize 保证最多一本） */
-function notebookOf(subject: Subject) {
-  for (const note of Object.values(subject.notes)) return note;
-  return null;
-}
-
-/** 一章所有图的节点（主图 + 子图） */
-function walkSubjectNodes(subject: Subject, fn: (node: Node) => void): void {
-  for (const chapter of Object.values(subject.chapters)) {
-    const walk = (map: { nodes: Node[] }): void => {
-      for (const n of map.nodes) fn(n);
-    };
-    walk(chapter.map);
-    for (const sub of Object.values(chapter.subMaps)) walk(sub);
-  }
+  /** 两边 id 相同但名字不同的随身记章节数（保留本地名字，备份里改过的名字没并进来） */
+  renamedChapters: number;
 }
 
 /**
@@ -69,7 +52,17 @@ function reidNotebook(subject: Subject): void {
  * 否则两个学科会共享同一张图，折叠 / 选中会互相串。
  */
 export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
-  const result: MergeResult = { subjects: 0, chapters: 0, cards: 0, same: 0 };
+  // ★ 入口克隆一份 incoming：下面会把它的学科/章/卡按引用挂进 current，再就地改写
+  //   （删撞车的章、改卡 id、并卡、改节点引用）。不克隆的话，调用方手里那份备份
+  //   会被我们改花 —— 它还要留着（并错了要能撤回）。
+  const src = structuredClone(incoming);
+  const result: MergeResult = {
+    subjects: 0,
+    chapters: 0,
+    cards: 0,
+    same: 0,
+    renamedChapters: 0,
+  };
 
   const chapterIds = new Set<string>();
   const noteIds = new Set<string>();
@@ -78,8 +71,8 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
     for (const nid of Object.keys(subject.notes)) noteIds.add(nid);
   }
 
-  for (const sid of incoming.subjectOrder) {
-    const sub = incoming.subjects[sid];
+  for (const sid of src.subjectOrder) {
+    const sub = src.subjects[sid];
     if (!sub) continue;
 
     const target = current.subjects[sid];
@@ -140,6 +133,10 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
         let chaptersAdded = 0;
         for (const chapter of book.chapters ?? []) {
           if (knownChapters.has(chapter.id)) {
+            // 同 ID = 同一章，保留本地那份（模块头的规矩：同 ID 的一律保持现状）。
+            // 备份里这一章改过名字的话不能悄悄吞掉 —— 记一笔，合并完告诉用户。
+            const local = (targetBook.chapters ?? []).find((ch) => ch.id === chapter.id);
+            if (local && local.name !== chapter.name) result.renamedChapters++;
             result.same++;
             continue;
           }
@@ -148,18 +145,20 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
           chaptersAdded++;
         }
 
-        const knownCards = new Map(targetBook.cards.map((c) => [c.id, c] as const));
-        const byContent = new Map(targetBook.cards.map((c) => [cardFingerprint(c), c] as const));
+        const known = new CardIndex(targetBook.cards);
         /** incoming 卡 id → 并进来后实际用的 id；节点上的引用要跟着改 */
         const remap = new Map<string, string>();
         let added = 0;
         for (const card of book.cards) {
-          const sameId = knownCards.get(card.id);
+          // ★ 合并导入口径（跟读档口径 normalize.ts 不同，这里多去一层内容孪生）：
+          //   同一 id + 同一内容 → 同一张；内容一字不差只是 id 不同
+          //   （同两张卡从两台设备各存了一份）→ 也并成一张，并重指引用。
+          const sameId = known.getById(card.id);
           if (sameId && sameCard(sameId, card)) {
             result.same++;
             continue;
           }
-          const twin = byContent.get(cardFingerprint(card));
+          const twin = known.findContentTwin(card);
           if (twin) {
             // 内容一字不差、只是 id 不同（同两张卡从两台设备各存了一份）：并成一张
             remap.set(card.id, twin.id);
@@ -172,15 +171,16 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
             card.id = makeBlockId();
             remap.set(oldId, card.id);
           }
-          knownCards.set(card.id, card);
-          byContent.set(cardFingerprint(card), card);
+          known.add(card);
           targetBook.cards.push(card);
           added++;
         }
 
-        // 备份章节里挂在这张卡上的节点，引用跟着换到并进来的那张
-        if (remap.size > 0) {
+        // 备份章节里挂在这张卡 / 这本随身记上的节点，引用跟着换到并进来的目标上
+        const noteRemap = book.id !== targetBook.id;
+        if (remap.size > 0 || noteRemap) {
           walkSubjectNodes(sub, (n) => {
+            if (noteRemap && n.note === book.id) n.note = targetBook.id;
             if (!n.cards) return;
             const mapped = [...new Set(n.cards.map((id) => remap.get(id) ?? id))];
             n.cards = mapped as Node["cards"];
@@ -198,6 +198,20 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
     for (const [rid, page] of Object.entries(sub.readerPages)) {
       if (!target.readerPages[rid]) target.readerPages[rid] = page;
     }
+
+    // 关联总图：目标还没画过就整份接过来；已经画过就不动 ——
+    // 两份轴搅在一起只会互相压位置，宁可保留本地这份。
+    // 接过来的引用可能指向没并进来的章；清理放到整个合并跑完之后做 ——
+    // 引用还能指到别的学科，此刻那些学科可能还没并进来，现在清会把好引用错杀。
+    if (!target.overview && sub.overview) {
+      // 深抄一份：别让当前库和传入的备份共享同一份总图（后续编辑 / 清理会互相串）
+      target.overview = structuredClone(sub.overview);
+    }
+  }
+
+  // 全库拼齐了再清死引用：文字快照留着，摘掉的只是指向不存在源卡的 ref
+  for (const subject of Object.values(current.subjects)) {
+    if (subject.overview) sweepOverviewRefs(subject, current);
   }
 
   return result;

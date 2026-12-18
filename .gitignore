@@ -10,6 +10,12 @@ coverage
 # Gradle 的 GRADLE_USER_HOME 兜底目录：本机 ~/.gradle 写不进去时才用它，几百 MB 的构建缓存
 .gradle-home/
 _*.png
+_shots/
+录屏/
+vibe_images/
+*.mp4
+*.webm
+*.mov
 
 # 只读本机浏览器存档的调试探针，别跟着 git add -A 进公开仓库
 scripts/probe-ldb.py
@@ -17,6 +23,14 @@ scripts/read-edge-ls.py
 
 # 图标生成器给启动图合成用的中间母版
 scripts/.out/
+
+# 临时下载目录（浏览器下载的中间产物）与用户在仓库根手工存的导图备份
+.tmp-dl/
+政治总图备份-*.json
+
+# 手工跑 tsc / build 时重定向留在仓库根的两份输出（可再生）
+build-out.txt
+tsc-out.txt
 
 # 打 APK 时从 dist/web 手工拷出来的两份镜像，可再生
 /android-app/app/

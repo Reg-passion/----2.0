@@ -1,0 +1,164 @@
+/**
+ * 卡片正文的共用渲染（挖空 / 关键词【】/ 隐藏〖〗）
+ *
+ * 之前 NoteView.ts（学习页、背面、造卡预览）与 CardPeek.ts 各写一套循环，
+ * 遮罩字符、title、点击是否 stopPropagation 已经分叉过一次。
+ * 这里只负责把文本切成「普通文字 + 可点 span」，状态由调用方传入回调管理。
+ *
+ * 三类标记可以同时出现在同一段文字里：
+ *   （答案）   → 挖空（mm-cloze）
+ *   【关键词】 → 关键词高亮（mm-kw），遮罩时收成 ▢
+ *   〖隐藏〗   → 隐藏段（mm-kw hide），遮罩时收成 ▢，点一下揭晓
+ */
+
+import { findHoles, maskBlocks, maskHole } from "../../../core/src/cloze/parse.ts";
+import { findHides, findMarks } from "../../../core/src/cloze/keywords.ts";
+
+export interface ClozeAppendOptions {
+  revealed(index: number): boolean;
+  interactive?: boolean;
+  onToggle?: (index: number) => void;
+  /** 不给时：交互态用「点击遮住 / 点击揭示」，非交互不设 title */
+  title?: (revealed: boolean) => string;
+  /** 空挖空是否加 .blank（造卡预览不需要） */
+  blank?: boolean;
+}
+
+/**
+ * 把文本里的（）挖空追加成 span。
+ * 也用作关键词/隐藏渲染时的「普通文本段」回调：普通文字里夹的（）照样渲染成挖空。
+ */
+export function appendClozeText(
+  parent: HTMLElement,
+  text: string,
+  opts: ClozeAppendOptions,
+): void {
+  const holes = findHoles(text);
+  if (holes.length === 0) {
+    if (text) parent.append(document.createTextNode(text));
+    return;
+  }
+  const interactive = opts.interactive ?? false;
+  const blank = opts.blank ?? true;
+  let cursor = 0;
+  holes.forEach((hole, i) => {
+    if (hole.start > cursor) {
+      parent.append(document.createTextNode(text.slice(cursor, hole.start)));
+    }
+    const revealed = opts.revealed(i);
+    const span = document.createElement("span");
+    span.className =
+      "mm-cloze" +
+      (revealed ? " revealed" : "") +
+      (blank && !hole.answer ? " blank" : "");
+    span.textContent = revealed ? hole.raw : maskHole(hole.answer);
+    if (opts.title) span.title = opts.title(revealed);
+    else if (interactive) span.title = revealed ? "点击遮住" : "点击揭示";
+    if (interactive) {
+      span.classList.add("can-click");
+      span.addEventListener("click", (e) => {
+        e.stopPropagation();
+        opts.onToggle?.(i);
+      });
+    }
+    parent.append(span);
+    cursor = hole.end;
+  });
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+export interface MarkAppendOptions {
+  /** 第 index 个关键词当前是否显示 */
+  shown(index: number): boolean;
+  interactive?: boolean;
+  onToggle?: (index: number) => void;
+  /** 普通文本段的渲染（可能还要把其中的（）挖空继续渲染）；默认挂文本节点 */
+  plain?: (parent: HTMLElement, text: string) => void;
+  /** 第 index 个隐藏段（〖〗）当前是否显示；不给则隐藏段始终显示 */
+  hideShown?: (index: number) => boolean;
+  /** 点隐藏段（只在遮罩交互时触发） */
+  onToggleHide?: (index: number) => void;
+}
+
+/** 一次扫描里排好序的标记 */
+type AnyMark =
+  | { kind: "kw"; start: number; end: number; text: string }
+  | { kind: "hide"; start: number; end: number; text: string };
+
+/** 隐藏段 / 关键词的 span 渲染（两类共用同一套遮罩外观与点击逻辑） */
+function makeMarkSpan(
+  kind: "kw" | "hide",
+  text: string,
+  shown: boolean,
+  interactive: boolean,
+  onToggle: (() => void) | undefined,
+): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.className =
+    (kind === "hide" ? "mm-kw hide" : "mm-kw") +
+    (shown ? "" : " masked") +
+    (interactive ? " can-click" : "");
+  span.textContent = shown ? text : maskBlocks([...text].length);
+  if (interactive) {
+    span.title = shown ? "点击遮住" : "点击揭示";
+    span.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onToggle?.();
+    });
+  }
+  return span;
+}
+
+export function appendMarkText(
+  parent: HTMLElement,
+  text: string,
+  opts: MarkAppendOptions,
+): void {
+  const marks = findMarks(text);
+  const hides = findHides(text);
+  const plain =
+    opts.plain ??
+    ((p: HTMLElement, t: string): void => {
+      if (t) p.append(document.createTextNode(t));
+    });
+  if (marks.length === 0 && hides.length === 0) {
+    plain(parent, text);
+    return;
+  }
+
+  // 按位置把关键词和隐藏段合进一条有序列表：两类标记可能交错
+  const all: AnyMark[] = [
+    ...marks.map((m): AnyMark => ({ kind: "kw", start: m.start, end: m.end, text: m.text })),
+    ...hides.map((h): AnyMark => ({ kind: "hide", start: h.start, end: h.end, text: h.text })),
+  ].sort((a, b) => a.start - b.start);
+
+  // 每个列表项只认自己在原文里真实出现的位置：两类正则扫的是同一段原文，
+  // 嵌套时（〖…【…】…〗）正则只认内层，外层剩下的括号会当普通文本。
+  const interactive = opts.interactive ?? false;
+  let cursor = 0;
+  let kwIndex = 0;
+  let hideIndex = 0;
+  for (const m of all) {
+    // 正则只认内层，可能有一个标记落进已消费区间（理论上不会），跳过防止越写越乱
+    if (m.start < cursor) continue;
+    if (m.start > cursor) plain(parent, text.slice(cursor, m.start));
+    if (m.kind === "kw") {
+      const shown = opts.shown(kwIndex);
+      const i = kwIndex++;
+      parent.append(
+        makeMarkSpan("kw", m.text, shown, interactive, () => opts.onToggle?.(i)),
+      );
+    } else {
+      const shown = opts.hideShown ? opts.hideShown(hideIndex) : true;
+      const i = hideIndex++;
+      const hideInteractive = interactive && Boolean(opts.onToggleHide);
+      parent.append(
+        makeMarkSpan("hide", m.text, shown, hideInteractive, () =>
+          opts.onToggleHide?.(i),
+        ),
+      );
+    }
+    cursor = m.end;
+  }
+  if (cursor < text.length) plain(parent, text.slice(cursor));
+}
