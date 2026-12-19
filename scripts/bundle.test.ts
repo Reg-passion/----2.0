@@ -1,4 +1,5 @@
 import { bundle, encodeModulePath, findResidualModuleSyntax } from "./bundle.mjs";
+import { writeBuildStamp } from "./build-stamp.mjs";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,14 +46,17 @@ let code = "";
 let order: string[] = [];
 let thrown: unknown = null;
 try {
+  const dist = join(root, "dist/web");
   for (const [rel, src] of Object.entries(SOURCES)) {
     const jsRel = rel.replace(/\.ts$/, ".js");
     mkdirSync(join(root, rel, ".."), { recursive: true });
     writeFileSync(join(root, rel), src);
-    mkdirSync(join(root, "dist/web", jsRel, ".."), { recursive: true });
-    writeFileSync(join(root, "dist/web", jsRel), src);
+    mkdirSync(join(dist, jsRel, ".."), { recursive: true });
+    writeFileSync(join(dist, jsRel), src);
   }
-  const out = bundle({ root, dist: join(root, "dist/web"), verifyManifest: false });
+  // 记一份构建指纹：相当于 tsc 编完、写存档那一步（没它，新鲜度校验会直接拦下）
+  writeBuildStamp(root, { dist });
+  const out = bundle({ root, dist, verifyManifest: false });
   code = out.code;
   order = out.order;
 } catch (e) {
@@ -166,14 +170,16 @@ describe("bundle 打包器", () => {
   function bundleFixture(files: Record<string, string>): { code: string; order: string[] } {
     const r = mkdtempSync(join(tmpdir(), "mm-bundle-fix-"));
     try {
+      const dist = join(r, "dist/web");
       for (const [rel, src] of Object.entries(files)) {
         const jsRel = rel.replace(/\.ts$/, ".js");
         mkdirSync(join(r, rel, ".."), { recursive: true });
         writeFileSync(join(r, rel), src);
-        mkdirSync(join(r, "dist/web", jsRel, ".."), { recursive: true });
-        writeFileSync(join(r, "dist/web", jsRel), src);
+        mkdirSync(join(dist, jsRel, ".."), { recursive: true });
+        writeFileSync(join(dist, jsRel), src);
       }
-      return bundle({ root: r, dist: join(r, "dist/web"), verifyManifest: false });
+      writeBuildStamp(r, { dist });
+      return bundle({ root: r, dist, verifyManifest: false });
     } finally {
       rmSync(r, { recursive: true, force: true });
     }
@@ -225,10 +231,20 @@ describe("bundle 打包器", () => {
  * 产物新鲜度校验
  *
  * 这道闸门的作用：拦住「源码改了但产物没重跑」——那种产物页面看着是新版、
- * 实际跑的是旧代码，最难查。三种漏法都要堵上：
- *   1. 源文件比产物新（.ts 以前查了，.css 以前没查）；
- *   2. 产物里多出源文件已删的孤儿 .js（以前只反着查，没人查孤儿）；
- *   3. 源码指纹与 build.json 不符（默认路径已经查）。
+ * 实际跑的是旧代码，最难查。
+ *
+ * ★ 判据换过：以前看文件时间戳（源码 mtime 比产物 mtime 新 = 过期），
+ *   现在看内容指纹（scripts/build-stamp.mjs）：
+ *   - 时间戳靠不住：拷贝文件 / git checkout 会把源码 mtime 顶到「现在」，
+ *     源码没变却被判成过期；把产物的 mtime 往回拨，源码改了又会被判成「新鲜」。
+ *   - 比内容两种错法都没有，而且能点名到具体是哪个文件。
+ *
+ * 现在堵住的漏法：
+ *   1. 源码内容变了（.ts 与 .css 都查，哪怕时间戳一动没动）；
+ *   2. 产物内容与构建时不一致（被手改过 / 不是这次编译出来的）；
+ *   3. 产物缺失；
+ *   4. 没有构建指纹存档（宁可拦住，也不发一份说不清来路的产物）；
+ *   5. 产物里多出源文件已删的孤儿 .js。
  */
 describe("产物新鲜度校验", () => {
   /** 搭一棵最小可打包的树，返回根目录 */
@@ -249,9 +265,15 @@ describe("产物新鲜度校验", () => {
     return { r, dist };
   }
 
-  it("产物比源码新就放行（正常构建后的状态）", () => {
+  /** 给这棵树记一份构建指纹（相当于 tsc 编完、写存档那一步） */
+  function stampTree(r: string, dist: string): void {
+    writeBuildStamp(r, { dist });
+  }
+
+  it("内容指纹对得上就放行（正常构建后的状态）", () => {
     const { r, dist } = freshTree();
     try {
+      stampTree(r, dist);
       const out = bundle({ root: r, dist, verifyManifest: false });
       expect(out.code.length > 0).toBe(true);
     } finally {
@@ -259,14 +281,43 @@ describe("产物新鲜度校验", () => {
     }
   });
 
-  it("源文件比产物新就报错（源码改了没重跑构建）", () => {
+  it("源码内容变了就报错（哪怕时间戳一动没动）", () => {
     const { r, dist } = freshTree();
     try {
       const src = join(r, "packages/core/src/a.ts");
-      const js = join(dist, "packages/core/src/a.js");
-      // 把产物的时间戳往回拨，源码自然就比产物新
+      stampTree(r, dist);
+      // 改一个字，并把时间戳拨到「比产物还早」——
+      // 以前那关看 mtime，这样能骗过去（页面跑的还是旧代码）；现在看内容，改了就报出来
       const old = new Date(Date.now() - 60_000);
-      utimesSync(js, old, old);
+      writeFileSync(src, `export const one = 2;\n`);
+      utimesSync(src, old, old);
+      let err: unknown = null;
+      try {
+        bundle({ root: r, dist, verifyManifest: false });
+      } catch (e) {
+        err = e;
+      }
+      expect(err instanceof Error).toBe(true);
+      expect(String((err as Error).message)).toContain("已过期");
+      expect(String((err as Error).message)).toContain("内容变了");
+    } finally {
+      rmSync(r, { recursive: true, force: true });
+    }
+  });
+
+  it("样式内容变了也报错（样式是拷进产物的，不比内容就会发旧样式）", () => {
+    const { r, dist } = freshTree();
+    try {
+      const cssRel = "packages/ui/src/styles/main.css";
+      mkdirSync(join(r, cssRel, ".."), { recursive: true });
+      writeFileSync(join(r, cssRel), ".a{}\n");
+      mkdirSync(join(dist, cssRel, ".."), { recursive: true });
+      writeFileSync(join(dist, cssRel), ".a{}\n");
+      stampTree(r, dist);
+      // 样式也只看内容：改了样式又不重跑构建，发出去的还是旧样式
+      const old = new Date(Date.now() - 60_000);
+      writeFileSync(join(r, cssRel), ".b{}\n");
+      utimesSync(join(r, cssRel), old, old);
       let err: unknown = null;
       try {
         bundle({ root: r, dist, verifyManifest: false });
@@ -280,16 +331,12 @@ describe("产物新鲜度校验", () => {
     }
   });
 
-  it("样式比产物样式新也报错（以前 .css 不查，改了样式照样发旧样式）", () => {
+  it("产物内容被改过也报错（这份产物不是构建出来的那份）", () => {
     const { r, dist } = freshTree();
     try {
-      const cssRel = "packages/ui/src/styles/main.css";
-      mkdirSync(join(r, cssRel, ".."), { recursive: true });
-      writeFileSync(join(r, cssRel), ".a{}\n");
-      mkdirSync(join(dist, cssRel, ".."), { recursive: true });
-      writeFileSync(join(dist, cssRel), ".a{}\n");
-      const old = new Date(Date.now() - 60_000);
-      utimesSync(join(dist, cssRel), old, old);
+      stampTree(r, dist);
+      // 手改产物：源码一个字没动，但产物已经不是构建出来的那份了
+      writeFileSync(join(dist, "packages/core/src/a.js"), `export const one = 999;\n`);
       let err: unknown = null;
       try {
         bundle({ root: r, dist, verifyManifest: false });
@@ -298,6 +345,24 @@ describe("产物新鲜度校验", () => {
       }
       expect(err instanceof Error).toBe(true);
       expect(String((err as Error).message)).toContain("已过期");
+      expect(String((err as Error).message)).toContain("与构建时不一致");
+    } finally {
+      rmSync(r, { recursive: true, force: true });
+    }
+  });
+
+  it("没有构建指纹存档就报错（宁可拦住，也不发说不清来路的产物）", () => {
+    const { r, dist } = freshTree();
+    try {
+      let err: unknown = null;
+      try {
+        bundle({ root: r, dist, verifyManifest: false });
+      } catch (e) {
+        err = e;
+      }
+      expect(err instanceof Error).toBe(true);
+      expect(String((err as Error).message)).toContain("已过期");
+      expect(String((err as Error).message)).toContain("缺少构建指纹");
     } finally {
       rmSync(r, { recursive: true, force: true });
     }
@@ -309,6 +374,7 @@ describe("产物新鲜度校验", () => {
       const orphanRel = "packages/core/src/gone.js";
       mkdirSync(join(dist, orphanRel, ".."), { recursive: true });
       writeFileSync(join(dist, orphanRel), `export const ghost = 1;\n`);
+      stampTree(r, dist);
       let err: unknown = null;
       try {
         bundle({ root: r, dist, verifyManifest: false });
@@ -326,6 +392,7 @@ describe("产物新鲜度校验", () => {
     const { r, dist } = freshTree();
     try {
       writeFileSync(join(dist, "bundle.js"), `console.log(1);\n`);
+      stampTree(r, dist);
       const out = bundle({ root: r, dist, verifyManifest: false });
       expect(out.code.length > 0).toBe(true);
     } finally {

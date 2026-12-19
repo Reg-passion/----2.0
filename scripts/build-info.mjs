@@ -41,6 +41,8 @@ export function collectSourceFiles(root) {
     "scripts/bundle.mjs",
     "scripts/build-assets.mjs",
     "scripts/build-info.mjs",
+    "scripts/build-stamp.mjs",
+    "scripts/write-build-stamp.mjs",
     "tsconfig.json",
     "tsconfig.build.json",
     "package.json",

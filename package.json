@@ -8,7 +8,7 @@
     "test": "node --experimental-strip-types --no-warnings run-tests.mjs",
     "test:core": "node --experimental-strip-types --no-warnings run-tests.mjs packages/core",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-assets.mjs",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/write-build-stamp.mjs && node scripts/build-assets.mjs",
     "sync:android": "node scripts/sync-android.mjs",
     "icons": "node scripts/python.mjs scripts/make-icons.py",
     "splash": "node scripts/python.mjs scripts/make-splash.py",

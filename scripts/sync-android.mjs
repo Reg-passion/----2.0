@@ -28,9 +28,12 @@ import {
   statSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, join, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { verifyBuildStamp } from "./build-stamp.mjs";
 
-const ROOT = process.cwd();
+// 仓库根锚在脚本位置上，不看 cwd（同 scripts/serve.mjs 的写法）
+const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SRC = join(ROOT, "dist", "web");
 
 // 只维护 Gradle 真正吃进 APK 的那份镜像。
@@ -171,6 +174,20 @@ function contentHash(dir) {
 if (!existsSync(join(SRC, "index.html"))) {
   console.error("[sync-android] 没找到 dist/web/index.html —— 先跑 npm run build");
   process.exit(1);
+}
+
+// ★ 产物得是当前源码编译出来的那一份（内容指纹核对，见 scripts/build-stamp.mjs）。
+//   改了源码忘了 build，这里会拦住：否则把旧产物打进 APK，手机上跑着旧代码还以为同步成功。
+//   确实要强推现成产物：加 --force。
+if (!process.argv.includes("--force")) {
+  const check = verifyBuildStamp(ROOT, { dist: SRC });
+  if (!check.ok) {
+    console.error("[sync-android] dist/web 与当前源码对不上，拒绝同步：");
+    for (const p of check.problems.slice(0, 8)) console.error(`  - ${p}`);
+    if (check.problems.length > 8) console.error(`  … 等 ${check.problems.length} 处`);
+    console.error("  先跑 npm run build；确定要强推现成产物就加 --force");
+    process.exit(1);
+  }
 }
 
 const src = countFiles(SRC);

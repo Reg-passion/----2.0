@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
-import { pathToFileURL } from "node:url";
-import { collectSourceFiles, sourceFingerprint } from "./build-info.mjs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join, posix, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { sourceFingerprint } from "./build-info.mjs";
+import { verifyBuildStamp } from "./build-stamp.mjs";
 
 /**
  * 零依赖 ESM 单文件打包
@@ -27,7 +28,9 @@ import { collectSourceFiles, sourceFingerprint } from "./build-info.mjs";
  * 模块求值顺序一致，所以顶层副作用（如建表、注册）的先后不会变。
  */
 
-const ROOT = process.cwd();
+// 仓库根锚在脚本位置上，不看 cwd（在别的目录跑 `node 路径/scripts/bundle.mjs` 时
+// cwd 是那个目录，dist 就会找错地方）
+const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST = join(ROOT, "dist/web");
 const ENTRY = "apps/desktop/src/main.js";
 
@@ -480,35 +483,19 @@ function findOrphanJs(root, dist) {
  * 编译产物新鲜度校验
  *
  * tsc 没重跑就拼 bundle.js，等于把旧 JS 换个名字发出去，页面看着是新版实际是老代码。
- * 这里按源码 mtime 对比对应 dist 产物（.ts 与 .css 都查）；另外默认还核对 build.json 里的源码指纹
- * （build-assets 自己调用时刚跑完 tsc，传 verifyManifest:false 跳过旧清单比对）。
+ *
+ * 判「过不过期」看的是内容指纹（scripts/build-stamp.mjs），不是文件时间戳：
+ * 时间戳会骗人 —— 拷贝文件 / git checkout 会把源码的 mtime 顶到「现在」，
+ * 源码没变却被判成过期；而把产物的时间戳往回拨，源码改了产物没重编译又会被判成「新鲜」。
+ * 比内容就两种错法都没有：源码内容变了、产物内容对不上，都会当场报出来。
+ *
+ * 这一关对 build-assets 自己调用时也一样开着（verifyManifest:false 只跳过 build.json 那一项）：
+ * 它要回答的是「dist/web 里这份 .js 到底是不是当前源码编译出来的」，
+ * 少了这一项，只跑 build-assets 不跑 tsc 就会把旧 JS 原样拼进新包。
  */
 function assertDistFresh(options, root, dist) {
-  const stale = [];
-  for (const rel of collectSourceFiles(root)) {
-    if (rel.endsWith(".ts")) {
-      const jsRel = rel.replace(/\.ts$/, ".js");
-      const jsAbs = join(dist, jsRel);
-      if (!existsSync(jsAbs)) {
-        stale.push(`${jsRel} 缺失`);
-        continue;
-      }
-      const srcMs = statSync(join(root, rel)).mtimeMs;
-      const distMs = statSync(jsAbs).mtimeMs;
-      if (srcMs > distMs + 1) stale.push(`${rel} 比编译产物新`);
-    } else if (rel.endsWith(".css")) {
-      // 样式不进 tsc，是 build-assets 直接拷进产物的：拷贝路径与源文件同相对路径。
-      // 以前这一关只看 .ts，改了样式不重跑构建也照样把旧样式发出去。
-      const cssAbs = join(dist, rel);
-      if (!existsSync(cssAbs)) {
-        stale.push(`${rel} 缺失`);
-        continue;
-      }
-      const srcMs = statSync(join(root, rel)).mtimeMs;
-      const distMs = statSync(cssAbs).mtimeMs;
-      if (srcMs > distMs + 1) stale.push(`${rel} 比产物样式新`);
-    }
-  }
+  // 产物缺失由 verifyBuildStamp 统一报（它点名到具体文件）；这里不再另查一遍，免得同一条缺失报两遍
+  const stale = verifyBuildStamp(root, { dist }).problems;
   if (stale.length > 0) {
     throw new Error(
       `[bundle] dist/web 已过期（${stale.slice(0, 5).join("；")}${stale.length > 5 ? ` 等 ${stale.length} 处` : ""}），请先跑 npm run build`,

@@ -6,7 +6,8 @@ import {
   readdirSync,
   readFileSync,
 } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { bundle } from "./bundle.mjs";
 import { contentFingerprint, sourceFingerprint } from "./build-info.mjs";
 
@@ -24,7 +25,8 @@ import { contentFingerprint, sourceFingerprint } from "./build-info.mjs";
  * 真机上要是 bundle 表现异常，切过去就能确定问题在不在打包器身上。
  */
 
-const ROOT = process.cwd();
+// 仓库根锚在脚本位置上，不看 cwd（同 scripts/serve.mjs 的写法）
+const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const USE_ESM = process.env.MINDMAP_ESM === "1";
 
 function copy(src, dest) {
@@ -157,7 +159,7 @@ if (USE_ESM) {
   scriptTags = [`    <script type="module" src="./${ENTRY}"><\/script>`];
   extraPreloads = [modulePreloads];
 } else {
-  // 构建流程刚跑完 tsc，这里不要求旧 build.json 存在；源码新鲜度仍由 mtime 校验把关
+  // 构建流程刚跑完 tsc，这里不要求旧 build.json 存在；源码新鲜度由内容指纹（build-stamp.mjs）把关
   const { code, order } = bundle({ verifyManifest: false });
   mkdirSync(join(ROOT, "dist/web"), { recursive: true });
   writeFileSync(join(ROOT, "dist/web/bundle.js"), code, "utf8");

@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyBuildStamp } from "./build-stamp.mjs";
 
 /**
  * 静态目录：按「脚本自己的位置」算，不看 cwd
@@ -20,8 +21,25 @@ import { fileURLToPath } from "node:url";
  *   `node D:\...\scripts\serve.mjs` 时，静态目录就变成了「别的项目的 dist/web」——
  *   不是 404，就是把另一个项目的东西端出来。锚在脚本身上才对。
  */
+const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const ROOT = resolve(fileURLToPath(new URL("../dist/web", import.meta.url)));
-const PORT = Number(process.env.PORT ?? 5273);
+const RAW_PORT = process.env.PORT ?? "5273";
+const PORT = Number(RAW_PORT);
+if (!Number.isInteger(PORT) || PORT <= 0 || PORT > 65535 || String(PORT) !== RAW_PORT.trim()) {
+  console.error(`[serve] PORT=${JSON.stringify(RAW_PORT)} 不是合法端口号（应为 1~65535 的整数）`);
+  process.exit(1);
+}
+
+// ★ 前端产物过期就提示：改了源码忘了 npm run build，浏览器里看到的是旧页面。
+//   只在控制台提示、不拦启动——本地看页面时还想知道「现在跑的是哪一版」。
+{
+  const check = verifyBuildStamp(REPO_ROOT, { dist: ROOT });
+  if (!check.ok) {
+    console.log(
+      `  ⚠ dist/web 与当前源码对不上（${check.problems.length} 处），页面可能是旧版；先跑 npm run build`,
+    );
+  }
+}
 /** 显式开了才允许往后找空端口；默认占位即失败，见 listen 的注释 */
 const PORT_SHIFT = process.env.PORT_SHIFT === "1";
 
