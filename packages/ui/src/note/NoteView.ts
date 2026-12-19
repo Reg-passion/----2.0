@@ -2076,7 +2076,7 @@ export class NoteView {
     // 手机端卡库：一屏一张的翻页容器（桌面不放；由 CSS 决定显隐）
     const feed = this.#feedShell();
 
-    // 快捷输入条：手机端常驻（桌面 CSS 藏掉），回车成卡
+    // 快捷输入条：桌面端常驻（手机端 CSS 收起/换入口），回车成卡
     this.#content.append(
       head,
       toolbar,
@@ -3032,20 +3032,20 @@ export class NoteView {
       if (!value) return;
       // 重绘会换掉正在编辑的行，先把手头没落盘的字冲掉，别丢 220ms 窗口里的输入
       this.flush();
-      input.value = "";
       // 新卡归哪章：正筛着某一章 → 这一章；「全部」→ 当前选中的造卡章；
       // 都没有 → 不落未分章（main 那边也会兜底拒绝）
       const chapterId = this.#libChapter ?? this.#deckChapterId();
+      if (!chapterId) {
+        void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再记卡。", "还没有选章节");
+        return;
+      }
+      input.value = "";
       if (this.#libQuery) {
         this.#libQuery = "";
         if (this.#libInput) this.#libInput.value = "";
       }
       this.#selecting = false;
       this.#selected.clear();
-      if (!chapterId) {
-        void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再记卡。", "还没有选章节");
-        return;
-      }
       this.#cb.onQuickAdd?.(value, chapterId);
       // 重绘会换掉这一条、滚动也会归零：滚到底露出刚记的卡，焦点送回新输入框方便连续记
       setTimeout(() => {
@@ -4370,23 +4370,25 @@ export class NoteView {
       field === "question" && !this.#study?.flipped
         ? () => this.#refreshFrontCloze()
         : () => this.#refreshBackBody();
+    // 序号的「已揭示」键必须带上字段（问题/答案）：cardMarkup 的序号是每段文本各自从 0 数的，
+    // 不带字段时问题第 1 个标记和答案第 1 个标记共用一个键，点开一个会连带揭晓另一个
+    const prefix = `${card.id}:${field === "question" ? "q" : "a"}`;
     appendMarkText(parent, card[field], {
-      shown: (i) =>
-        !opts.mask || Boolean(this.#study?.kwRevealed.has(`${card.id}:${i}`)),
+      shown: (i) => !opts.mask || Boolean(this.#study?.kwRevealed.has(`${prefix}:${i}`)),
       interactive: opts.mask,
       onToggle: (i) => {
         const st = this.#study;
         if (!st) return;
-        const key = `${card.id}:${i}`;
+        const key = `${prefix}:${i}`;
         if (st.kwRevealed.has(key)) st.kwRevealed.delete(key);
         else st.kwRevealed.add(key);
         refresh();
       },
-      hideShown: (i) => !opts.mask || Boolean(this.#study?.hideRevealed.has(`${card.id}:${i}`)),
+      hideShown: (i) => !opts.mask || Boolean(this.#study?.hideRevealed.has(`${prefix}:h${i}`)),
       onToggleHide: (i) => {
         const st = this.#study;
         if (!st) return;
-        const key = `${card.id}:${i}`;
+        const key = `${prefix}:h${i}`;
         if (st.hideRevealed.has(key)) st.hideRevealed.delete(key);
         else st.hideRevealed.add(key);
         refresh();

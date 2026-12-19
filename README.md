@@ -86,7 +86,7 @@
 ## 快速开始
 
 ```bash
-cd D:\自主开发\tool\思维导图2.0
+cd <仓库根目录>（本机：D:\mysel-invention\tool\思维导图2.0）
 
 # 首次安装
 npm install --ignore-scripts
@@ -101,11 +101,14 @@ npm run serve
 
 | 命令 | 作用 |
 |---|---|
-| `npm test` | 跑全部测试（405 个） |
+| `npm test` | 跑全部测试（当前 704 个） |
 | `npm run typecheck` | 类型检查 |
-| `npm run build` | 编译 + 拷贝资源到 `dist/web` |
-| `npm run sync:android` | `dist/web` → 安卓 `assets/public` 镜像（先删后拷、剔掉 `*.test.js`） |
-| `npm run serve` | 启动本地服务器 |
+| `npm run build` | 清 `dist` → `tsc` → 写构建指纹存档 → 拷贝资源并打包 `bundle.js` → `dist/web` |
+| `npm run sync:android` | `dist/web` → 安卓 `assets/public` 镜像（先核构建指纹防旧产物进 APK；先删后拷、剔掉 `*.test.js`；`--force` 可强推） |
+| `npm run serve` | 启动本地服务器（启动时核一遍构建指纹，过期只打一行提示） |
+
+**兼容基线**：Chromium / Android WebView 80+（与 `minSdkVersion 22` 的 WebView 更新能力对齐；
+下限更低的 WebView 可能白屏，见 `AGENTS.md`）。
 
 ---
 
@@ -193,6 +196,11 @@ npm run serve
 │
 ├── scripts/
 │   ├── build-assets.mjs       # 拷贝 CSS/HTML（tsc 只管 .ts）
+│   ├── bundle.mjs             # 手写 ESM 打包器：模块拼成单个 bundle.js
+│   ├── build-info.mjs         # 源码清单 / 内容指纹
+│   ├── build-stamp.mjs        # 构建指纹存档：写 / 读 / 核对，防旧产物发出
+│   ├── write-build-stamp.mjs  # tsc 后立刻写存档，npm run build 的一环
+│   ├── clean-dist.mjs         # 清空 dist/web
 │   ├── sync-android.mjs       # dist/web → 安卓 assets/public 镜像（剔掉 *.test.js）
 │   ├── make-icons.py          # 画墨底节点星图（纸白节点 + 紫罗兰重点，含自适应/单色/启动图标），npm run icons
 │   ├── make-splash.py         # 合成居中启动字标（纸底铺满，不随屏比拉伸），npm run splash
@@ -241,7 +249,7 @@ npm run serve
 | 需求 | 方案 |
 |---|---|
 | 测试 | 自研零依赖运行器 `run-tests.mjs`，单进程直跑 |
-| 构建 | `tsc` 编译（含 `rewriteRelativeImportExtensions` 自动改 `.js`）+ 浏览器原生 ESM |
+| 构建 | `tsc` 编译（含 `rewriteRelativeImportExtensions` 自动改 `.js`）+ 手写打包器拼成单个 `bundle.js`（`MINDMAP_ESM=1` 回退到原生 ESM） |
 | 开发服务器 | 自研 `scripts/serve.mjs`（Node 内置 http） |
 
 构建产物就是普通静态文件，双击 `dist/web/index.html` 也能跑
@@ -265,7 +273,7 @@ npm run serve
 
 ## 测试覆盖
 
-**405 个测试**，重点钉住原版踩过的坑：
+**704 个测试**，重点钉住原版踩过的坑：
 
 | 坑 | 测试 |
 |---|---|

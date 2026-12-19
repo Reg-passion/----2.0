@@ -22,7 +22,8 @@ export type CollapseView = Record<string, boolean> | Set<string>;
 function forcedFold(collapsed: CollapseView | undefined, id: string): boolean | undefined {
   if (!collapsed) return undefined;
   if (collapsed instanceof Set) return collapsed.has(id) ? true : undefined;
-  return collapsed[id];
+  // 只认自有属性：node id 恰好是 constructor / toString 这类时，原型链上的函数会被当成「收起」
+  return Object.prototype.hasOwnProperty.call(collapsed, id) ? collapsed[id] : undefined;
 }
 
 /**

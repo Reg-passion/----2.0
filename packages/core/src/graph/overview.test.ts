@@ -111,11 +111,19 @@ describe("关联总图：引用节点", () => {
     // 存档里留的还是加入时的快照，显示层现读源节点
     expect(s.overview!.nodes[0]!.text).toBe("为什么要中国化时代化");
 
-    // 引用内容没变时指纹一致，调用方据此保住同一份对象（选中一张卡不该整层重绘）
+    // 引用内容没变时返回同一张引用节点对象（画布按引用比对，选中一张卡不该整层重绘）。
+    // 总图只装引用卡：带 ref 的那张才是被现读源字换掉的对象。
+    // 存档里的快照还是别的字，第一趟必然换掉它；刷过一遍快照之后才稳定。
+    syncOverviewSnapshots(s);
+    const first = resolveOverview(s, s.overview!);
+    const refNode = first.map.nodes.find((n) => n.ref)!;
+    expect(refNode.id).toBe(hit.node.id);
     const again = resolveOverview(s, s.overview!);
-    expect(again.sig).toBe(before.sig);
+    expect(again.map.nodes.find((n) => n.ref) === refNode).toBe(true);
     s.chapters["c1"]!.map.nodes[0]!.text = "又改一次";
-    expect(resolveOverview(s, s.overview!).sig === before.sig).toBe(false);
+    const changed = resolveOverview(s, s.overview!).map.nodes.find((n) => n.ref)!;
+    expect(changed === refNode).toBe(false);
+    expect(changed.text).toBe("又改一次");
   });
 
   it("非引用节点原样透传，画布的形状比对仍然有效", () => {
@@ -127,20 +135,6 @@ describe("关联总图：引用节点", () => {
     expect(resolved.map.nodes[0] === map.nodes[0]).toBe(true);
   });
 
-  it("指纹不许被卡面文字里的控制字符伪造：两份不同的内容算出两个指纹", () => {
-    const s = politics();
-    addRefNode(s, { chapterId: "c1", nodeId: "n1" }, null, { x: 40, y: 300 });
-    const src = s.chapters["c1"]!.map.nodes[0]!;
-    // 这两份内容在「控制字符拼字段」的老算法下会算出同一个指纹，
-    // 画布就会以为「没变」而不重画 —— 用户的字被吞了都看不出来
-    src.text = "A\u0000B";
-    src.side = "";
-    const a = resolveOverview(s, s.overview!).sig;
-    src.text = "A";
-    src.side = "B\u0000";
-    const b = resolveOverview(s, s.overview!).sig;
-    expect(a).not.toBe(b);
-  });
 });
 
 describe("关联总图：悬空引用与清库", () => {

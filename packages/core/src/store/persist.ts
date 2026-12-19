@@ -58,6 +58,28 @@ export interface LoadResult<T> {
 const BROKEN_KEEP = 3;
 
 /**
+ * 坏档留底总共最多占存储配额的多少（字符数）
+ *
+ * 坏档是「原始串」原样留的，往往和正常库差不多大；只按份数留的话，连着坏几次，
+ * 几份整库底就把 localStorage 塞满，正常存档反而存不进去。留底不该把正主挤死。
+ */
+const BROKEN_BUDGET_RATIO = 0.5;
+
+/** 本地存储配额（字符数，粗算）：桌面 Chrome 每个源约 5MiB 字符 */
+function storageQuotaChars(storage: StorageLike): number {
+  const q = (storage as unknown as { __MM_STORAGE_QUOTA?: number }).__MM_STORAGE_QUOTA;
+  return typeof q === "number" && q > 0 ? q : 5 * 1024 * 1024;
+}
+
+/** 全部键占了多少字符（含键名） */
+function usedChars(storage: StorageLike): number {
+  let n = 0;
+  const keys = storage.keys?.() ?? [];
+  for (const k of keys) n += k.length + (storage.getItem(k)?.length ?? 0);
+  return n;
+}
+
+/**
  * 同一毫秒里连着留底时，键名要能分开
  *
  * 只用 Date.now() 的话，两次留底会撞成同一个键，后一份把前一份盖掉 ——
@@ -85,8 +107,24 @@ export function stashBrokenRaw(storage: StorageLike, key: string, raw: string): 
     const olds = (storage.keys?.() ?? [])
       .filter((k) => k.startsWith(prefix) && k !== backupKey)
       .sort((a, b) => brokenRank(a, prefix) - brokenRank(b, prefix) || (a < b ? -1 : a > b ? 1 : 0));
-    // 算上刚写下的新底一共 BROKEN_KEEP 份，多出来的从最旧的一份开始删
-    for (const k of olds.slice(0, Math.max(0, olds.length + 1 - BROKEN_KEEP))) storage.removeItem(k);
+    // 算上刚写下的新底一共 BROKEN_KEEP 份，多出来的从最旧的一份开始删；
+    // 再按「坏档留底总字符」卡预算：超过配额的 BROKEN_BUDGET_RATIO 就继续从最旧的删，
+    // 但最新这份永远保留（它是刚写下的、最可能被救的那份）
+    const budget = Math.floor(storageQuotaChars(storage) * BROKEN_BUDGET_RATIO);
+    const dropCount = Math.max(0, olds.length + 1 - BROKEN_KEEP);
+    const drop = olds.slice(0, dropCount);
+    const kept = olds.slice(dropCount);
+    let live =
+      usedChars(storage) -
+      drop.reduce((n, k) => n + k.length + (storage.getItem(k)?.length ?? 0), 0);
+    // 先按份数删掉超出的旧底，再按预算从剩余里从旧到新删
+    for (const k of drop) storage.removeItem(k);
+    for (const k of kept) {
+      if (live < budget) break;
+      const len = k.length + (storage.getItem(k)?.length ?? 0);
+      storage.removeItem(k);
+      live -= len;
+    }
   } catch {
     // 清旧底失败只是多占点空间，这次留好的底不受影响
   }

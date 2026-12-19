@@ -2,7 +2,8 @@
  * 常驻监听的登记簿 —— 拆视图时一次性摘干净
  *
  * 为什么不用 AbortController 的 `signal` 选项（原生就有一套「一次 abort 全摘」）：
- *   老 Android WebView（Chrome < 90）不认这个选项，传过去会被**静默忽略** ——
+ *   老版本 Chromium / WebView 上这个选项可能不认（按 addeventlistener 的标准支持
+ *   也是后来的事），传过去会被**静默忽略** ——
  *   监听照样挂着，而 abort() 一句不吭，看着像拆干净了其实没拆。
  *   这里老老实实记住 (target, type, fn, opts) 四个要素，拆的时候原样还回去。
  *

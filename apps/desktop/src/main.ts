@@ -104,7 +104,6 @@ import {
   ensureOverview,
   findRefNode,
   JUMP_DEAD,
-  refBackLabels,
   refKey,
   refSite,
   refSource,
@@ -112,7 +111,6 @@ import {
   seedChapterAxis,
   sweepOverviewRefs,
   syncOverviewSnapshots,
-  type RefBack,
   type RefIndexCache,
   type ResolvedOverview,
 } from "../../../packages/core/src/graph/overview.ts";
@@ -1328,18 +1326,6 @@ function boot(): void {
       onOpenNodeSubmap: (_id, childId) => {
         if (!overviewNow() && chapterNow()?.subMaps[childId]) openSubMap(childId);
       },
-      onOpenRefSource: (id) => {
-        const ref = mapNow()?.nodes.find((n) => n.id === id)?.ref;
-        if (ref) openRefSource(ref);
-      },
-      // 章里点反向签：回总图并选中那张引用卡（总图还没建就建一份）；反向签可能来自别的学科
-      onOpenOverviewNode: (overviewNodeId, subjectId) => openOverview(overviewNodeId, subjectId),
-      // 卡上的跳转签：去它指的那张卡（可能在同一章，也可能在别的章）
-      onOpenJump: (id) => {
-        const goto = mapNow()?.nodes.find((n) => n.id === id)?.goto;
-        if (goto) openJumpTarget(goto);
-      },
-      jumpLabel: (goto) => jumpLabelFor(goto),
       onCreateLinks: (from, targets) => createRelationLinks(from, targets),
       onCreateChildAt: (parentId, x, y) => {
         if (!mapNow()) return;
@@ -1745,6 +1731,7 @@ function boot(): void {
     const pos = suggestChildPosition(map, parentId, {
       sizes: canvas.cardSizes(),
       mode: viewStore.get().layoutMode,
+      collapsed: viewStore.get().collapsed,
     });
     canvas.startNewNode(pos.x, pos.y, parentId);
   }
@@ -1758,6 +1745,7 @@ function boot(): void {
     const pos = suggestSiblingPosition(map, siblingId, {
       sizes: canvas.cardSizes(),
       mode: viewStore.get().layoutMode,
+      collapsed: viewStore.get().collapsed,
       adj,
     });
     canvas.startNewNode(pos.x, pos.y, parentId);
@@ -1823,6 +1811,7 @@ function boot(): void {
       const pos = suggestChildPosition(map, nodeId, {
         sizes: canvas.cardSizes(),
         mode: viewStore.get().layoutMode,
+        collapsed: viewStore.get().collapsed,
       });
       return { x: pos.x, y: pos.y, parentId: nodeId };
     }
@@ -1839,6 +1828,7 @@ function boot(): void {
     const pos = suggestSiblingPosition(map, nodeId, {
       sizes: canvas.cardSizes(),
       mode: viewStore.get().layoutMode,
+      collapsed: viewStore.get().collapsed,
       adj,
     });
     return { x: pos.x, y: pos.y, parentId };
@@ -1865,6 +1855,7 @@ function boot(): void {
       const pos = suggestSiblingPosition(m, parentId, {
         sizes: canvas.cardSizes(),
         mode: viewStore.get().layoutMode,
+        collapsed: viewStore.get().collapsed,
       });
       const n = m.nodes.find((item) => item.id === id);
       if (n) {
@@ -2147,7 +2138,7 @@ function boot(): void {
       if (node.ref) {
         const subject = subjectNow();
         const site = subject ? refSite(subject, node.ref, dbStore.get()) : null;
-        // 来源已删的卡在画布上已经标了「来源已删除」，这里不再给一个跳不过去的入口
+        // 来源已删的卡跳不过去，这里不给入口（画布上同样不显示来源签）
         if (site && subject) {
           const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
           items.push({
@@ -2382,7 +2373,11 @@ function boot(): void {
    * 铺轴、加一段、拖时期卡换先后都走这里，三处口径一致。
    */
   function reflowTimeline(m: MapDoc): void {
-    const pos = tidyLayout(m, { mode: "timeline", sizes: canvas.cardSizes() });
+    const pos = tidyLayout(m, {
+      mode: "timeline",
+      sizes: canvas.cardSizes(),
+      collapsed: viewStore.get().collapsed,
+    });
     for (const n of m.nodes) {
       const p = pos.get(n.id);
       if (!p) continue;
@@ -2741,11 +2736,65 @@ function boot(): void {
    * @returns 有没有真的钉上。钉不上（配额满）时调用方必须如实说，
    *          不能继续讲「可撤回」——那正是用户唯一退路没了的时候。
    */
+  /**
+   * 本地存储的总配额（字符数，粗算）
+   * 桌面 Chrome 每个源约 5MiB（1024×1024×5 个字符），安卓 WebView 不定；用保守值，
+   * 留底和正常存档抢的是同一个池子——只按「份数」留的话，库一大、留底一齐全，
+   * 先被挤掉的是正常存盘
+   */
+  function storageBudgetChars(): number {
+    const q = (globalThis as unknown as { __MM_STORAGE_QUOTA?: number }).__MM_STORAGE_QUOTA;
+    return typeof q === "number" && q > 0 ? q : 5 * 1024 * 1024;
+  }
+
+  /** 库里已占的字符数（全部键，含键名） */
+  function usedStorageChars(): number {
+    let n = 0;
+    try {
+      const keys: string[] = [];
+      if (storage.keys) for (const k of storage.keys()) keys.push(k);
+      else {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k) keys.push(k);
+        }
+      }
+      for (const k of keys) n += k.length + (storage.getItem(k)?.length ?? 0);
+    } catch {
+      n = 0;
+    }
+    return n;
+  }
+
+  /** 一份留底序列化后大概多少字符（序列化失败按 0 算，宁可多留一份） */
+  function snapshotChars(snap: PreImportSnapshot): number {
+    try {
+      return JSON.stringify(snap).length;
+    } catch {
+      return 0;
+    }
+  }
+
   function writePreImportSnapshot(): boolean {
     const snap = makePreImportSnapshot(dbStore.get(), viewStore.get().collapsed, Date.now());
+    const prev = readPreImportSnapshots();
+    // 留底总共最多占配额的 60%：先看这一份新底 + 之前已有的留底会不会把池子吃掉
+    const budget = Math.floor(storageBudgetChars() * 0.6);
+    const used = usedStorageChars();
+    const oldChars = prev.reduce((sum, p) => sum + snapshotChars(p), 0);
+    let list = [snap, ...prev].slice(0, 2);
+    // 贪心：从「最新两份」开始，放不下更旧的就只留最新的；
+    // used 里已经含旧的留底，这里只加新的一份
+    if (list.length > 1 && used - oldChars + snapshotChars(snap) + snapshotChars(list[1]!) > budget) {
+      list = list.slice(0, 1);
+    }
+    if (used - oldChars + snapshotChars(snap) > budget) {
+      // 连一份新底都放不下：不留，如实告诉调用方
+      return false;
+    }
     try {
       // 新底排最前，旧的往里挤：只留一份的话，连着试错两个文件时第二次覆盖就把唯一退路顶掉了
-      saveJSON(storage, KEYS.preimport, pushPreImportSnapshot(readPreImportSnapshots(), snap));
+      saveJSON(storage, KEYS.preimport, list);
       return true;
     } catch {
       // 两份一起写更容易顶到配额：退化成只留最新这份，也别挡住导入
@@ -3298,48 +3347,6 @@ function boot(): void {
     return next;
   }
 
-  /**
-   * 章里那张卡在总图上的反向签
-   *
-   * 每次要扫一遍总图，所以按输入 + 指纹缓存：内容没变就还同一份对象，
-   * 画布那边按引用比对，选中一张卡不至于把整层卡片重建。
-   */
-  let refBackShown: {
-    subjectId: string;
-    chapterId: string;
-    db: DB;
-    sig: string;
-    view: Map<string, RefBack>;
-  } | null = null;
-
-  function refBackFor(subject: Subject, chapterId: string, indexCache?: RefIndexCache): Map<string, RefBack> {
-    const db = dbStore.get();
-    if (
-      refBackShown &&
-      refBackShown.subjectId === subject.id &&
-      refBackShown.chapterId === chapterId &&
-      refBackShown.db === db
-    ) {
-      return refBackShown.view;
-    }
-    const next = refBackLabels(subject, chapterId, db, indexCache);
-    // JSON 编码当指纹：段名里带 ; : > 之类的字符也不会和别的条目撞签名
-    const sig = JSON.stringify(
-      [...next].map(([id, back]) => [id, back.subjectId ?? "", back.subjectName ?? "", back.overviewNodeId, back.where]),
-    );
-    if (
-      refBackShown &&
-      refBackShown.subjectId === subject.id &&
-      refBackShown.chapterId === chapterId &&
-      refBackShown.sig === sig
-    ) {
-      refBackShown = { subjectId: subject.id, chapterId, db, sig, view: refBackShown.view };
-      return refBackShown.view;
-    }
-    refBackShown = { subjectId: subject.id, chapterId, db, sig, view: next };
-    return next;
-  }
-
   /** 跳到引用节点的来源：换到那一章（或子图）并把镜头对准源卡 */
   function openRefSource(ref: NodeRef): void {
     const subject = subjectNow();
@@ -3375,6 +3382,7 @@ function boot(): void {
       return suggestChildPosition(map, parentId, {
         sizes,
         mode: viewStore.get().layoutMode,
+        collapsed: viewStore.get().collapsed,
       });
     }
     // 没挂到某一段：排在整张图下面，一批加进来也不会叠在一起
@@ -3457,10 +3465,11 @@ function boot(): void {
         }
         for (const d of docs) {
           for (const n of d.doc.nodes) {
+            // 本学科的卡也不写 subjectId：挑选器的 sameRef/refKey 不带 selfId，
+            // 写了就会和库里存的 ref（不带）对不上 —— 见 C13
             const ref: NodeRef = d.fid
-              ? { chapterId: cid, nodeId: n.id, subMapId: d.fid }
-              : { chapterId: cid, nodeId: n.id };
-            if (foreign) ref.subjectId = owner.id;
+              ? { chapterId: cid, nodeId: n.id, subMapId: d.fid, ...(foreign ? { subjectId: owner.id } : null) }
+              : { chapterId: cid, nodeId: n.id, ...(foreign ? { subjectId: owner.id } : null) };
             const pick: RefPickSource = {
               ref,
               text: n.text,
@@ -3527,6 +3536,7 @@ function boot(): void {
       parentId: parentId ?? segmentOfChapter(map, preselect?.[0]?.chapterId),
       segmentForChapter: (cid) => segmentOfChapter(map, cid),
       preselect,
+      selfId: subject.id,
     });
     if (!picked || picked.refs.length === 0) return;
 
@@ -3606,10 +3616,12 @@ function boot(): void {
   /** 时间节点开关：标了的卡横排上主轴，取消后退回普通卡 */
   function toggleAxis(id: string): void {
     mutateDB((db) => {
-      const target = mapNow(db)?.nodes.find((n) => n.id === id);
-      if (!target) return;
+      const m = mapNow(db);
+      const target = m?.nodes.find((n) => n.id === id);
+      if (!m || !target) return;
       if (target.axis) delete target.axis;
       else target.axis = 1;
+      if (viewStore.get().layoutMode === "timeline") reflowTimeline(m);
     });
   }
 
@@ -3721,6 +3733,7 @@ function boot(): void {
       title: "跳到哪张卡",
       sources,
       current: node.goto ?? null,
+      selfId: subject.id,
     });
     if (!target) return;
     mutateDB((db) => {
@@ -3750,7 +3763,15 @@ function boot(): void {
     // 用户眼里「铺时间线」是一个动作，退一步就该全没。
     const seeded = mapNow();
     if (seeded) {
-      writePositions(tidyLayout(seeded, { mode: "timeline", sizes: canvas.cardSizes() }), true, false);
+      writePositions(
+        tidyLayout(seeded, {
+          mode: "timeline",
+          sizes: canvas.cardSizes(),
+          collapsed: viewStore.get().collapsed,
+        }),
+        true,
+        false,
+      );
     }
     requestAnimationFrame(() => canvas.fit());
   }
@@ -4309,15 +4330,7 @@ function boot(): void {
       const refCache = refIndexCache(db);
       const shown = over && subject ? overviewFor(subject, raw, refCache) : null;
       const map = shown ? shown.map : raw;
-      // 章里才挂反向签：总图自己不需要「我在总图」这枚提示
-      const back = !over && subject && chapter ? refBackFor(subject, chapter.id, refCache) : null;
-      canvas.setData(
-        map,
-        st.collapsed,
-        st.selectedNodeId,
-        shown ? shown.labels : null,
-        back,
-      );
+      canvas.setData(map, st.collapsed, st.selectedNodeId);
       zoomLabel.textContent = `${Math.round(canvas.zoom * 100)}%`;
       setDisplay(emptyHint, map.nodes.length === 0 ? "" : "none");
       setText(emptyTitle, over ? "从一条时间线开始" : "双击空白处");
@@ -4552,8 +4565,8 @@ function boot(): void {
     const opener =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    const mask = document.createElement("div");
-    mask.className = "mm-sheet-mask";
+    const sheetMask = document.createElement("div");
+    sheetMask.className = "mm-sheet-mask";
 
     const sheet = document.createElement("div");
     sheet.className = "mm-add-sheet";
@@ -4680,11 +4693,11 @@ function boot(): void {
     );
 
     sheet.append(grip, tiles, rows);
-    mask.append(sheet);
-    mask.addEventListener("click", (e) => {
-      if (e.target === mask) closeAddSheet();
+    sheetMask.append(sheet);
+    sheetMask.addEventListener("click", (e) => {
+      if (e.target === sheetMask) closeAddSheet();
     });
-    document.body.append(mask);
+    document.body.append(sheetMask);
     const firstBtn = sheet.querySelector<HTMLButtonElement>("button");
     firstBtn?.focus();
 
@@ -4712,12 +4725,10 @@ function boot(): void {
       }
     };
     document.addEventListener("keydown", onKey, true);
-    const prevCleanup = addSheetCleanup;
     const cleanup = (): void => {
       document.removeEventListener("keydown", onKey, true);
-      mask.remove();
+      sheetMask.remove();
       if (opener?.isConnected) opener.focus({ preventScroll: true });
-      if (prevCleanup && prevCleanup !== cleanup) prevCleanup();
     };
     addSheetCleanup = cleanup;
   }
@@ -4994,6 +5005,8 @@ function boot(): void {
     }
 
     if (e.key === "Tab") {
+      // Shift+Tab（反向）放行：焦点在 body 上时画布只吃正向，反向留给浏览器把焦点移出去
+      if (e.shiftKey) return;
       if (!selected) return;
       e.preventDefault();
       beginChildEditor(selected);
@@ -5037,10 +5050,42 @@ function boot(): void {
   };
   dbStore.subscribe(onStoreChange);
   // 选中节点是视图态里改得最勤的字段：只同步画布选中态，不跑整套顶栏/导轨/卡库渲染
-  const viewRenderKey = (st: ViewState): string => {
-    const rest: Partial<ViewState> = { ...st };
-    delete rest.selectedNodeId;
-    return JSON.stringify(rest);
+  // （C7）原来这里每次视图变化都把整份视图态 JSON.stringify 一遍当键（选中节点也走这里，
+  // 是全应用最高频的路径）。改成逐字段浅比较：collapsed 是两层字典，但全项目每次都整个换新，
+  // 按对象身份比较就行；小字段逐个比。值相等时返回上一趟的键（同一个哨兵对象），
+  // 订阅器用 Object.is 比较，相等就不回调。
+  let lastViewKey: Pick<ViewState, "current" | "collapsed" | "notesView" | "noteChapter" | "mode" | "pane" | "railOpen" | "layoutMode"> | null = null;
+  const viewRenderKey = (
+    st: ViewState,
+  ): Pick<ViewState, "current" | "collapsed" | "notesView" | "noteChapter" | "mode" | "pane" | "railOpen" | "layoutMode"> => {
+    const c = st.current;
+    if (
+      lastViewKey &&
+      lastViewKey.collapsed === st.collapsed &&
+      lastViewKey.notesView === st.notesView &&
+      lastViewKey.noteChapter === st.noteChapter &&
+      lastViewKey.mode === st.mode &&
+      lastViewKey.pane === st.pane &&
+      lastViewKey.railOpen === st.railOpen &&
+      lastViewKey.layoutMode === st.layoutMode &&
+      lastViewKey.current.subjectId === c.subjectId &&
+      lastViewKey.current.chapterId === c.chapterId &&
+      lastViewKey.current.subMapId === c.subMapId &&
+      (lastViewKey.current.overview ?? null) === (c.overview ?? null)
+    ) {
+      return lastViewKey;
+    }
+    lastViewKey = {
+      current: { subjectId: c.subjectId, chapterId: c.chapterId, subMapId: c.subMapId, ...(c.overview ? { overview: 1 as const } : {}) },
+      collapsed: st.collapsed,
+      notesView: st.notesView,
+      noteChapter: st.noteChapter,
+      mode: st.mode,
+      pane: st.pane,
+      railOpen: st.railOpen,
+      layoutMode: st.layoutMode,
+    };
+    return lastViewKey;
   };
   viewStore.subscribe(onStoreChange, viewRenderKey);
   viewStore.subscribe(

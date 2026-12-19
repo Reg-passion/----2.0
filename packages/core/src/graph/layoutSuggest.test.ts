@@ -126,6 +126,39 @@ describe("placeRevealedBranch 展开找空位", () => {
     expect(pos.get("k2")!.x).toBe(-400 - 48 - w2);
     expect(pos.get("k2")!.y).toBeGreaterThan(pos.get("k1")!.y);
   });
+
+  it("父卡比独子高时，独子在块内居中：避让障碍按居中后的 y 算（B1）", () => {
+    // 父卡高 116、独子高 36：居中后子卡上沿在父卡中线 −18 处
+    const sizes = { root: { w: 120, h: 116 }, k1: { w: 120, h: 36 } };
+    const H = 36;
+    const ox = 500 + 120 + 48; // 子列左沿
+    const block = H * 2 + 26;
+    const idealY = 300 + 116 / 2 - block / 2;
+    const top = idealY + H / 2; // 父卡块顶到根卡 y 的差
+    const y = top + (116 - H) / 2; // 居中后的 k1 上沿
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 500, y: 300, raw: 1 },
+        { id: "k1", text: "一", x: ox, y: 40 },
+        { id: "k2", text: "二", x: ox, y: 620 },
+        // 这张卡正好压在「居中后」k1 的位子上；按旧版「顶对齐」算出来的位子差 40 像素，
+        // 旧版会以为这里空着，把 k1 放到这张卡身上
+        { id: "bk", text: "挡", x: ox, y },
+      ],
+      links: [{ from: "root", to: "k1" }, { from: "root", to: "k2" }],
+    };
+    const pos = placeRevealedBranch(
+      map,
+      "root",
+      new Set(["k1", "k2"]),
+      new Set(),
+      sizes,
+    );
+    // 不管落到哪，至少不能压住看得见的 bk
+    const k1 = pos.get("k1")!;
+    const overlapsBk = k1.y < y + 36 && k1.y + H > y;
+    expect(overlapsBk).toBe(false);
+  });
 });
 
 describe("suggestChildPosition 新卡落位", () => {
@@ -213,6 +246,39 @@ describe("suggestChildPosition 新卡落位", () => {
     // 不传档位 = 放射档（跟 tidyLayout 不传 mode 同一档）：左支的子卡继续往左
     expect(suggestChildPosition(map, "l").x).toBe(-720);
   });
+
+  it("放射档：列宽只数同侧兄弟，左列的宽卡不把右列的落位撑宽（C11）", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "l", text: "左支", x: -600, y: 0 },
+        { id: "r", text: "右支", x: 400, y: 0 },
+      ],
+      links: [
+        { from: "root", to: "l" },
+        { from: "root", to: "r" },
+      ],
+    };
+    const sizes = { l: { w: 300, h: 36 }, r: { w: 120, h: 36 } };
+    // 父卡 r 自己占一列：列宽 = r 的宽 120（不数不在同侧的 l 的 300），
+    // r 的新子卡落在 r 右边 = 400 + 120 + 缝 max(320-120,70)=200 → 720
+    // 旧写法把左支宽 300 也算进 columnWidthOf，新子卡会被推到 400+300+70=770
+    const r = suggestChildPosition(map, "r", { mode: "radial", sizes });
+    expect(r.x).toBe(720);
+  });
+
+  it("放射档：不在中心卡树里的散卡新子卡往右长（整理排版把它排到右边），C11", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "stray", text: "散卡", x: -800, y: 500 },
+      ],
+      links: [],
+    };
+    // 散卡在中心线左边，但不在中心卡的子卡树里：整理排版 placeStray 从 originX 往右排
+    const pos = suggestChildPosition(map, "stray", { mode: "radial" });
+    expect(pos.x).toBeGreaterThan(-800);
+  });
 });
 
 describe("suggestSiblingPosition 同级落位", () => {
@@ -248,8 +314,39 @@ describe("suggestSiblingPosition 同级落位", () => {
       links: [{ from: "root", to: "l" }],
     };
     const pos = suggestSiblingPosition(map, "l", { mode: "radial" });
-    expect(pos.x).toBe(-400);
+    // 左列整列右对齐：l 估宽 52（左沿 -400，右沿 -348），新卡默认宽 120 → -348 - 120 = -468
+    expect(pos.x).toBe(-468);
     expect(pos.y).toBeGreaterThan(0 + estimateNodeHeight(map.nodes[1]!));
+  });
+
+  it("放射档：左支兄弟卡宽窄不一时右对齐，跟整理排版的左列口径一致（C11）", () => {
+    const map: MapDoc = {
+      nodes: [
+        { id: "root", text: "中心", x: 0, y: 0, raw: 1 },
+        { id: "l", text: "左支", x: -500, y: 0 },
+      ],
+      links: [{ from: "root", to: "l" }],
+    };
+    // l 实测宽 200（左沿 -500，右沿 -300）；新兄弟默认宽 120，右沿贴 -300 → 左沿 -420
+    const pos = suggestSiblingPosition(map, "l", { mode: "radial", sizes: { l: { w: 200, h: 36 } } });
+    expect(pos.x).toBe(-420);
+  });
+
+  it("折叠藏起来的子卡不算障碍（B2）", () => {
+    // p 的另一个子卡 h 被 p 自己折起来藏住了：它停在 p 下方，看得见的话
+    // 新子卡会被它挤到很下面；带上折叠态后应落回紧挨着 p 的位置
+    const H = estimateNodeHeight({ text: "子卡" });
+    const map: MapDoc = {
+      nodes: [
+        { id: "p", text: "父卡", x: 60, y: 100 },
+        { id: "h", text: "子卡", x: 380, y: 100 + H + 26 },
+      ],
+      links: [{ from: "p", to: "h" }],
+    };
+    const withHidden = suggestChildPosition(map, "p", { collapsed: { p: true } });
+    expect(withHidden.y).toBeLessThan(100 + H + 26);
+    // 不传折叠态时那张藏起来的子卡（x=380，跟新卡同列）也是障碍：新卡得挪到它下面
+    expect(suggestChildPosition(map, "p").y).toBeGreaterThanOrEqual(100 + H + 26 + H + 26);
   });
 
   it("多个父节点时落在自己这一列，不挑第一个父的别的子列", () => {

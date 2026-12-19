@@ -256,17 +256,60 @@ describe("加星上移", () => {
     expect(a.id).toBeTruthy();
   });
 
-  it("取消星标：老数据没记原位就不动", () => {
+  it("取消星标：老数据没记原位就送到星标区之后", () => {
     const note = createNote("t");
     const a = addCard(note, "A", "");
     addCard(note, "B", "");
+    addCard(note, "C", "");
 
-    // 模拟老数据：有星标，但没有原位记录
+    // 模拟老数据：A 在星标区里，但没有原位记录
     note.cards[0]!.star = 1;
     toggleCardStar(note, a.id);
 
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "B"]);
+    expect(note.cards.map((x) => x.question)).toEqual(["B", "C", "A"]);
     expect(note.cards[0]!.star).toBeUndefined();
+  });
+
+  it("取消星标：星标区还有别的卡时，没原位的卡也送到星标区之后（C14）", () => {
+    const note = createNote("t");
+    addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+
+    toggleCardStar(note, c.id); // C 有原位，排到星标区最前
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
+    // 模拟老数据：B 这张卡在星标区里、但没有原位记录（cards[0] 此时是 C）
+    const idx = note.cards.findIndex((x) => x.id === b.id);
+    note.cards[idx]!.star = 1;
+
+    toggleCardStar(note, b.id);
+    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
+    expect(note.cards.find((x) => x.id === b.id)!.star).toBeUndefined();
+  });
+
+  it("跨本子搬过来的星标卡取消星标：不落到源库行号上（C14）", () => {
+    const source = createNote("源");
+    addCard(source, "X", "");
+    addCard(source, "Y", "");
+    const y = addCard(source, "Y2", "");
+    toggleCardStar(source, y.id);
+    expect(y.starHome).toBe(2);
+
+    const target = createNote("目标");
+    addCard(target, "T1", "");
+    addCard(target, "T2", "");
+    addCard(target, "T3", "");
+    expect(transferCards(source, target, [y.id], "copy")).toBe(1);
+    const moved = target.cards[target.cards.length - 1]!;
+    expect(moved.star).toBe(1);
+    expect(moved.starHome).toBeUndefined();
+
+    // 星标区只有目标自己一张、已取消星标 → 送到星标区之后（此时星标区为空），
+    // 不落到源库行号 starHome=2 上
+    toggleCardStar(target, moved.id);
+    expect(target.cards[0]!.id).not.toBe(moved.id);
+    expect(target.cards[target.cards.length - 1]!.id).toBe(moved.id);
+    expect(target.cards.some((x) => x.star)).toBe(false);
   });
 
   it("取消再重新加星：原位跟着更新", () => {

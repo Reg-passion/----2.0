@@ -159,7 +159,8 @@ export function maskBlocks(length: number): string {
  * 生成「全部遮住」时的展示文本
  * 空白挖空显示为 ▢，有答案的挖空显示为相同长度的 ▢
  */
-export function toMaskedText(text: string): string {
+// 只给测试用：钉住「遮字后行首编号不动」的口径，生产渲染走 maskBlocks
+/* test-only */ export function toMaskedText(text: string): string {
   return parse(text)
     .map((s) => (s.type === "text" ? s.text : maskHole(s.answer)))
     .join("");

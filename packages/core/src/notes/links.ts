@@ -113,6 +113,7 @@ export function dropCardRefs(subject: Subject, cardId: string): number {
 }
 
 /** 这张卡被哪些节点引用（卡库反向入口用） */
+// 只给测试用：管理页的「这张卡用在哪」另有汇总入口
 export function cardUsage(subject: Subject, cardId: string): CardLinkSite[] {
   const sites: CardLinkSite[] = [];
   walkCardLinkSites(subject, (node, site) => {

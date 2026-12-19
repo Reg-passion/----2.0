@@ -11,7 +11,8 @@ let phoneQuery: MediaQueryList | null = null;
 
 /** 全局共用一个 MediaQueryList：matchMedia 每次调用都要解析一遍查询串 */
 export function phoneMedia(): MediaQueryList {
-  phoneQuery ??= window.matchMedia(PHONE_MEDIA);
+  // 不用 ??=（Chrome 85+）：旧 WebView 上这是整个模块的语法错误，应用直接起不来（A5）
+  if (!phoneQuery) phoneQuery = window.matchMedia(PHONE_MEDIA);
   return phoneQuery;
 }
 

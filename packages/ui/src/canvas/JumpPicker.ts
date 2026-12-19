@@ -30,6 +30,8 @@ export interface JumpPickerOptions {
   /** 已有的目标，打开就选中（同时也用来给「换一个」定位） */
   current?: NodeRef | null;
   okText?: string;
+  /** 本学科 id：ref 归一（库里旧 goto 可能带本学科 subjectId，见 sameRef） */
+  selfId?: string;
 }
 
 export async function pickJumpTarget(opts: JumpPickerOptions): Promise<NodeRef | null> {
@@ -58,14 +60,14 @@ export async function pickJumpTarget(opts: JumpPickerOptions): Promise<NodeRef |
   body.append(search, filters, list, status);
 
   const chapters = chaptersOf(opts.sources);
-  const hit0 = opts.current ? opts.sources.find((s) => sameRef(s.ref, opts.current!)) : undefined;
+  const hit0 = opts.current ? opts.sources.find((s) => sameRef(s.ref, opts.current!, opts.selfId)) : undefined;
   // 章筛选 key 必须带上学科名：同一章 id 可能出现在不同学科
   if (hit0) {
     chapterFilter = `${hit0.subjectName ?? ""}\u0000${hit0.ref.chapterId}`;
   }
 
   const refreshStatus = (): void => {
-    const hit = picked ? opts.sources.find((s) => sameRef(s.ref, picked!)) : undefined;
+    const hit = picked ? opts.sources.find((s) => sameRef(s.ref, picked!, opts.selfId)) : undefined;
     status.textContent = hit
       ? `跳到：${chapterTitle(hit)} · ${hit.text.trim() || "（空白卡）"}`
       : "点一张卡当目标，它右边的细节就归到这张卡上";
@@ -96,9 +98,9 @@ export async function pickJumpTarget(opts: JumpPickerOptions): Promise<NodeRef |
     renderPickerRows(list, shown, {
       inputType: "radio",
       groupName: "mm-jump-target",
-      checked: (s) => picked !== null && sameRef(s.ref, picked),
+      checked: (s) => picked !== null && sameRef(s.ref, picked, opts.selfId),
       rowClass: (s) =>
-        "mm-jump-picker-row" + (picked !== null && sameRef(s.ref, picked) ? " picked" : ""),
+        "mm-jump-picker-row" + (picked !== null && sameRef(s.ref, picked, opts.selfId) ? " picked" : ""),
       onToggle: (s, _checked, row) => {
         picked = s.ref;
         // 单选换行只挪选中样式，不重建整张列表
@@ -109,6 +111,7 @@ export async function pickJumpTarget(opts: JumpPickerOptions): Promise<NodeRef |
         refreshStatus();
       },
       cache: rows,
+      selfId: opts.selfId,
     });
   };
 

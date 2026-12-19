@@ -173,15 +173,16 @@ export function setCardType(note: Note, cardId: string, type: CardType): boolean
  *
  * 取消星标把卡送回原位：加星时记下它当时排第几（starHome）、紧跟在谁后面
  * （starAfter），取消时照着送回去 —— 加星上去、取消下来，一来一回回到原样。
- * 老数据没有这两个字段 → 不知道原位，取消星标就原地不动，不乱搬用户排好的顺序。
+ * 老数据没有这两个字段 → 不知道原位，取消星标送到星标区之后（即列表末尾）。
  */
 export function toggleCardStar(note: Note, cardId: string): boolean {
   const idx = note.cards.findIndex((c) => c.id === cardId);
   if (idx < 0) return false;
   const card = note.cards[idx]!;
   if (card.star) {
-    delete card.star;
+    // 从星标区挪出时先送回家；还没挪出去不能送回原位
     restoreStarHome(note.cards, idx, card);
+    delete card.star;
     delete card.starHome;
     delete card.starAfter;
     note.updatedAt = Date.now();
@@ -209,9 +210,14 @@ export function toggleCardStar(note: Note, cardId: string): boolean {
  * 锚点没了（那张卡被删）→ 退回用记下的下标 starHome，超出列表长度就搁末尾。
  */
 function restoreStarHome(cards: Card[], idx: number, card: Card): void {
-  const home = card.starHome;
-  if (home === undefined) return; // 老数据：不知道原位，原地不动
+  // 先摘出来再数星标区（当前位置上的卡刚被摘掉，已不是星标卡）
   cards.splice(idx, 1);
+  if (card.starHome === undefined) {
+    // 不知道原位（老数据、跨本子搬来的卡）：送到星标区之后（= 列表末尾），别留在星标区、也别落到无关下标上
+    cards.splice(cards.length, 0, card);
+    return;
+  }
+  const home = card.starHome;
   const anchor = card.starAfter
     ? cards.findIndex((c) => c.id === card.starAfter)
     : -1;
@@ -296,7 +302,8 @@ export function createChapter(
   cardIds: Iterable<string> = [],
 ): NoteChapter {
   const chapter: NoteChapter = { id: makeNoteChapterId(), name: name.trim() || "未命名章节" };
-  (note.chapters ??= []).push(chapter);
+  if (!note.chapters) note.chapters = [];
+  note.chapters.push(chapter);
   assignToChapter(note, cardIds, chapter.id);
   note.updatedAt = Date.now();
   return chapter;
@@ -363,10 +370,9 @@ function cardForTransfer(card: Card): Card {
   const out: Card = { id: card.id, question: card.question, answer: card.answer };
   if (card.type) out.type = card.type;
   if (card.star) out.star = card.star;
-  // ★ 加星前的原位也要带过去：搬过去的加星卡取消星标时得能回到原位，
-  //   丢了 starHome / starAfter 就只能留在星标区里（restoreStarHome 直接返回）。
-  if (card.starHome !== undefined) out.starHome = card.starHome;
-  if (card.starAfter) out.starAfter = card.starAfter;
+  // ★ 不带走原位（C14）：starHome 是源库的行号、starAfter 是源库的卡 id，换一本子
+  //   就对不上了；留下的话目标库里取消星标会落到源库行号上。restoreStarHome 见
+  //   starHome === undefined → 送到星标区之后（末尾）。
   return out;
 }
 

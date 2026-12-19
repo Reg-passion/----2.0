@@ -687,11 +687,6 @@
   color: var(--dim);
 }
 
-/* 快捷输入条：手机随身记页的常驻随手记入口（桌面用工具栏按钮） */
-.mm-quick-add {
-  display: none;
-}
-
 /* 卡库页内筛选行 */
 .mm-lib-search {
   display: flex;
@@ -1935,11 +1930,6 @@
     font-size: var(--fs-body);
   }
 
-  /* 输入条自己就是底部留白；内容区的底部内边距会把 sticky 顶离底边 */
-  .mm-note-content:has(> .mm-quick-add) {
-    padding-bottom: 0;
-  }
-
   /* 键盘弹起后自动滚回输入框时（NoteView #bindKeyboardReveal），
      上下各留一点缝：别贴着键盘/底栏上沿，也别贴着屏幕顶 */
   .mm-note-content textarea,
@@ -1953,49 +1943,6 @@
     display: inline-flex;
     min-height: 44px;
     align-items: center;
-    font-size: var(--fs-body);
-  }
-
-  /* 快捷输入条钉在滚动区底部：随手记一句，回车成卡 */
-  .mm-quick-add {
-    position: sticky;
-    bottom: 0;
-    display: flex;
-    gap: var(--s-2);
-    padding: var(--s-2) 0;
-    background: var(--canvas);
-    border-top: 1px solid var(--line);
-  }
-
-  .mm-quick-input {
-    flex: 1;
-    min-width: 0;
-    height: 44px;
-    padding: 0 14px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-full);
-    background: var(--panel);
-    font-family: inherit;
-    font-size: var(--fs-body);
-    color: var(--ink);
-    outline: none;
-  }
-
-  .mm-quick-input::placeholder {
-    color: var(--dim);
-  }
-
-  .mm-quick-input:focus-visible {
-    border-color: var(--accent);
-    box-shadow: var(--ring);
-  }
-
-  .mm-quick-add .mm-btn {
-    flex: 0 0 auto;
-  }
-
-  .mm-subjects-head .mm-btn {
-    height: 44px;
     font-size: var(--fs-body);
   }
 
@@ -2077,14 +2024,8 @@
      桌面不在本媒体块内，工具栏按钮照常可用 */
   .mm-note-head-actions .mm-btn:not(.primary),
   .mm-note-toolbar .mm-btn,
-  .mm-note-empty-actions,
-  .mm-quick-add {
+  .mm-note-empty-actions {
     display: none;
-  }
-
-  /* 快捷条藏了，:has 的零底距跟着失效，还用统一底距 */
-  .mm-note-content:has(> .mm-quick-add) {
-    padding-bottom: var(--s-8);
   }
 
   /* 头部只剩背诵一个动作：拉通整行当主按钮 */

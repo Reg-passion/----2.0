@@ -194,19 +194,20 @@ export class CardPeek {
       text: string,
       cardId: string,
       masked: boolean,
+      which: "q" | "a",
     ): void => {
       appendMarkText(parent, text, {
-        shown: (i) => !masked || kwRevealed.has(`${cardId}:${i}`),
+        shown: (i) => !masked || kwRevealed.has(`${cardId}:${which}:${i}`),
         interactive: masked,
         onToggle: (i) => {
-          const key = `${cardId}:${i}`;
+          const key = `${cardId}:${which}:${i}`;
           if (kwRevealed.has(key)) kwRevealed.delete(key);
           else kwRevealed.add(key);
           render();
         },
-        hideShown: (i) => !masked || kwRevealed.has(`${cardId}:h${i}`),
+        hideShown: (i) => !masked || kwRevealed.has(`${cardId}:${which}:h${i}`),
         onToggleHide: (i) => {
-          const key = `${cardId}:h${i}`;
+          const key = `${cardId}:${which}:h${i}`;
           if (kwRevealed.has(key)) kwRevealed.delete(key);
           else kwRevealed.add(key);
           render();
@@ -261,7 +262,7 @@ export class CardPeek {
         question.className = "mm-card-peek-question";
         // 问题里的〖隐藏〗同样跟着「遮住标记」走：遮住时收成 ▢、点一下揭晓
         if (card.question.trim())
-          appendMarks(question, card.question, card.id, kwMaskedCards.has(card.id));
+          appendMarks(question, card.question, card.id, kwMaskedCards.has(card.id), "q");
         else {
           question.textContent = "（未填写问题）";
           question.classList.add("muted");
@@ -301,7 +302,7 @@ export class CardPeek {
             answer.textContent = "（这张卡还没有写答案）";
             answer.classList.add("muted");
           } else {
-            appendMarks(answer, card.answer, card.id, kwMaskedCards.has(card.id));
+            appendMarks(answer, card.answer, card.id, kwMaskedCards.has(card.id), "a");
           }
           body.append(answer);
         }

@@ -36,6 +36,8 @@ export interface RefPickerOptions {
   /** 打开就勾上的源卡（从某张卡的右键菜单进来时） */
   preselect?: NodeRef[];
   okText?: string;
+  /** 本学科 id：ref 归一（库里旧引用可能带本学科 subjectId，见 sameRef） */
+  selfId?: string;
 }
 
 export interface RefPickResult {
@@ -49,8 +51,8 @@ const LOOSE = "";
 export async function openRefPicker(opts: RefPickerOptions): Promise<RefPickResult | null> {
   const picked = new Map<string, NodeRef>();
   for (const ref of opts.preselect ?? []) {
-    const hit = opts.sources.find((s) => sameRef(s.ref, ref) && !s.inMap);
-    if (hit) picked.set(refKey(hit.ref), hit.ref);
+    const hit = opts.sources.find((s) => sameRef(s.ref, ref, opts.selfId) && !s.inMap);
+    if (hit) picked.set(refKey(hit.ref, opts.selfId), hit.ref);
   }
 
   let chapterFilter = "all";
@@ -112,7 +114,7 @@ export async function openRefPicker(opts: RefPickerOptions): Promise<RefPickResu
 
   const chapters = chaptersOf(opts.sources);
   const firstPick = opts.preselect?.[0];
-  const firstHit = firstPick ? opts.sources.find((s) => sameRef(s.ref, firstPick)) : undefined;
+  const firstHit = firstPick ? opts.sources.find((s) => sameRef(s.ref, firstPick, opts.selfId)) : undefined;
   if (firstHit) {
     chapterFilter = `${firstHit.subjectName ?? ""}\u0000${firstHit.ref.chapterId}`;
   }
@@ -149,19 +151,21 @@ export async function openRefPicker(opts: RefPickerOptions): Promise<RefPickResu
     }
     renderPickerRows(list, shown, {
       inputType: "checkbox",
-      checked: (s) => s.inMap || picked.has(refKey(s.ref)),
+      checked: (s) => s.inMap || picked.has(refKey(s.ref, opts.selfId)),
       disabled: (s) => s.inMap,
       extraMeta: (s) => (s.inMap ? ["已在图上"] : []),
       rowClass: (s) =>
         "mm-ref-picker-row" + (s.inMap ? " in-map" : "") +
-        (!s.inMap && picked.has(refKey(s.ref)) ? " picked" : ""),
+        (!s.inMap && picked.has(refKey(s.ref, opts.selfId)) ? " picked" : ""),
       onToggle: (s, checked, row) => {
-        if (checked) picked.set(refKey(s.ref), s.ref);
-        else picked.delete(refKey(s.ref));
+        const key = refKey(s.ref, opts.selfId);
+        if (checked) picked.set(key, s.ref);
+        else picked.delete(key);
         row.classList.toggle("picked", checked && !s.inMap);
         refreshStatus();
       },
       cache: rows,
+      selfId: opts.selfId,
     });
   };
 

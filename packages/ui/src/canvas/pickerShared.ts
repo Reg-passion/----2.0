@@ -97,6 +97,8 @@ export interface PickerRowOptions<T extends PickableSource> {
   onToggle: (s: T, checked: boolean, row: HTMLElement, input: HTMLInputElement) => void;
   /** 行缓存：筛选/搜索时复用已有行，不逐次重建 */
   cache?: Map<string, HTMLElement>;
+  /** 本学科 id：ref 的归一（不带 subjectId = 本学科），见 sameRef */
+  selfId?: string;
 }
 
 /**
@@ -147,7 +149,7 @@ export function renderPickerRows<T extends PickableSource>(
       groupIndex++;
     }
 
-    const cacheKey = refKey(s.ref);
+    const cacheKey = refKey(s.ref, opts.selfId);
     let row = opts.cache?.get(cacheKey);
     let box: HTMLInputElement;
     if (!row) {

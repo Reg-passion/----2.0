@@ -21,7 +21,9 @@ import { collectAliveNotes } from "../model/traverse.ts";
 
 /** 总图（还没有就建一份空的挂到学科上） */
 export function ensureOverview(subject: Subject): MapDoc {
-  return (subject.overview ??= { nodes: [], links: [] });
+  // 不用 ??=（Chrome 85+）：旧 WebView 上这是整个模块的语法错误（A5）
+  if (!subject.overview) subject.overview = { nodes: [], links: [] };
+  return subject.overview;
 }
 
 /**
@@ -33,14 +35,18 @@ export function ensureOverview(subject: Subject): MapDoc {
 function ownerOf(subject: Subject, ref: NodeRef, db?: DB): Subject | null {
   if (ref.subjectId && ref.subjectId !== subject.id) {
     // 只认自有键："toString" / "constructor" 这类外部 JSON 键不能命中原型链
-    return db && Object.hasOwn(db.subjects, ref.subjectId) ? db.subjects[ref.subjectId] ?? null : null;
+    return (db && ownGet(db.subjects, ref.subjectId)) ?? null;
   }
   return subject;
 }
 
-/** 记录表只认自有键，挡住 "toString" 等原型链键被当成章节 / 子图 */
+/**
+ * 记录表只认自有键，挡住 "toString" 等原型链键被当成章节 / 子图
+ *
+ * 不用 Object.hasOwn（Chrome 93+）：老 Android WebView 上读档直接白屏（A5）。
+ */
 function ownGet<T>(record: Record<string, T>, key: string): T | undefined {
-  return Object.hasOwn(record, key) ? record[key] : undefined;
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
 interface ResolvedRef {
@@ -334,8 +340,6 @@ export interface ResolvedOverview {
   map: MapDoc;
   /** 节点 id → 来源签（画布上的角签与配色） */
   labels: Map<string, RefLabel>;
-  /** 引用内容的指纹：和上一趟一样就说明画面不用重画 */
-  sig: string;
 }
 
 /**
@@ -343,8 +347,8 @@ export interface ResolvedOverview {
  *
  * 引用卡的内容（文字 / 答案 / 加粗 / 挂的笔记卡）一律现读源卡 —— 总图只管它
  * 摆在哪、挂在哪一段。坐标 / 连线 / 折叠全用总图自己的。
- * 非引用节点原样透传（同一个对象），画布的形状比对因此仍然有效。
- * sig 让调用方能缓存这份结果：选中一张卡不该把整层 DOM 重建一遍。
+ * 非引用节点原样透传（同一个对象），引用节点内容没变也返回同一个对象，
+ * 画布的形状比对因此仍然有效（D3：原来还顺手算过一份「指纹」，全仓没人读）。
  */
 export function resolveOverview(
   subject: Subject,
@@ -353,7 +357,6 @@ export function resolveOverview(
   indexCache: RefIndexCache = new Map(),
 ): ResolvedOverview {
   const labels = new Map<string, RefLabel>();
-  const parts: string[] = [];
   let changed = false;
 
   const nodes = map.nodes.map((n) => {
@@ -376,20 +379,6 @@ export function resolveOverview(
     const side = source ? source.side : n.side;
     const bold = source ? source.bold : n.bold;
     const cards = source ? source.cards : n.cards;
-    // ★ 用 JSON 数组而不是控制字符拼：卡面文字里本来就能有 \u0000 / \u0001，
-    //   控制字符拼出来的签名会被用户文本伪造 —— 两份不一样的内容算出同一个 sig，
-    //   画布就以为「没变」而不重画。JSON.stringify 把控制字符转义掉，撞不了。
-    parts.push(
-      JSON.stringify([
-        n.id,
-        label.subjectName ?? "",
-        label.chapterName,
-        text,
-        side ?? "",
-        bold ?? 0,
-        cards ?? [],
-      ]),
-    );
     if (text === n.text && side === n.side && bold === n.bold && sameIds(cards, n.cards)) return n;
 
     changed = true;
@@ -406,7 +395,6 @@ export function resolveOverview(
   return {
     map: changed ? { nodes, links: map.links } : map,
     labels,
-    sig: parts.join("\n"),
   };
 }
 
@@ -574,14 +562,24 @@ export function seedChapterAxis(subject: Subject): number {
     cursor += Math.max(estimateNodeWidth(axis), 160) + 120;
 
     // 章的中心卡（题干）当这一段的第一个知识点：铺完就有真内容，不是空壳
+    // ★ 不重复入图（C12）：这些卡可能已经被「从章节挑知识点」加进总图了。
+    //   走 findRefNode 找既有引用卡，挂到轴下面，不再新造第二张
     const center = chapter.map.nodes.find((n) => n.raw === 1) ?? chapter.map.nodes[0];
     if (!center) continue;
+    const ref = { chapterId: cid, nodeId: center.id };
+    const existing = findRefNode(map, ref, subject.id);
+    if (existing) {
+      if (!map.links.some((l) => l.from === axis.id && l.to === existing.id)) {
+        map.links.push({ from: axis.id, to: existing.id });
+      }
+      continue;
+    }
     const child: Node = {
       id: makeNodeId(),
       text: center.text,
       x: Math.round(axis.x),
       y: 160,
-      ref: { chapterId: cid, nodeId: center.id },
+      ref,
     };
     copySnapshot(child, center);
     map.nodes.push(child);

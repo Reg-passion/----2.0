@@ -90,7 +90,7 @@ export function findRootId(map: MapDoc, adj: Adjacency): string | null {
   if (roots.length === 1) return roots[0]!;
   // 2. 无父节点里挑子孙最多的那一棵
   //    子树大小按邻接表缓存：邻接表换了才重算（地图一改就换）
-  const sizes = rootSubtreeSizes(adj);
+  const sizes = computeRootSubtreeSizes(adj);
   let best: string | null = null;
   let bestSize = -1;
   for (const id of roots) {
@@ -104,17 +104,6 @@ export function findRootId(map: MapDoc, adj: Adjacency): string | null {
   // 兜底：第一个
   const first = map.nodes[0];
   return first ? first.id : null;
-}
-
-/** 每个根节点的子树大小（按邻接表缓存） */
-const subtreeSizeCache = new WeakMap<Adjacency, Map<string, number>>();
-
-function rootSubtreeSizes(adj: Adjacency): Map<string, number> {
-  const cached = subtreeSizeCache.get(adj);
-  if (cached) return cached;
-  const sizes = computeRootSubtreeSizes(adj);
-  subtreeSizeCache.set(adj, sizes);
-  return sizes;
 }
 
 /**
@@ -176,6 +165,8 @@ function reachableCount(adj: Adjacency, id: string): number {
 
 /**
  * 便捷版：直接传 map 拿 rootId
+ *
+ * 只给测试用（生产代码自己已持有邻接表，直接调 findRootId，别为它多建一次邻接表）。
  */
 export function rootIdOf(map: MapDoc): string | null {
   const adj = buildAdjacency(map);
@@ -184,6 +175,8 @@ export function rootIdOf(map: MapDoc): string | null {
 
 /**
  * 按层级过滤节点
+ *
+ * 只给测试用：生产代码里没有按层级隐藏的画法，留着是为了钉住「层级」口径。
  *
  * @param maxLevel  最大显示层号（含）。0 = 只看中心卡
  */

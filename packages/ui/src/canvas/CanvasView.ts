@@ -19,7 +19,7 @@
  *     缩放时连线会拖在卡片后面（闪影）。
  */
 
-import type { MapDoc, Node, NodeRef } from "../../../core/src/model/db.ts";
+import type { MapDoc, Node } from "../../../core/src/model/db.ts";
 import { buildAdjacency } from "../../../core/src/graph/adjacency.ts";
 import {
   hiddenByCollapse,
@@ -131,14 +131,6 @@ export interface CanvasCallbacks {
   onRevealBranch?: (id: string) => void;
   /** 内联编辑提交；返回下一步要编辑的位置（连续建图） */
   onInlineEditCommit?: (edit: InlineEditCommit) => InlineEditNext | null | void;
-  /** 打开引用节点指向的原卡（按 id 在库外定位） */
-  onOpenRefSource?: (id: string) => void;
-  /** 点反向签：跳到总图上对应的引用卡 */
-  onOpenOverviewNode?: (overviewNodeId: string, subjectId: string) => void;
-  /** 卡上跳转签的文字（由外部按 goto 目标解析） */
-  jumpLabel?: (goto: NodeRef) => string;
-  /** 点卡上的跳转签：跳到 goto 指向的卡 */
-  onOpenJump?: (id: string) => void;
 }
 
 export interface CanvasOptions {
@@ -260,6 +252,8 @@ interface EditState {
   x: number;
   y: number;
   parentId: string | null;
+  /** 新建中的时间轴节点：提交时要告诉外面「这是一张时期卡」 */
+  axis: boolean;
   textarea: HTMLTextAreaElement;
   el: HTMLElement;
   ghost: boolean;
@@ -689,8 +683,6 @@ export class CanvasView {
     map: MapDoc,
     collapsed: Record<string, boolean>,
     selectedId: string | null,
-    _linkLabels?: Map<string, unknown> | null,
-    _back?: Map<string, unknown> | null,
   ): void {
     const prevMap = this.#map;
     const sameMap = map === prevMap;
@@ -1177,6 +1169,7 @@ export class CanvasView {
       x: Math.round(x),
       y: Math.round(y),
       parentId,
+      axis,
       textarea,
       el,
       ghost: true,
@@ -1214,6 +1207,7 @@ export class CanvasView {
       x: node.x,
       y: node.y,
       parentId: null,
+      axis: false,
       textarea,
       el,
       ghost: false,
@@ -2313,11 +2307,12 @@ export class CanvasView {
       y: st.y,
       parentId: st.parentId,
       action,
+      axis: st.axis,
     });
     if (!next) return;
 
     if (next.nodeId) this.startEditNode(next.nodeId);
-    else this.startNewNode(next.x, next.y, next.parentId);
+    else this.startNewNode(next.x, next.y, next.parentId, Boolean(next.axis));
   }
 
   #cancelEdit(): void {

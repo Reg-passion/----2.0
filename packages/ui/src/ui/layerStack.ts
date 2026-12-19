@@ -67,8 +67,3 @@ export function closeTopLayer(): boolean {
   removeLayer(top.id);
   return true;
 }
-
-/** 栈里还有几层（调试用） */
-export function layerCount(): number {
-  return layers.length;
-}

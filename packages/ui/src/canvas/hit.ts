@@ -171,6 +171,7 @@ function expandShorthand(values: number[]): [number, number, number, number] {
  *
  * 四角不一样时这个值只能当「典型值」用；要精确判定命中请用 parseRadii。
  */
+// 只给测试用：生产命中测试直接吃读出来的 CornerRadius
 export function parseRadius(value: string, boxW: number, boxH: number): CornerRadius {
   return parseRadii(value, boxW, boxH)[0];
 }

@@ -16,7 +16,25 @@ import { makeBlockId, makeNoteId } from "./ids.ts";
 import { CardIndex, sameCard } from "./cardIdentity.ts";
 import { walkSubjectNodes } from "./traverse.ts";
 import { notebookOf } from "../notes/notes.ts";
-import { sweepOverviewRefs } from "../graph/overview.ts";
+import { sweepOverviewRefs, type RefIndexCache } from "../graph/overview.ts";
+
+/**
+ * 深拷贝
+ *
+ * 优先 structuredClone（Node 17+ / 现代浏览器），没有就退回 JSON 往返（我们的数据
+ * 全是 JSON 安全的）。裸调 structuredClone 会在 Chrome < 98 的老 WebView 上抛
+ * ReferenceError / TypeError —— 合并导入整个失败（A5）。
+ */
+function deepClone<T>(value: T): T {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(value);
+    } catch {
+      // 含不可克隆内容时退回 JSON
+    }
+  }
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 export interface MergeResult {
   /** 新增学科 */
@@ -55,7 +73,7 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
   // ★ 入口克隆一份 incoming：下面会把它的学科/章/卡按引用挂进 current，再就地改写
   //   （删撞车的章、改卡 id、并卡、改节点引用）。不克隆的话，调用方手里那份备份
   //   会被我们改花 —— 它还要留着（并错了要能撤回）。
-  const src = structuredClone(incoming);
+  const src = deepClone(incoming);
   const result: MergeResult = {
     subjects: 0,
     chapters: 0,
@@ -141,7 +159,8 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
             continue;
           }
           knownChapters.add(chapter.id);
-          (targetBook.chapters ??= []).push(chapter);
+          if (!targetBook.chapters) targetBook.chapters = [];
+          targetBook.chapters.push(chapter);
           chaptersAdded++;
         }
 
@@ -205,13 +224,15 @@ export function mergeIntoDB(current: DB, incoming: DB): MergeResult {
     // 引用还能指到别的学科，此刻那些学科可能还没并进来，现在清会把好引用错杀。
     if (!target.overview && sub.overview) {
       // 深抄一份：别让当前库和传入的备份共享同一份总图（后续编辑 / 清理会互相串）
-      target.overview = structuredClone(sub.overview);
+      target.overview = deepClone(sub.overview);
     }
   }
 
   // 全库拼齐了再清死引用：文字快照留着，摘掉的只是指向不存在源卡的 ref
+  // 节点索引缓存整趟共用（D5）：每个源学科只建一次，别每张引用各扫一遍全科
+  const indexCache: RefIndexCache = new Map();
   for (const subject of Object.values(current.subjects)) {
-    if (subject.overview) sweepOverviewRefs(subject, current);
+    if (subject.overview) sweepOverviewRefs(subject, current, indexCache);
   }
 
   return result;

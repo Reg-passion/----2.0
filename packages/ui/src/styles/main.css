@@ -1733,9 +1733,8 @@ body[data-pane="note"] .mm-rail-map-only {
   display: none;
 }
 
-/* 总图里进入复习模式时，参考卡上的章节来源 / 「回总图」签会泄露这是哪一章的东西：
+/* 总图里进入复习模式时，卡上的「子图」角标会泄露这张卡挂在哪：
    整卡保持同高（visibility 占位），连线与遮字盒不抖 */
-.mm-canvas.masking .mm-node.masked .mm-node-source,
 .mm-canvas.masking .mm-node.masked .mm-node-submap {
   visibility: hidden;
 }
@@ -2240,147 +2239,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-node.ref[data-tone="4"] { --tone: var(--tone-4); --tone-soft: var(--tone-soft-4); }
 .mm-node.ref[data-tone="5"] { --tone: var(--tone-5); --tone-soft: var(--tone-soft-5); }
 
-/* 来源签：卡内顶上一枚章名小签，点它跳回源章。
-   ★ 不做成卡外角签（子图签那样 right:100%）：时间线上每段的第一张卡都带签，
-     挂在卡外会横向压到上一段的卡上，而排版量的是卡片盒子、量不到卡外的签。
-     放进卡内就进排版流，卡高自然把它算进去，任何形状 / 任何缩放都不会撞。 */
-.mm-node-source {
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-  max-width: 100%;
-  margin-bottom: 3px;
-  padding: 1px 5px 1px 6px;
-  border: 1px solid var(--tone, var(--line-strong));
-  border-radius: var(--r-1);
-  background: var(--tone-soft, var(--surface));
-  color: var(--tone, var(--ink-2));
-  font-family: inherit;
-  font-size: var(--fs-badge);
-  font-weight: 600;
-  letter-spacing: 0;
-  line-height: 15px;
-  cursor: pointer;
-  user-select: none;
-  transition: filter var(--d-1) var(--ease);
-}
-
-.mm-node-source-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mm-node-source::after {
-  content: "›";
-  margin-left: 3px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.mm-node-source:hover {
-  filter: brightness(0.96) saturate(1.15);
-}
-
-/* 源卡已被删：签退成灰、卡面画虚线，一眼看出「这张现在是总图自己的卡」 */
-.mm-node.ref-dead {
-  border-style: dashed;
-  --tone: var(--faint);
-  --tone-soft: var(--surface);
-}
-
-.mm-node.ref-dead .mm-node-source::after {
-  content: "×";
-}
-
-/* 反向签：这张卡在关联总图上挂着（只有章里才有）。
-   和来源签一样留在卡片自己的排版流里，挂到卡外会压到隔壁卡、也量不到尺寸。 */
-.mm-node-back {
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-  max-width: 100%;
-  margin-top: 4px;
-  padding: 1px 6px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--r-1);
-  background: var(--surface);
-  color: var(--dim);
-  font-family: inherit;
-  font-size: var(--fs-badge);
-  font-weight: 500;
-  letter-spacing: 0;
-  line-height: 15px;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    color var(--d-1) var(--ease),
-    border-color var(--d-1) var(--ease),
-    background var(--d-1) var(--ease);
-}
-
-.mm-node-back:hover {
-  border-color: var(--ink-2);
-  background: var(--paper);
-  color: var(--ink);
-}
-
-/* 卡上的栏目小签：比正文小一号、比来源章签更轻，只示意「这张卡还挂在横带上」 */
-.mm-node-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 3px;
-}
-
-.mm-node-tag {
-  padding: 0 4px;
-  border-radius: var(--r-1);
-  background: var(--accent-soft);
-  color: var(--dim);
-  font-size: var(--fs-badge);
-  line-height: 13px;
-  letter-spacing: 0;
-  white-space: nowrap;
-}
-
-/* 卡底的跳转签：和「↩ 在总图」反着来 —— 那枚是往回走，这枚是往下钻 */
-.mm-node-jump {
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-  max-width: 100%;
-  margin-top: 4px;
-  padding: 1px 6px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r-1);
-  background: var(--paper);
-  color: var(--dim);
-  font-family: inherit;
-  font-size: var(--fs-badge);
-  font-weight: 500;
-  letter-spacing: 0;
-  line-height: 15px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    color var(--d-1) var(--ease),
-    border-color var(--d-1) var(--ease);
-}
-
-.mm-node-jump:hover {
-  border-color: var(--ink-2);
-  color: var(--ink);
-}
-
-.mm-node-jump.dead {
-  border-style: dashed;
-  border-color: var(--line-strong);
-  color: var(--faint);
-}
 
 /* 挑选器里当前选中的那一行（跳转是单选，勾了要一眼看出来） */
 .mm-jump-picker-row.picked {
@@ -3214,14 +3072,6 @@ body[data-pane="note"] .mm-rail-map-only {
   /* 这行是键盘提示，窄屏挤不下也没意义 */
   .mm-overview-hint {
     display: none;
-  }
-
-  /* 来源签在卡内，不能靠扩命中圈（会抢走下面正文的点击）：直接把签本身做高 */
-  .mm-node-source {
-    margin-bottom: 4px;
-    padding: 4px 8px;
-    font-size: var(--fs-micro);
-    line-height: 18px;
   }
 
   /* 挑知识点：章筛选换行，列表在窄屏留出更多高度 */

@@ -109,6 +109,7 @@ export function linkMid(a: NodeBox, b: NodeBox): Point {
  *
  * 用于让标签沿线的方向躺平。超过 ±90° 时翻转，避免字倒着写。
  */
+// 只给测试用：生产连线走 linkPathD / linkMid
 export function linkAngle(p1: Point, p2: Point): number {
   let deg = (Math.atan2(2 * (p2.y - p1.y), p2.x - p1.x) * 180) / Math.PI;
   if (deg > 90) deg -= 180;

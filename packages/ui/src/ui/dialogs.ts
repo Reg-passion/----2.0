@@ -54,14 +54,6 @@ interface MountSpec {
   onCancel: () => void;
 }
 
-/**
- * 关掉最上面的弹层（等价于按取消 / Esc）；没开就返回 false，让调用方继续往下退。
- * 栈在 modal.ts 里，对话框和粘贴导入共用。
- */
-export function closeTopDialog(): boolean {
-  return closeTopModal();
-}
-
 function mount(spec: MountSpec): void {
   const opener = document.activeElement as HTMLElement | null;
 

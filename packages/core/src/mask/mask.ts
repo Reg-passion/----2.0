@@ -48,11 +48,13 @@ export function revealNode(state: MaskState, nodeId: string): void {
 }
 
 /** 隐藏单个节点（重新遮住） */
+// 只给测试用：生产入口走 toggleNode / setNodeVisibility
 export function hideNode(state: MaskState, nodeId: string): void {
   state.revealed.delete(nodeId);
 }
 
 /** 切换单个节点 */
+// 只给测试用：生产入口走 setNodeVisibility
 export function toggleNode(state: MaskState, nodeId: string): void {
   if (state.revealed.has(nodeId)) state.revealed.delete(nodeId);
   else state.revealed.add(nodeId);
