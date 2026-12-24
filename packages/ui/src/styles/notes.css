@@ -157,6 +157,11 @@
   border-color: var(--accent-line);
 }
 
+.mm-deck-chip:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
 .mm-deck-chip:focus-visible {
   border-color: var(--accent);
   box-shadow: var(--ring);
@@ -182,6 +187,11 @@
 .mm-deck-lib:hover {
   border-color: var(--accent-line);
   color: var(--accent-strong);
+}
+
+.mm-deck-lib:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
 }
 
 .mm-deck-lib:focus-visible {
@@ -227,7 +237,10 @@
 
 .mm-deck-scroll {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
@@ -451,13 +464,21 @@
 
 .mm-subj-sheet {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 70;
 }
 
 .mm-subj-sheet-mask {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  /* Chrome 80 兜底：先给静态半透明色，不支持 color-mix（Chrome 111+）的 WebView 会忽略下一行 */
+  background: rgba(23, 24, 26, 0.24);
   background: color-mix(in srgb, var(--ink) 24%, transparent);
 }
 
@@ -737,6 +758,11 @@
   border-color: var(--accent-line);
 }
 
+.mm-chapter-select:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
 .mm-chapter-select:focus-visible {
   border-color: var(--accent);
   box-shadow: var(--ring);
@@ -840,6 +866,12 @@
   padding: var(--s-3) var(--s-4);
   cursor: pointer;
   user-select: none;
+}
+
+.mm-pick-card:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--ring);
 }
 
 .mm-pick-card:focus-visible {
@@ -1052,6 +1084,11 @@
   color: var(--ink-2);
 }
 
+.mm-type-select:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
 .mm-type-select:focus-visible {
   border-color: var(--accent);
   box-shadow: var(--ring);
@@ -1084,6 +1121,12 @@
 
 .mm-card-icon-btn.star {
   color: var(--ink);
+}
+
+.mm-card-icon-btn.star.double {
+  color: var(--accent-strong);
+  font-size: var(--fs-small);
+  letter-spacing: -1px;
 }
 
 .mm-card-icon-btn.danger:hover:not(:disabled) {
@@ -1167,6 +1210,7 @@
 
 .mm-cloze-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-top: var(--s-2);
@@ -1218,6 +1262,11 @@
 
 .mm-kw-float.on {
   display: inline-flex;
+}
+
+/* 弹窗里手机端的「标记关键词」按钮：跟输入框隔开一点 */
+.mm-kw-prompt > .mm-kw-prompt-mark {
+  margin-top: var(--s-2);
 }
 
 @media (min-width: 761px) {
@@ -1274,11 +1323,18 @@
   /* 选中的字要透出底下的显示层，所以用半透明底色、字继续透明 */
   .mm-kw-wrap > .mm-kw-input::selection {
     color: transparent;
+    /* Chrome 80 兜底：静态半透明色在前，不认 color-mix 的老 WebView 忽略下一行 */
+    background: rgba(91, 50, 217, 0.22);
     background: color-mix(in srgb, var(--accent) 22%, transparent);
   }
 
   .mm-kw-bottom-mark {
     display: none;
+  }
+
+  /* 弹窗里的多行框（答案 / 补充文字）：显示层的内边距要跟 .mm-prompt-textarea 一致 */
+  .mm-kw-wrap.mm-kw-prompt > .mm-kw-highlight {
+    padding: 10px var(--s-3);
   }
 }
 
@@ -1391,7 +1447,10 @@
 
 .mm-study-card.single .mm-flip-face {
   position: relative;
-  inset: auto;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
   height: 100%;
 }
 
@@ -1409,7 +1468,10 @@
 
 .mm-flip-face {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   display: flex;
   flex-direction: column;
   padding: var(--s-8);
@@ -1687,6 +1749,62 @@
   color: var(--dim);
 }
 
+/* 答案 / 补充：可多块的编辑弹窗。块多了在列表里滚动，弹窗本身不超出屏幕 */
+
+.mm-side-editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.mm-side-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  /* 给焦点环留一点地方，别被滚动容器裁掉 */
+  margin: -2px;
+  padding: 2px;
+}
+
+.mm-side-block {
+  flex: 0 0 auto;
+}
+
+.mm-side-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  margin-bottom: 4px;
+}
+
+.mm-side-block-label {
+  font-size: var(--fs-small);
+  color: var(--dim);
+}
+
+.mm-side-remove {
+  border-color: transparent;
+  background: transparent;
+  color: var(--dim);
+}
+
+.mm-side-remove:hover {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.mm-side-add {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  margin-top: var(--s-3);
+}
+
 /* ─────────────────────────── 窄屏 ─────────────────────────── */
 
 @media (max-width: 900px) {
@@ -1800,6 +1918,12 @@
   }
 
   .mm-field-input {
+    resize: none;
+  }
+
+  /* 编辑卡自适应高度：内容长了整页滚，不在框里滚出小滚动条 */
+  .mm-grow-ta {
+    overflow: hidden;
     resize: none;
   }
 
@@ -2020,7 +2144,7 @@
     display: none;
   }
 
-  /* 卡库只管改和背：制卡（含导入、随手记）全归造卡台，手机端收掉这几处入口；
+  /* 卡库只管改和背：制卡（含导入）全归造卡台，手机端收掉这几处入口；
      桌面不在本媒体块内，工具栏按钮照常可用 */
   .mm-note-head-actions .mm-btn:not(.primary),
   .mm-note-toolbar .mm-btn,
@@ -2155,8 +2279,8 @@
     font-size: var(--fs-lead);
   }
 
-  /* 勾选归章时页头那两颗让位：那一排已经是操作行了 */
-  .mm-notes-pane.feeding:has(.mm-chapter-bar.picking) .mm-feed-tools {
+  /* 勾选归章时页头那两颗让位：那一排已经是操作行了（chapter-picking 由 #chapterBar 同步） */
+  .mm-notes-pane.feeding.chapter-picking .mm-feed-tools {
     display: none;
   }
 
@@ -2190,8 +2314,13 @@
     display: none;
   }
 
-  .mm-notes-pane.feeding .mm-chapter-chip:not(:has(.mm-chapter-pick.on)) .mm-chapter-more {
+  /* 只给当前章芯片留 ⋯：.mm-chapter-pick 与 .mm-chapter-more 紧邻，用兄弟选择器替代 :has（Chrome 80） */
+  .mm-notes-pane.feeding .mm-chapter-chip .mm-chapter-more {
     display: none;
+  }
+
+  .mm-notes-pane.feeding .mm-chapter-chip .mm-chapter-pick.on + .mm-chapter-more {
+    display: inline-block;
   }
 
   .mm-lib-feed-bar {
@@ -2246,7 +2375,8 @@
     display: none;
   }
 
-  /* 一屏一张：整页 = 滚动区可视高，多出来的答案在卡片内部滚（不把页撑高） */
+  /* 一屏一张：整页 = 滚动区可视高，多出来的答案在卡片内部滚（不把页撑高）；
+     编辑行所在页例外：整页高度随内容（见 .mm-lib-feed-page.editing） */
   .mm-lib-feed-page {
     display: flex;
     flex-direction: column;
@@ -2260,10 +2390,22 @@
     flex: 1 1 auto;
   }
 
-  /* 手机卡库一屏一张：每张卡撑满剩下的那一屏，多出的答案在卡片内部滚 */
+  /* 手机卡库一屏一张：每张卡撑满剩下的那一屏；只读阅读卡多出的答案在卡片内部滚。
+     编辑行例外：编辑框随内容长高，行不设一屏高也不在卡内滚，整页滚（见 .mm-lib-feed-page.editing） */
   .mm-lib-feed .mm-note-card {
     min-height: 0;
     overflow: auto;
+  }
+
+  .mm-lib-feed-page.editing > .mm-note-card {
+    flex: 0 0 auto;
+    height: auto;
+    overflow: visible;
+  }
+
+  .mm-lib-feed-page.editing {
+    height: auto;
+    min-height: 100%;
   }
 
   /* 编辑行里的拖拽手柄在翻页里没有意义：行的父节点是一页（只有这一行），
@@ -2433,6 +2575,13 @@
   letter-spacing: 0.04em;
 }
 
+.mm-card-picker-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .mm-card-picker-text {
   flex: 1;
   min-width: 0;
@@ -2440,6 +2589,32 @@
   line-height: var(--lh-ui);
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+
+/* 标题在 .mm-card-picker-main 里竖着排，文字不再抢横向的 1 份 */
+.mm-card-picker-main > .mm-card-picker-text {
+  flex: none;
+}
+
+/* 标题没中、答案里提到的卡：行下亮出命中片段 */
+.mm-card-picker-snippet {
+  margin-top: 2px;
+  font-size: var(--fs-small);
+  line-height: var(--lh-ui);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.mm-card-picker-snippet[hidden] {
+  display: none;
+}
+
+.mm-card-picker-hit {
+  padding: 0 2px;
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 
 .mm-card-picker-meta {
@@ -2638,7 +2813,10 @@
 
 .mm-card-peek-scrim {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 1079;
   background: var(--veil);
 }

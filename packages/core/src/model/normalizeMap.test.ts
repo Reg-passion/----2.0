@@ -644,3 +644,72 @@ describe("normalizeMap 栏目标签与跳转", () => {
     });
   });
 });
+
+describe("normalizeMap 答案 / 补充多块", () => {
+  const oneNode = (extra: Record<string, unknown>) =>
+    normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: { nodes: [{ id: "n1", text: "a", x: 0, y: 0, ...extra }], links: [] },
+            },
+          },
+        },
+      },
+    }).subjects["s1"]!.chapters["c1"]!.map.nodes[0]!;
+
+  it("旧数据的单块 side 迁成 sides[0]，不再留 side 字段", () => {
+    const n = oneNode({ side: "旧答案" });
+    expect(n.sides).toEqual(["旧答案"]);
+    expect("side" in n).toBe(false);
+  });
+
+  it("多块按顺序保留，空串和空白块丢掉", () => {
+    expect(oneNode({ sides: ["第一块", "  ", "", "第二块"] }).sides).toEqual(["第一块", "第二块"]);
+  });
+
+  it("一块都没有就不长 sides 字段", () => {
+    expect("sides" in oneNode({ sides: [] })).toBe(false);
+    expect("sides" in oneNode({ side: "   " })).toBe(false);
+    expect("sides" in oneNode({ sides: [1, null, {}] as unknown as string[] })).toBe(false);
+  });
+
+  it("side 和 sides 同时存在时以 sides 为准，side 丢掉", () => {
+    const n = oneNode({ side: "旧答案", sides: ["新答案一", "新答案二"] });
+    expect(n.sides).toEqual(["新答案一", "新答案二"]);
+    expect("side" in n).toBe(false);
+  });
+
+  it("sides 误写成单个值时按一块收下，垃圾值才回退 legacy side", () => {
+    expect(oneNode({ sides: "单块答案" as unknown as string[] }).sides).toEqual(["单块答案"]);
+    expect(oneNode({ side: "旧答案", sides: "新答案" as unknown as string[] }).sides).toEqual(["新答案"]);
+    expect(oneNode({ side: "旧答案", sides: { bad: 1 } as unknown as string[] }).sides).toEqual(["旧答案"]);
+    expect(oneNode({ side: "旧答案", sides: null as unknown as string[] }).sides).toEqual(["旧答案"]);
+  });
+
+  it("重复规范化幂等", () => {
+    const once = normalizeDB({
+      subjects: {
+        s1: {
+          name: "政治",
+          chapters: {
+            c1: {
+              name: "第一章",
+              map: {
+                nodes: [{ id: "n1", text: "a", x: 0, y: 0, side: "旧", sides: ["一", "二"] }],
+                links: [],
+              },
+            },
+          },
+        },
+      },
+    });
+    const twice = normalizeDB(once as unknown as Record<string, unknown>);
+    expect(JSON.stringify(twice.subjects["s1"]!.chapters["c1"]!.map.nodes[0])).toBe(
+      JSON.stringify(once.subjects["s1"]!.chapters["c1"]!.map.nodes[0]),
+    );
+  });
+});

@@ -41,8 +41,20 @@ export function normalizeMap(input: unknown): MapDoc {
     else delete out.wide;
     if (n.bold) out.bold = 1;
     else delete out.bold;
-    if (n.side != null) out.side = toStringValue(n.side);
-    else delete out.side;
+    // 答案 / 补充：可多块；旧数据只有一块 side → 迁成 sides[0]。
+    // 空串 / 非字符串丢掉，全空就不留字段；旧的 side 一律删掉，免得同一份内容存两遍
+    const legacySide = (n as unknown as Record<string, unknown>).side;
+    const rawSides: unknown[] = Array.isArray(n.sides)
+      ? n.sides
+      : typeof n.sides === "string"
+        ? [n.sides]
+        : legacySide != null
+          ? [legacySide]
+          : [];
+    const sides = rawSides.filter((s): s is string => typeof s === "string" && s.trim() !== "");
+    if (sides.length > 0) out.sides = sides;
+    else delete out.sides;
+    delete (out as unknown as Record<string, unknown>).side;
     // note 是笔记 id：非字符串的（数字、对象…）当没有，别让它混进库里
     if (typeof n.note === "string" && n.note !== "") out.note = n.note;
     else delete out.note;

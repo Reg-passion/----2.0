@@ -29,7 +29,7 @@ function sampleDB(): DB {
   chapter.map.nodes = [
     // 负坐标 + wide：画布无限、表格不折行，导出不能把它们磨平
     { id: "n1", text: "为什么要中国化", x: -420, y: -160, raw: 1, foldable: 1, wide: 1 },
-    { id: "n2", text: "内在要求", x: 180, y: 60, side: "补充一句" },
+    { id: "n2", text: "内在要求", x: 180, y: 60, sides: ["补充一句"] },
   ];
   chapter.map.links = [{ from: "n1", to: "n2" }];
   chapter.subMaps["f1"] = {

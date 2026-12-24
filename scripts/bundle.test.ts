@@ -1,4 +1,5 @@
-import { bundle, encodeModulePath, findResidualModuleSyntax } from "./bundle.mjs";
+import { runInNewContext, Script } from "node:vm";
+import { bundle, compactBundleCode, compactCss, encodeModulePath, findResidualModuleSyntax } from "./bundle.mjs";
 import { writeBuildStamp } from "./build-stamp.mjs";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -132,6 +133,19 @@ describe("bundle 打包器", () => {
     expect(code.includes('"export function fake() {}"')).toBe(true);
     expect(code.includes('/* import { nope } from "./x.js"; */')).toBe(true);
     expect(code.includes("export function notReal() {}")).toBe(true);
+  });
+
+  it("行首块注释紧贴 export 的形态：export 前缀被剥掉、不残留（18 日白屏就是它）", () => {
+    // tsc 会把块注释和声明挤到同一行：`/* test-only */ export function f`
+    const out = bundleFixture({
+      "packages/core/src/parse.ts": `/* test-only */ export function helper(a) { return a + 1; }\n`,
+      "packages/core/src/b.ts": `export const val = 1;\n`,
+      "apps/desktop/src/main.ts": `import { helper } from "../../../packages/core/src/parse.js";\nimport { val } from "../../../packages/core/src/b.js";\nconsole.log(helper(val));\n`,
+    });
+    expect(findResidualModuleSyntax(out.code)).toBe(null);
+    // 注释原样留在产物里，export 前缀没了
+    expect(out.code.includes("/* test-only */ export")).toBe(false);
+    expect(out.code.includes("/* test-only */ function helper")).toBe(true);
   });
 
   it("模板表达式里的动态 import / import.meta 仍会被检出", () => {
@@ -398,5 +412,65 @@ describe("产物新鲜度校验", () => {
     } finally {
       rmSync(r, { recursive: true, force: true });
     }
+  });
+});
+
+describe("compactBundleCode（去注释/缩进但保留 ASI 换行）", () => {
+  it("去掉注释和缩进后运行结果完全一致（含模板字符串空行、a/*c*/b、return 换行）", () => {
+    const src = [
+      "// 顶部注释",
+      "function f(a) {",
+      "  /* 块注释",
+      "     跨两行 */",
+      "  const s = `第一行",
+      "",
+      "  第三行（前面两个空格）${a + 1}`;",
+      "  const re = /a\\/b/g;",
+      "  if (a < 0)",
+      "    return",
+      "      42;",
+      "  return s + '|' + re.source;",
+      "}",
+      "globalThis.__out = f(-1) + '##' + f(1);",
+    ].join("\n");
+    const compact = compactBundleCode(src);
+    expect(compact.length < src.length).toBe(true);
+    expect(compact.includes("顶部注释")).toBe(false);
+    expect(compact.includes("第一行\n\n  第三行")).toBe(true);
+    const sandbox1: Record<string, unknown> = {};
+    const sandbox2: Record<string, unknown> = {};
+    runInNewContext(src, sandbox1);
+    runInNewContext(compact, sandbox2);
+    expect(sandbox2.__out).toBe(sandbox1.__out);
+  });
+
+  it("压缩 fixture 拼接产物：语法可编译、模块函数数量与求值结果不变", () => {
+    expect(compactBundleCode("function a(){ return 1; }\n")).toBe(compactBundleCode("function a(){ return 1; }\n"));
+    if (!code) throw thrown;
+    const compact = compactBundleCode(code);
+    expect(compact.length < code.length).toBe(true);
+    expect(new Script(compact) instanceof Script).toBe(true);
+    expect((compact.match(/^function m\$/gm) ?? []).length).toBe((code.match(/^function m\$/gm) ?? []).length);
+    expect(findResidualModuleSyntax(compact)).toBe(null);
+    const s1: Record<string, unknown> = { console: { log() {} } };
+    const s2: Record<string, unknown> = { console: { log() {} } };
+    runInNewContext(code, s1);
+    runInNewContext(compact, s2);
+    expect(Object.keys(s2).length).toBe(Object.keys(s1).length);
+  });
+
+  it("compactCss 去注释与排版空白，但保留字符串、calc 运算符与后代选择器空格", () => {
+    const css = [
+      "/* 顶部注释 */",
+      ".a .b { width: calc(100% - 20px); color: red; content: \"/*keep*/\"; }",
+      ".c:hover { inset: 0; background: color-mix(in srgb, red 10%, blue); }",
+    ].join("\n");
+    const mini = compactCss(css);
+    expect(mini.includes("顶部注释")).toBe(false);
+    expect(mini.includes('content:"/*keep*/"')).toBe(true);
+    expect(mini.includes("calc(100% - 20px)")).toBe(true);
+    expect(mini.includes(".a .b{")).toBe(true);
+    expect(mini.includes(".c:hover{")).toBe(true);
+    expect(mini.endsWith("}")).toBe(true);
   });
 });

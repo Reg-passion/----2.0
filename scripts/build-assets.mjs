@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bundle } from "./bundle.mjs";
+import { bundle, compactBundleCode, compactCss } from "./bundle.mjs";
 import { contentFingerprint, sourceFingerprint } from "./build-info.mjs";
 
 /**
@@ -61,7 +61,12 @@ if (missingCss.length > 0) {
 const cssFiles = [...CSS_ORDER, ...presentCss.filter((f) => !CSS_ORDER.includes(f)).sort()];
 
 for (const css of cssFiles) {
-  copy(join(ROOT, `${STYLE_DIR}/${css}`), join(ROOT, `dist/web/${STYLE_DIR}/${css}`));
+  const raw = readFileSync(join(ROOT, `${STYLE_DIR}/${css}`), "utf8");
+  const mini = compactCss(raw);
+  const dest = join(ROOT, `dist/web/${STYLE_DIR}/${css}`);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, mini, "utf8");
+  console.log(`[build] CSS ${css} 压缩 ${raw.length} -> ${mini.length} B`);
 }
 
 // HTML 入口
@@ -160,7 +165,9 @@ if (USE_ESM) {
   extraPreloads = [modulePreloads];
 } else {
   // 构建流程刚跑完 tsc，这里不要求旧 build.json 存在；源码新鲜度由内容指纹（build-stamp.mjs）把关
-  const { code, order } = bundle({ verifyManifest: false });
+  const packed = bundle({ verifyManifest: false });
+  const order = packed.order;
+  const code = compactBundleCode(packed.code);
   mkdirSync(join(ROOT, "dist/web"), { recursive: true });
   writeFileSync(join(ROOT, "dist/web/bundle.js"), code, "utf8");
   // 标记：让 sync-android 知道「散落的 ESM 文件已经没人引用，别拷进 APK」。

@@ -46,15 +46,19 @@ describe("normalizeCards 单问题卡", () => {
     expect(cards[0]!.question).toBe("有效");
   });
 
-  it("star 归一为 1 或删除", () => {
+  it("star 归一为 1 / 2 或删除", () => {
     const cards = normalizeCards([
       { id: "c1", question: "q1", answer: "a1", star: 1 },
       { id: "c2", question: "q2", answer: "a2", star: 0 },
       { id: "c3", question: "q3", answer: "a3", star: "yes" },
+      { id: "c4", question: "q4", answer: "a4", star: 2 },
+      { id: "c5", question: "q5", answer: "a5", star: 9 },
     ]);
     expect(cards[0]!.star).toBe(1);
     expect(cards[1]!.star).toBeUndefined();
     expect(cards[2]!.star).toBe(1);
+    expect(cards[3]!.star).toBe(2);
+    expect(cards[4]!.star).toBe(2);
   });
 
   it("卡片类型：cloze 保留，未知值退回问答卡", () => {

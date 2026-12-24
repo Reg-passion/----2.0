@@ -23,6 +23,20 @@ describe("createStore", () => {
     expect(notified).toBe(1);
   });
 
+  it("update 返回 false 时丢弃草稿：不换 state 引用也不通知订阅者", () => {
+    const s = createStore({ n: 1 });
+    const before = s.get();
+    let notified = 0;
+    s.subscribe(() => notified++);
+    s.update((d) => {
+      d.n = 99;
+      return false;
+    });
+    expect(s.get()).toBe(before);
+    expect(s.get().n).toBe(1);
+    expect(notified).toBe(0);
+  });
+
   it("取消订阅后不再收到通知", () => {
     const s = createStore({ n: 1 });
     let notified = 0;

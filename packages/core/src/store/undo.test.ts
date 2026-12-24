@@ -9,6 +9,17 @@ import {
 } from "./undo.ts";
 
 describe("trimUndoStack", () => {
+  it("splice 一次到位与逐条 shift 的停止条件在极端浮点尺寸下完全一致", () => {
+    const sizes = [0, 1, 123456.789, 1024 * 1024 * 1.0000003, 24 * 1024 * 1024 / 2.5 / 37];
+    for (const bytes of sizes) {
+      const a = Array.from({ length: 200 }, (_, i) => i);
+      const b = a.slice();
+      trimUndoStack(a, bytes);
+      const stepBytes = bytes * SNAPSHOT_HEAP_RATIO;
+      while (b.length > 1 && (b.length > UNDO_STEPS || b.length * stepBytes > UNDO_BUDGET_BYTES)) b.shift();
+      expect(a).toEqual(b);
+    }
+  });
   it("小库只按步数封顶，保留最近 80 步", () => {
     const stack = Array.from({ length: 85 }, (_, i) => i);
     trimUndoStack(stack, 10_000);

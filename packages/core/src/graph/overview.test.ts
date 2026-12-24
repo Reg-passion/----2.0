@@ -3,7 +3,6 @@ import {
   axisNodes,
   ensureOverview,
   findRefNode,
-  refBackLabels,
   refSite,
   refSource,
   resolveOverview,
@@ -24,7 +23,7 @@ function politics(): Subject {
   const c1 = emptyChapter("c1", "第一章 毛概导论");
   c1.map = {
     nodes: [
-      { id: "n1", text: "为什么要中国化时代化", x: 0, y: 0, raw: 1, side: "答案要点", bold: 1 },
+      { id: "n1", text: "为什么要中国化时代化", x: 0, y: 0, raw: 1, sides: ["答案要点"], bold: 1 },
       { id: "n2", text: "是理论发展的内在要求", x: 300, y: 0 },
     ],
     links: [{ from: "n1", to: "n2" }],
@@ -66,7 +65,7 @@ describe("关联总图：引用节点", () => {
     expect(hit?.node.text).toBe("为什么要中国化时代化");
     expect(hit?.node.ref).toEqual({ chapterId: "c1", nodeId: "n1" });
     // 源卡的答案 / 加粗一并带过来，总图上抽背时正是要看的东西
-    expect(hit?.node.side).toBe("答案要点");
+    expect(hit?.node.sides).toEqual(["答案要点"]);
     expect(hit?.node.bold).toBe(1);
     expect(map.links).toEqual([{ from: "ax", to: hit!.node.id }]);
   });
@@ -143,13 +142,13 @@ describe("关联总图：悬空引用与清库", () => {
     const hit = addRefNode(s, { chapterId: "c1", nodeId: "n1" }, null, { x: 0, y: 0 })!;
     const source = s.chapters["c1"]!.map.nodes[0]!;
     source.text = "改过的题干";
-    source.side = "改过的答案";
+    source.sides = ["改过的答案", "再补一块"];
     delete source.bold;
     source.cards = ["b9"];
 
     expect(syncOverviewSnapshots(s)).toBe(1);
     expect(hit.node.text).toBe("改过的题干");
-    expect(hit.node.side).toBe("改过的答案");
+    expect(hit.node.sides).toEqual(["改过的答案", "再补一块"]);
     expect(hit.node.bold).toBe(undefined);
     expect(hit.node.cards).toEqual(["b9"]);
     // 内容一样时不再动它（每次写库都跑一趟，不该白改）
@@ -158,7 +157,7 @@ describe("关联总图：悬空引用与清库", () => {
     s.chapters["c1"]!.map.nodes = s.chapters["c1"]!.map.nodes.filter((n) => n.id !== "n1");
     expect(sweepOverviewRefs(s)).toBe(1);
     expect(hit.node.text).toBe("改过的题干");
-    expect(hit.node.side).toBe("改过的答案");
+    expect(hit.node.sides).toEqual(["改过的答案", "再补一块"]);
     // b9 在全库没有对应的卡：和 sweepChapter 同一口径，死卡引用一并摘掉
     expect(hit.node.cards).toBe(undefined);
   });
@@ -231,7 +230,7 @@ describe("关联总图：按章节铺时间线", () => {
     const refs = map.nodes.filter((n) => n.ref);
     expect(refs.map((n) => n.ref!.nodeId)).toEqual(["n1", "n3"]);
     // 中心卡的答案 / 加粗 / 挂的卡也进快照，和挑知识点入图一个口径
-    expect(refs[0]!.side).toBe("答案要点");
+    expect(refs[0]!.sides).toEqual(["答案要点"]);
     expect(refs[0]!.bold).toBe(1);
     expect(map.links).toEqual([
       { from: axis[0]!.id, to: refs[0]!.id },
@@ -441,63 +440,13 @@ describe("时间线排版", () => {
     expect(pos.y > map.nodes[0]!.y).toBe(true);
   });
 });
-describe("关联总图：反向签（章里看得到自己在总图哪一段）", () => {
-  it("按轴祖先报出段名，键是源卡 id", () => {
-    const s = politics();
-    const map = ensureOverview(s);
-    map.nodes.push(
-      { id: "ax1", text: "1921—1949", x: 60, y: 60, axis: 1 },
-      { id: "ax2", text: "1949—1978", x: 500, y: 60, axis: 1 },
-    );
-    map.links.push({ from: "ax1", to: "r1" }, { from: "ax2", to: "r2" });
-    map.nodes.push(
-      { id: "r1", text: "总路线", x: 60, y: 200, ref: { chapterId: "c2", nodeId: "n3" } },
-      { id: "r2", text: "统一战线", x: 500, y: 200, ref: { chapterId: "c2", nodeId: "n4", subMapId: "f1" } },
-    );
-
-    const back = refBackLabels(s, "c2");
-    expect(back.get("n3")).toEqual({ overviewNodeId: "r1", where: "1921—1949" });
-    expect(back.get("n4")).toEqual({ overviewNodeId: "r2", where: "1949—1978" });
-  });
-
-  it("拐了一层才挂到轴上，段名照样顺着连线找到", () => {
-    const s = politics();
-    const map = ensureOverview(s);
-    map.nodes.push(
-      { id: "ax1", text: "新时代", x: 60, y: 60, axis: 1 },
-      { id: "mid", text: "中特体系", x: 60, y: 160 },
-    );
-    map.links.push({ from: "ax1", to: "mid" }, { from: "mid", to: "r1" });
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 260, ref: { chapterId: "c2", nodeId: "n3" } });
-
-    expect(refBackLabels(s, "c2").get("n3")?.where).toBe("新时代");
-  });
-
-  it("总图上没有轴：where 留空，签上只写「在总图」", () => {
-    const s = politics();
-    const map = ensureOverview(s);
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 60, ref: { chapterId: "c2", nodeId: "n3" } });
-
-    expect(refBackLabels(s, "c2").get("n3")).toEqual({ overviewNodeId: "r1", where: "" });
-  });
-
-  it("别的章的引用不出现在这一章里；没建总图就给空表", () => {
-    const s = politics();
-    expect(refBackLabels(s, "c1").size).toBe(0);
-    const map = ensureOverview(s);
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 60, ref: { chapterId: "c2", nodeId: "n3" } });
-    expect(refBackLabels(s, "c1").size).toBe(0);
-    expect(refBackLabels(s, "c2").size).toBe(1);
-  });
-});
-
 describe("关联总图：跨学科引用（毛概总图上挂习概的卡）", () => {
   /** 两科：s1 政治（毛概），s2 习概；s1 的总图引用 s2 的卡 */
   function twoSubjects(): { db: DB; s1: Subject; s2: Subject } {
     const s1 = politics();
     const s2 = emptySubject("s2", "习概");
     const c9 = emptyChapter("c9", "第一章 新时代");
-    c9.map = { nodes: [{ id: "x1", text: "十个明确", x: 0, y: 0, side: "答案" }], links: [] };
+    c9.map = { nodes: [{ id: "x1", text: "十个明确", x: 0, y: 0, sides: ["答案"] }], links: [] };
     s2.chapters = { c9 };
     s2.order = ["c9"];
     const db = emptyDB();
@@ -514,10 +463,25 @@ describe("关联总图：跨学科引用（毛概总图上挂习概的卡）", (
     expect(hit.node.ref).toEqual({ chapterId: "c9", nodeId: "x1", subjectId: "s2" });
     // 文字与答案现读别学科的源卡
     expect(refSource(s1, foreign, db)?.text).toBe("十个明确");
-    expect(hit.node.side).toBe("答案");
+    expect(hit.node.sides).toEqual(["答案"]);
 
     const local = addRefNode(s1, { chapterId: "c1", nodeId: "n1" }, null, { x: 0, y: 100 }, db)!;
     expect(local.node.ref).toEqual({ chapterId: "c1", nodeId: "n1" });
+  });
+
+  it("refSite / refSource 传共享 indexCache 与逐次现查结果一致（含跨学科、搬家与死引用）", () => {
+    const { db, s1 } = twoSubjects();
+    const local = { chapterId: "c1", nodeId: "n1" };
+    const foreign = { subjectId: "s2", chapterId: "c9", nodeId: "x1" };
+    const moved = { subjectId: "s2", chapterId: "wrong-chapter", nodeId: "x1" };
+    const dead = { chapterId: "c1", nodeId: "gone-node" };
+    const cache: RefIndexCache = new Map();
+    for (const ref of [local, foreign, moved, dead]) {
+      expect(refSite(s1, ref, db, cache)).toEqual(refSite(s1, ref, db));
+      expect(refSource(s1, ref, db, cache)).toEqual(refSource(s1, ref, db));
+    }
+    // 第二次查不同位置的同一张卡，缓存不得串台
+    expect(refSite(s1, moved, db, cache)?.chapterId).toBe(refSite(s1, moved, db)?.chapterId);
   });
 
   it("refSite 带出源学科名；没传全库时跨学科引用查不到、也不拿本学科的章表去套", () => {
@@ -614,31 +578,6 @@ describe("关联总图：跨学科引用（毛概总图上挂习概的卡）", (
     expect(hit.node.text).toBe("十个明确");
   });
 
-  it("源学科那一章的反向签：指回引用方的总图，带学科名；本学科的优先", () => {
-    const { db, s1, s2 } = twoSubjects();
-    // s1 的总图引用了 s2 的 x1，挂在轴上
-    s1.overview = {
-      nodes: [
-        { id: "ax", text: "新时代", x: 0, y: 0, axis: 1 },
-        { id: "r1", text: "十个明确", x: 0, y: 100, ref: { chapterId: "c9", nodeId: "x1", subjectId: "s2" } },
-      ],
-      links: [{ from: "ax", to: "r1" }],
-    };
-
-    expect(refBackLabels(s2, "c9", db).get("x1")).toEqual({
-      overviewNodeId: "r1",
-      where: "新时代",
-      subjectId: "s1",
-      subjectName: "政治",
-    });
-    // 不传全库：只看本学科的总图
-    expect(refBackLabels(s2, "c9").size).toBe(0);
-
-    // s2 自己的总图也引了同一张卡：本章看到的是自己这份，签上不写学科
-    const own = addRefNode(s2, { chapterId: "c9", nodeId: "x1" }, null, { x: 0, y: 0 }, db)!;
-    expect(refBackLabels(s2, "c9", db).get("x1")).toEqual({ overviewNodeId: own.node.id, where: "" });
-  });
-
   it("存档往返：跨学科引用保留 subjectId；指到已不存在的学科时摘引用、文字留着", () => {
     const { db, s1 } = twoSubjects();
     const hit = addRefNode(s1, { subjectId: "s2", chapterId: "c9", nodeId: "x1" }, null, { x: 0, y: 0 }, db)!;
@@ -654,52 +593,5 @@ describe("关联总图：跨学科引用（毛概总图上挂习概的卡）", (
     const gone = normalizeDB(raw).subjects["s1"]!.overview!.nodes.find((n) => n.id === hit.node.id)!;
     expect(gone.ref).toBe(undefined);
     expect(gone.text).toBe("十个明确");
-  });
-});
-
-describe("关联总图：反向签的提前掐断（省掉无关学科的全量索引）", () => {
-  /** 一科两章（politics()）：c1 里是 n1/n2，c2 里是 n3 */
-  function oneSubject(): { db: DB; s: Subject } {
-    const s = politics();
-    const db = emptyDB();
-    db.subjects = { s };
-    db.subjectOrder = ["s"];
-    return { db, s };
-  }
-
-  it("指到别的章的引用：结果为空，而且一个索引都不用建", () => {
-    const { db, s } = oneSubject();
-    const map = ensureOverview(s);
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 60, ref: { chapterId: "c2", nodeId: "n3" } });
-
-    const cache: RefIndexCache = new Map();
-    expect(refBackLabels(s, "c1", db, cache).size).toBe(0);
-    // 提前掐断：没给任何学科建全量节点索引
-    expect(cache.size).toBe(0);
-  });
-
-  it("指到本章的引用：照旧报得出来（掐断不影响结果）", () => {
-    const { db, s } = oneSubject();
-    const map = ensureOverview(s);
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 60, ref: { chapterId: "c2", nodeId: "n3" } });
-
-    const cache: RefIndexCache = new Map();
-    expect(refBackLabels(s, "c2", db, cache).get("n3")).toEqual({ overviewNodeId: "r1", where: "" });
-    expect(cache.size).toBe(1);
-  });
-
-  it("源卡搬到别的章：按节点 id 兜底照样认得（ref 里记的还是老章）", () => {
-    const { db, s } = oneSubject();
-    const map = ensureOverview(s);
-    map.nodes.push({ id: "r1", text: "总路线", x: 60, y: 60, ref: { chapterId: "c2", nodeId: "n3" } });
-
-    const c3 = emptyChapter("c3", "第三章");
-    c3.map = { nodes: [], links: [] };
-    s.chapters["c3"] = c3;
-    s.order.push("c3");
-    const moved = s.chapters["c2"]!.map.nodes.splice(0, 1)[0]!;
-    c3.map.nodes.push(moved);
-
-    expect(refBackLabels(s, "c3", db).get("n3")).toEqual({ overviewNodeId: "r1", where: "" });
   });
 });

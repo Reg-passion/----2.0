@@ -32,3 +32,9 @@ export declare function findResidualModuleSyntax(code: string): string | null;
  * "a-b.js" 与 "a_b.js" 会撞）。
  */
 export declare function encodeModulePath(rel: string): string;
+
+/** 保守压缩 bundle 产物（去注释/缩进/空行、保留代码换行，vm.Script 校验失败自动回退） */
+export function compactBundleCode(src: string): string;
+
+/** 保守压缩 CSS（只去注释、折叠空白、去 `{ } ; ,` 两侧空格，不动 `calc` 与选择器空格） */
+export function compactCss(src: string): string;

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { collectSourceFiles } from "./build-info.mjs";
+import { compactCss } from "./css-compact.mjs";
 
 /**
  * 构建指纹存档（内容指纹版）
@@ -48,7 +49,7 @@ function hashFile(abs) {
 /**
  * 源文件对应的产物文件（相对 dist/web 的路径）
  *   .ts  → tsc 编译成同名 .js
- *   .css → build-assets 逐字拷贝，同名同路径
+ *   .css → build-assets 经 compactCss 压缩后写到同名路径
  * 配置文件（package.json / tsconfig.json / 构建脚本）没有对应产物 → null
  */
 export function artifactRelOf(rel) {
@@ -74,8 +75,9 @@ export function writeBuildStamp(root, options = {}) {
     const artRel = artifactRelOf(rel);
     if (!artRel) continue;
     if (rel.endsWith(".css")) {
-      // 样式是逐字拷贝的：期望的产物指纹就是源码指纹（拷的时候还没发生，所以不能读产物）
-      artifacts[artRel] = { hash: srcHash, kind: "copied" };
+      // 样式产物 = compactCss(源样式)：源哈希与期望产物哈希都要记，打包前也能核对
+      const mini = compactCss(readFileSync(join(root, rel), "utf8"));
+      artifacts[artRel] = { hash: sha256(Buffer.from(mini, "utf8")), kind: "copied" };
     } else {
       artifacts[artRel] = { hash: hashFile(join(dist, artRel)), kind: "compiled" };
     }

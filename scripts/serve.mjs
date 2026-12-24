@@ -10,6 +10,7 @@
 
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyBuildStamp } from "./build-stamp.mjs";
@@ -54,6 +55,12 @@ const MIME = {
   ".ico": "image/x-icon",
 };
 
+// 文本资源 gzip 缓存：按 mtimeMs+size 失效，bundle.js 从 ~900KB 降到 ~200KB 传输
+// 有界 LRU：不能每压一个新文件就 clear()，否则 bundle.js 与三份 CSS 并发到达时会互相清空缓存
+const gzipCache = new Map();
+const GZIP_CACHE_MAX = 64;
+const GZIP_EXT = new Set([".js", ".mjs", ".css", ".html", ".json", ".svg"]);
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
@@ -73,11 +80,34 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const body = await readFile(filePath);
-    res.writeHead(200, {
-      "content-type": MIME[extname(filePath)] ?? "application/octet-stream",
+    const ext = extname(filePath);
+    const accept = String(req.headers["accept-encoding"] ?? "");
+    const headers = {
+      "content-type": MIME[ext] ?? "application/octet-stream",
       "cache-control": "no-store",
-    });
+      "vary": "Accept-Encoding",
+    };
+    if (GZIP_EXT.has(ext) && /(?:^|,)\s*gzip\b/i.test(accept)) {
+      const cached = gzipCache.get(filePath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        gzipCache.delete(filePath);
+        gzipCache.set(filePath, cached);
+        res.writeHead(200, { ...headers, "content-encoding": "gzip" });
+        res.end(cached.gz);
+        return;
+      }
+      const gz = gzipSync(await readFile(filePath), { level: 6 });
+      gzipCache.delete(filePath);
+      gzipCache.set(filePath, { mtimeMs: info.mtimeMs, size: info.size, gz });
+      while (gzipCache.size > GZIP_CACHE_MAX) {
+        gzipCache.delete(gzipCache.keys().next().value);
+      }
+      res.writeHead(200, { ...headers, "content-encoding": "gzip" });
+      res.end(gz);
+      return;
+    }
+    const body = await readFile(filePath);
+    res.writeHead(200, headers);
     res.end(body);
   } catch (e) {
     res.writeHead(500, { "content-type": "text/plain; charset=utf-8" }).end(`500 ${e.message}`);

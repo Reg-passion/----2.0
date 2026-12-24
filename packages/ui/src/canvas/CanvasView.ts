@@ -56,6 +56,7 @@ import {
   type Viewport,
 } from "./zoom.ts";
 import { ListenerBag } from "../util/listeners.ts";
+import { appendKeywordText } from "../note/cardMarkup.ts";
 
 export type InlineEditAction = "done" | "sibling" | "child" | "outdent";
 
@@ -117,12 +118,14 @@ export interface CanvasCallbacks {
   onOpenNodeCards?: (id: string, anchor: NodeCardsAnchor) => void;
   /** 点击节点上的「子图」角标（childId 是这张卡挂的子图文件 id） */
   onOpenNodeSubmap?: (id: string, childId: string) => void;
-  /** Ctrl 拖圆点 / Ctrl 批量：建立关系线（不参与父子层级） */
+  /** Ctrl 拖圆点：建立关系线（不参与父子层级） */
   onCreateLinks?: (from: string, targets: string[]) => void;
   /** 拖圆点落在空白：在落点长一张子卡（父子连线，可折叠） */
   onCreateChildAt?: (parentId: string, x: number, y: number) => void;
   /** 拖圆点落在另一张卡上：把它收编成子卡 */
   onAttachChild?: (parentId: string, childId: string) => void;
+  /** Ctrl 批量点击：把选中的卡都收编成起点的子卡（一次撤销） */
+  onAttachChildren?: (parentId: string, childIds: string[]) => void;
   /** 右键连线（屏幕坐标） */
   onLinkContextMenu?: (from: string, to: string, clientX: number, clientY: number) => void;
   /** 复习模式：单击被遮的卡片（揭示这一张） */
@@ -310,11 +313,19 @@ function sameTags(a: Node, b: Node): boolean {
   return true;
 }
 
+function sameSides(a: Node, b: Node): boolean {
+  const as = a.sides ?? [];
+  const bs = b.sides ?? [];
+  if (as.length !== bs.length) return false;
+  for (let i = 0; i < as.length; i++) if (as[i] !== bs[i]) return false;
+  return true;
+}
+
 /** 除坐标以外的一切都相同 —— 用来判定「这次只是拖了张卡」 */
 function sameShape(a: Node, b: Node): boolean {
   return (
     a.text === b.text &&
-    a.side === b.side &&
+    sameSides(a, b) &&
     a.raw === b.raw &&
     a.wide === b.wide &&
     a.bold === b.bold &&
@@ -358,6 +369,8 @@ export class CanvasView {
   #layerOrigin = { x: 0, y: 0 };
   #zoom = 1;
   #map: MapDoc = { nodes: [], links: [] };
+  /** 当前 #map 节点按 id 索引（setData 换 map 时重建），替代热点路径上的反复 .find 线性扫 */
+  #nodeById: Map<string, Node> = new Map();
   #selectedId: string | null = null;
   /** 遮字状态：nodeId -> 是否可见；null = 不遮 */
   #mask: Map<string, boolean> | null = null;
@@ -379,7 +392,7 @@ export class CanvasView {
     typeof ResizeObserver === "function"
       ? new ResizeObserver((entries) => this.#onCardResize(entries))
       : null;
-  /** 已展开答案区的节点（只存在内存里，不进存档） */
+  /** 展开着的答案块（只存在内存里，不进存档）：键是 `${节点 id}\u0000${第几块}` */
   #detailOpen = new Set<string>();
   /** 本趟渲染算好的「展开这张能露几张」，只收折叠点；见 render 里的 revealCounts */
   #revealCounts = new Map<string, number>();
@@ -425,7 +438,7 @@ export class CanvasView {
    *   null = 还没量过（这时只能问浏览器）；[] = 量过了，图里没有卡。
    */
   #hitCandidates: HitCandidate[] | null = null;
-  /** Ctrl 批量连线的起点与目标 */
+  /** Ctrl 批量挂子卡的起点（父卡）与目标（子卡） */
   #chainSource: string | null = null;
   #chainTargets = new Set<string>();
   #chainHint: HTMLElement;
@@ -629,6 +642,8 @@ export class CanvasView {
     this.#listeners.dispose();
     this.#sizeWatch?.disconnect();
     this.#sizeWatch = null;
+    this.#overlayWatch?.disconnect();
+    this.#overlayWatch = null;
 
     if (this.#longPressTimer !== null) {
       clearTimeout(this.#longPressTimer);
@@ -693,12 +708,15 @@ export class CanvasView {
     this.#selectedId = selectedId;
 
     if (!sameMap) {
+      this.#nodeById = new Map(map.nodes.map((n) => [n.id, n] as const));
       // 节点集变了就把「展开中的答案」和「量过的卡尺寸」里指向已删节点的键裁掉。
       // 尺寸缓存原本只写不删：换章、换子图、删卡留下的全是死键，一路堆着不说，
       // 排版拿它当真实尺寸也会算歪。
       const alive = new Set(map.nodes.map((n) => n.id));
-      for (const id of this.#detailOpen) {
-        if (!alive.has(id)) this.#detailOpen.delete(id);
+      for (const key of this.#detailOpen) {
+        const cut = key.lastIndexOf("\u0000");
+        const id = cut < 0 ? key : key.slice(0, cut);
+        if (!alive.has(id)) this.#detailOpen.delete(key);
       }
       for (const id of [...this.#knownSizes.keys()]) {
         if (!alive.has(id)) this.#knownSizes.delete(id);
@@ -747,14 +765,36 @@ export class CanvasView {
     this.#callbacks.onSelectNode?.(id);
   }
 
-  /** 有浮层盖在画布上（菜单/弹窗/底部抽屉/卡片预览） */
+  /** 有浮层盖在画布上（菜单/弹窗/底部抽屉/卡片预览）的缓存值 */
+  #overlayOpenCache = false;
+  #overlayWatch: MutationObserver | null = null;
+
   #overlayOpen(): boolean {
+    // 触摸/滚轮事件里直接 document.querySelector 四选择器要每次全 DOM 扫一遍。
+    // 改成 DOM 增删节点时用 MutationObserver（Chrome 26+）重算缓存，事件里只读布尔值。
+    if (typeof MutationObserver !== "function") {
+      return this.#computeOverlayOpen();
+    }
+    if (!this.#overlayWatch) {
+      this.#overlayOpenCache = this.#computeOverlayOpen();
+      this.#overlayWatch = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const n of r.addedNodes) if (n.nodeType === 1) { this.#overlayOpenCache = this.#computeOverlayOpen(); return; }
+          for (const n of r.removedNodes) if (n.nodeType === 1) { this.#overlayOpenCache = this.#computeOverlayOpen(); return; }
+        }
+      });
+      this.#overlayWatch.observe(document.body, { childList: true, subtree: true });
+    }
+    return this.#overlayOpenCache;
+  }
+
+  #computeOverlayOpen(): boolean {
     return document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek") !== null;
   }
 
   /** 时期卡（axis） */
   #isAxis(id: string): boolean {
-    return this.#map.nodes.find((n) => n.id === id)?.axis === 1;
+    return this.#nodeById.get(id)?.axis === 1;
   }
 
   /**
@@ -880,7 +920,7 @@ export class CanvasView {
   #refreshGeometryAfterMask(): void {
     if (this.nodeLayer.style.width === "0px") return;
     for (const [id, el] of this.#nodeEls) {
-      const n = this.#map.nodes.find((item) => item.id === id);
+      const n = this.#nodeById.get(id);
       if (!n) continue;
       const w = el.offsetWidth || NODE_MIN_W;
       const h = el.offsetHeight || NODE_MIN_H;
@@ -1033,7 +1073,7 @@ export class CanvasView {
     const shown = (id: string): boolean => this.#nodeBoxes.has(id);
     const selected =
       this.#selectedId && shown(this.#selectedId)
-        ? this.#map.nodes.find((n) => n.id === this.#selectedId)
+        ? this.#nodeById.get(this.#selectedId)
         : undefined;
     const lv = levelsOf(this.#map);
     const anchor =
@@ -1056,7 +1096,7 @@ export class CanvasView {
 
   /** 把某个节点移到视口中央；节点被折叠藏起来时退回整图适配，别把镜头停在空地 */
   centerOnNode(id: string): void {
-    const n = this.#map.nodes.find((x) => x.id === id);
+    const n = this.#nodeById.get(id);
     if (!n) return;
     if (!this.#nodeBoxes.has(id)) {
       this.#fitTo(true);
@@ -1185,7 +1225,7 @@ export class CanvasView {
     this.#finishEdit("done");
 
     const el = this.#nodeEls.get(id);
-    const node = this.#map.nodes.find((n) => n.id === id);
+    const node = this.#nodeById.get(id);
     if (!el || !node) return;
     if (el.classList.contains("masked")) return;
 
@@ -1215,25 +1255,62 @@ export class CanvasView {
     textarea.select();
   }
 
+  /** 这张卡是不是有任意一块答案正展开着 */
   isDetailOpen(id: string): boolean {
-    return this.#detailOpen.has(id);
+    const node = this.#nodeById.get(id);
+    return node ? this.#detailOpenCount(node) > 0 : false;
   }
 
+  /** 一次收起 / 展开这张卡的全部答案块（右键菜单用） */
   toggleDetail(id: string): void {
     this.#finishEdit("done");
-    if (this.#detailOpen.has(id)) this.#detailOpen.delete(id);
-    else this.#detailOpen.add(id);
+    const node = this.#nodeById.get(id);
+    if (!node) return;
+    const count = node.sides?.length ?? 0;
+    const openAll = !this.isDetailOpen(id);
+    for (let i = 0; i < count; i++) {
+      const key = this.#detailKey(id, i);
+      if (openAll) this.#detailOpen.add(key);
+      else this.#detailOpen.delete(key);
+    }
+    this.#syncDetailBlocks(id, node);
+  }
 
-    // 就地换这一张卡的答案区：整层 render 会把所有卡重造一遍（丢悬停态、全部重量尺寸），
-    // 手机上几十张卡的图点一下「▸ 答案」就是一次全图重建。卡不在屏上时仍走整层。
+  /** 点某一块自己的「▸ 答案」：只收放这一块 */
+  #toggleDetailAt(id: string, index: number): void {
+    this.#finishEdit("done");
+    const key = this.#detailKey(id, index);
+    if (this.#detailOpen.has(key)) this.#detailOpen.delete(key);
+    else this.#detailOpen.add(key);
+    const node = this.#nodeById.get(id);
+    if (node) this.#syncDetailBlocks(id, node);
+  }
+
+  #detailKey(id: string, index: number): string {
+    return `${id}\u0000${index}`;
+  }
+
+  /** 这张卡当前展开着几块（越界的旧键不算） */
+  #detailOpenCount(n: Node): number {
+    let count = 0;
+    for (let i = 0; i < (n.sides?.length ?? 0); i++) {
+      if (this.#detailOpen.has(this.#detailKey(n.id, i))) count++;
+    }
+    return count;
+  }
+
+  /**
+   * 就地换这一张卡的答案区：整层 render 会把所有卡重造一遍（丢悬停态、全部重量尺寸），
+   * 手机上几十张卡的图点一下「▸ 答案」就是一次全图重建。卡不在屏上时仍走整层。
+   */
+  #syncDetailBlocks(id: string, node: Node): void {
     const el = this.#nodeEls.get(id);
-    const node = this.#map.nodes.find((n) => n.id === id);
-    const old = el?.querySelector(".mm-node-detail") ?? null;
-    if (!el || !node || !old) {
+    const old = el ? el.querySelector(".mm-node-details") : null;
+    if (!el || !old) {
       this.render();
       return;
     }
-    const fresh = this.#detailBlock(node);
+    const fresh = this.#detailGroup(node);
     if (fresh) el.insertBefore(fresh, old);
     old.remove();
 
@@ -1338,7 +1415,7 @@ export class CanvasView {
     //   ResizeObserver 重新挂上），提交一次编辑代价太大。
     //   改字走「就地改文本」那条路：见 #renderNodes 里的 textChanged 分支。
     return [
-      n.side ?? "",
+      (n.sides ?? []).join("\u0001"),
       n.raw ?? 0,
       n.wide ?? 0,
       n.bold ?? 0,
@@ -1359,7 +1436,7 @@ export class CanvasView {
       collapsed ? this.#revealCounts.get(n.id) ?? 0 : 0,
       this.#selectedId === n.id ? 1 : 0,
       (this.#mask?.get(n.id) ?? true) ? 1 : 0,
-      this.#detailOpen.has(n.id) ? 1 : 0,
+      this.#detailOpenCount(n),
     ].join("\u0000");
   }
 
@@ -1538,9 +1615,9 @@ export class CanvasView {
     text.textContent = n.text || "（空）";
     el.append(text);
 
-    // 答案 / 补充：默认折叠，抽背时先只看题干
-    const detail = this.#detailBlock(n);
-    if (detail) el.append(detail);
+    // 答案 / 补充：默认折叠，抽背时先只看题干；可以有多块，按钮横排、各自展开
+    const details = this.#detailGroup(n);
+    if (details) el.append(details);
 
     // 折叠按钮：任何有子节点的卡片都可以折叠
     if (kids > 0) {
@@ -1665,42 +1742,56 @@ export class CanvasView {
   }
 
   /**
-   * 卡上的「答案 / 补充」那一块（▸ 按钮 + 展开后的正文）
+   * 卡上的「答案 / 补充」区：一块一个「▸ 答案」按钮，按钮横排一行，
+   * 展开后的正文接在按钮行下面（整卡宽，不跟别的按钮挤成一列）
    *
    * 整层重绘和单卡就地展开共用这一份构造，两条路画出来的卡才是同一个东西。
-   * @returns 这张卡没有 side 时返回 null
+   * 多块时按钮标「答案 1」「答案 2」…，各块自己收放。
+   * @returns 一块都没有时返回 null
    */
-  #detailBlock(n: Node): HTMLElement | null {
-    if (!n.side?.trim()) return null;
+  #detailGroup(n: Node): HTMLElement | null {
+    const sides = n.sides ?? [];
+    const row = document.createElement("div");
+    row.className = "mm-node-detail-row";
+    const bodies: HTMLElement[] = [];
 
-    const detail = document.createElement("div");
-    detail.className = "mm-node-detail";
+    for (let index = 0; index < sides.length; index++) {
+      const text = sides[index];
+      if (text == null || !text.trim()) continue;
 
-    const open = this.#detailOpen.has(n.id);
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "mm-node-detail-toggle";
-    toggle.textContent = open ? "▾ 答案" : "▸ 答案";
-    toggle.title = open ? "收起答案 / 补充" : "展开答案 / 补充";
-    toggle.setAttribute("aria-label", toggle.title);
-    toggle.setAttribute("aria-expanded", open ? "true" : "false");
-    toggle.addEventListener("mousedown", (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-    });
-    toggle.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.toggleDetail(n.id);
-    });
-    detail.append(toggle);
+      const label = sides.length > 1 ? `答案 ${index + 1}` : "答案";
+      const open = this.#detailOpen.has(this.#detailKey(n.id, index));
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "mm-node-detail-toggle";
+      toggle.textContent = `${open ? "▾" : "▸"} ${label}`;
+      toggle.title = `${open ? "收起" : "展开"}${label} / 补充`;
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      toggle.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      toggle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.#toggleDetailAt(n.id, index);
+      });
+      row.append(toggle);
 
-    if (open) {
-      const side = document.createElement("span");
-      side.className = "mm-node-side";
-      side.textContent = n.side;
-      detail.append(side);
+      if (open) {
+        const side = document.createElement("span");
+        side.className = "mm-node-side";
+        appendKeywordText(side, text);
+        bodies.push(side);
+      }
     }
-    return detail;
+
+    if (row.childElementCount === 0) return null;
+    const group = document.createElement("div");
+    group.className = "mm-node-details";
+    group.append(row);
+    for (const body of bodies) group.append(body);
+    return group;
   }
 
   /** 关系线箭头（缩放时一起缩放，所以用 userSpaceOnUse）：只建一次 */
@@ -2407,7 +2498,7 @@ export class CanvasView {
 
   // ─────────────────────────── 连线交互 ───────────────────────────
 
-  /** 重绘后把拖线 / 批量连线的高亮补回来 */
+  /** 重绘后把拖线 / 批量挂子卡的高亮补回来 */
   #applyLinkClasses(): void {
     if (this.#linkDrag) {
       this.#nodeEls.get(this.#linkDrag.from)?.classList.add("link-source");
@@ -2713,7 +2804,7 @@ export class CanvasView {
     };
   }
 
-  /** Ctrl + 点击：第一次点是起点，之后每次点一个目标 */
+  /** Ctrl + 点击：第一次点是父卡，之后每次点一张要挂到它下面的子卡 */
   #toggleChainNode(id: string): void {
     if (this.#reviewMode) return;
 
@@ -2740,14 +2831,14 @@ export class CanvasView {
       this.#chainHint.textContent = "";
       return;
     }
-    const src = this.#map.nodes.find((n) => n.id === this.#chainSource);
+    const src = this.#nodeById.get(this.#chainSource);
     if (!src) {
       this.#cancelChain();
       return;
     }
     const name = src.text.trim() ? src.text.trim().slice(0, 18) : "（空）";
     this.#chainHint.textContent =
-      `关系线：${name} → ${this.#chainTargets.size} 个目标` +
+      `父子连线：${name} → ${this.#chainTargets.size} 张子卡` +
       ` · 松开 Ctrl 完成 · Esc 取消`;
     this.#chainHint.classList.add("show");
   }
@@ -2757,7 +2848,7 @@ export class CanvasView {
     const from = this.#chainSource;
     const targets = [...this.#chainTargets];
     this.#cancelChain();
-    if (targets.length > 0) this.#callbacks.onCreateLinks?.(from, targets);
+    if (targets.length > 0) this.#callbacks.onAttachChildren?.(from, targets);
   }
 
   #cancelChain(): void {
@@ -2861,7 +2952,7 @@ export class CanvasView {
     if (subTab) {
       const nodeEl = subTab.closest(".mm-node") as HTMLElement | null;
       const id = nodeEl?.dataset.id;
-      const childId = id ? this.#map.nodes.find((x) => x.id === id)?.child : undefined;
+      const childId = id ? this.#nodeById.get(id)?.child : undefined;
       if (!id || !childId) return;
       e.preventDefault();
       if (this.#edit) this.#finishEdit("done");
@@ -2912,7 +3003,7 @@ export class CanvasView {
         return;
       }
 
-      const node = this.#map.nodes.find((x) => x.id === id);
+      const node = this.#nodeById.get(id);
       if (!node) return;
 
       this.#drag = {
@@ -3415,14 +3506,14 @@ export class CanvasView {
         return;
       }
 
-      // Ctrl / ⌘ + 点击：批量关系线（第一下是起点，松开 Ctrl 提交）
+      // Ctrl / ⌘ + 点击：批量挂子卡（第一下是父卡，松开 Ctrl 提交）
       if (!this.#reviewMode && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         this.#toggleChainNode(id);
         return;
       }
 
-      const node = this.#map.nodes.find((x) => x.id === id);
+      const node = this.#nodeById.get(id);
       if (!node) return;
 
       this.#drag = {
@@ -3523,7 +3614,7 @@ export class CanvasView {
       }
     });
 
-    // 松开 Ctrl / ⌘ = 提交批量连线（一次撤销）
+    // 松开 Ctrl / ⌘ = 提交批量挂子卡（一次撤销）
     this.#listeners.listen(window, "keyup", (e) => {
       if ((e.key === "Control" || e.key === "Meta") && this.#chainSource) {
         // 没有目标不提交；从别的窗口切回来附带的 keyup 也不算松手
@@ -3537,7 +3628,7 @@ export class CanvasView {
       this.#endPan();
       this.#cancelLinkDrag();
       this.#cancelNodeDrag();
-      // 批量连线同样算「这一笔」：切窗不等于松开 Ctrl，不替用户提交
+      // 批量挂子卡同样算「这一笔」：切窗不等于松开 Ctrl，不替用户提交
       this.#cancelChain();
     });
 

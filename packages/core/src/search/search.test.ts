@@ -7,7 +7,7 @@ function fixture(): DB {
   const s = emptySubject("s_1", "政治—毛概");
   const c1 = emptyChapter("c_1", "第一章 毛泽东思想");
   c1.map.nodes.push(
-    { id: "n_1", text: "遵义会议【1935】", x: 0, y: 0, side: "独立自主解决路线问题" },
+    { id: "n_1", text: "遵义会议【1935】", x: 0, y: 0, sides: ["独立自主解决路线问题"] },
     { id: "n_2", text: "井冈山道路", x: 0, y: 0, tags: ["矛盾"] },
   );
   c1.subMaps["f_1"] = {
@@ -83,9 +83,22 @@ describe("searchAll", () => {
     }
   });
 
-  it("命中 side / tags", () => {
+  it("命中 sides / tags", () => {
     expect(searchAll(fixture(), "独立自主解决").nodeTotal).toBeGreaterThan(0);
     expect(searchAll(fixture(), "矛盾").nodeTotal).toBeGreaterThan(0);
+  });
+
+  it("答案区 sides 里的【】不影响匹配，每一块都能搜到", () => {
+    const db = fixture();
+    db.subjects["s_1"]!.chapters["c_1"]!.map.nodes.push({
+      id: "n_side",
+      text: "补充卡",
+      x: 0,
+      y: 0,
+      sides: ["这里藏着【两个确立】的出处", "第二块写着【十四个坚持】"],
+    });
+    expect(searchAll(db, "两个确立").nodeTotal).toBe(1);
+    expect(searchAll(db, "十四个坚持").nodeTotal).toBe(1);
   });
 
   it("命中卡片：正面优先于背面；【】不影响匹配；带章名", () => {

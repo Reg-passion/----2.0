@@ -72,10 +72,12 @@ export interface MarkAppendOptions {
   shown(index: number): boolean;
   interactive?: boolean;
   onToggle?: (index: number) => void;
-  /** 普通文本段的渲染（可能还要把其中的（）挖空继续渲染）；默认挂文本节点 */
-  plain?: (parent: HTMLElement, text: string) => void;
+  /** 普通文本段的渲染（可能还要把其中的（）挖空继续渲染）；默认挂文本节点；offset = 这段在原文中的起始下标 */
+  plain?: (parent: HTMLElement, text: string, offset?: number) => void;
   /** 第 index 个隐藏段（〖〗）当前是否显示；不给则隐藏段始终显示 */
   hideShown?: (index: number) => boolean;
+  /** 隐藏段是否可点：不给时跟 interactive 走（关键词与隐藏段可以分别遮 / 放） */
+  hideInteractive?: boolean;
   /** 点隐藏段（只在遮罩交互时触发） */
   onToggleHide?: (index: number) => void;
 }
@@ -141,7 +143,7 @@ export function appendMarkText(
   for (const m of all) {
     // 正则只认内层，可能有一个标记落进已消费区间（理论上不会），跳过防止越写越乱
     if (m.start < cursor) continue;
-    if (m.start > cursor) plain(parent, text.slice(cursor, m.start));
+    if (m.start > cursor) plain(parent, text.slice(cursor, m.start), cursor);
     if (m.kind === "kw") {
       const shown = opts.shown(kwIndex);
       const i = kwIndex++;
@@ -151,7 +153,7 @@ export function appendMarkText(
     } else {
       const shown = opts.hideShown ? opts.hideShown(hideIndex) : true;
       const i = hideIndex++;
-      const hideInteractive = interactive && Boolean(opts.onToggleHide);
+      const hideInteractive = (opts.hideInteractive ?? interactive) && Boolean(opts.onToggleHide);
       parent.append(
         makeMarkSpan("hide", m.text, shown, hideInteractive, () =>
           opts.onToggleHide?.(i),
@@ -160,5 +162,28 @@ export function appendMarkText(
     }
     cursor = m.end;
   }
-  if (cursor < text.length) plain(parent, text.slice(cursor));
+  if (cursor < text.length) plain(parent, text.slice(cursor), cursor);
+}
+
+/**
+ * 只渲染关键词【】：括号收掉、文字包成高亮 span（不认〖〗，原样显示）。
+ * 画布卡片的「答案 / 补充文字」用它：那里没有遮罩交互，只是把【】的括号藏起来。
+ */
+export function appendKeywordText(parent: HTMLElement, text: string): void {
+  const marks = findMarks(text);
+  if (marks.length === 0) {
+    if (text) parent.append(document.createTextNode(text));
+    return;
+  }
+  let cursor = 0;
+  for (const mark of marks) {
+    // 正则只认内层，可能有一个标记落进已消费区间，跳过防止越写越乱
+    if (mark.start < cursor) continue;
+    if (mark.start > cursor) {
+      parent.append(document.createTextNode(text.slice(cursor, mark.start)));
+    }
+    parent.append(makeMarkSpan("kw", mark.text, true, false, undefined));
+    cursor = mark.end;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }

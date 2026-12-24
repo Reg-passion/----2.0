@@ -123,11 +123,16 @@ function linesOf(text: string, charsPerLine: number): number {
 
 /** 估算卡片高度（卡片正文 + 折叠的答案按钮 + 引用卡的来源签） */
 export function estimateNodeHeight(
-  node: Pick<Node, "text" | "side" | "ref" | "tags" | "goto">,
+  node: Pick<Node, "text" | "sides" | "ref" | "tags" | "goto">,
 ): number {
   let h = linesOf(node.text || "（空）", CHARS_PER_LINE) * 20 + 16;
-  // 答案区默认折叠，排版只为「▸ 答案」按钮预留一行
-  if (node.side?.trim()) h += 25;
+  // 答案区默认折叠：「▸ 答案 N」按钮在 .mm-node-detail-row 里横排、放不下才折行，
+  // 按估算卡宽算按钮行数（一枚按钮含间距约 76px，行高约 25px），别每块都预留一整行
+  const sideCount = (node.sides ?? []).filter((side) => side.trim()).length;
+  if (sideCount > 0) {
+    const perRow = Math.max(1, Math.floor((estimateNodeWidth(node) - 20) / 76));
+    h += Math.ceil(sideCount / perRow) * 25;
+  }
   // 引用卡顶上那枚来源章签占一行（签高 19 + 缝 3），量不到实测值时也要让开
   if (node.ref) h += 22;
   // 栏目标签那一排：一排 16（标签行高 13 + 缝 3），挂了几条都只占一排
@@ -138,13 +143,16 @@ export function estimateNodeHeight(
 }
 
 /** 估算卡片宽度（只用于避让，不写进数据） */
-export function estimateNodeWidth(node: Pick<Node, "text" | "side">): number {
+export function estimateNodeWidth(node: Pick<Node, "text" | "sides">): number {
   const text = node.text || "（空）";
-  const side = node.side ?? "";
-  const longest = Math.max(
-    ...text.split("\n").map((l) => visualLength(l)),
-    ...side.split("\n").map((l) => visualLength(l)),
-  );
+  let longest = 0;
+  for (const line of text.split("\n")) longest = Math.max(longest, visualLength(line));
+  // 答案区的【关键词】在卡上不显示括号，估算宽度时按去掉括号的文字量
+  for (const side of node.sides ?? []) {
+    for (const line of side.replace(/[【】]/g, "").split("\n")) {
+      longest = Math.max(longest, visualLength(line));
+    }
+  }
   return Math.min(NODE_MAX_W, Math.max(46, Math.round(longest * 14 + 24)));
 }
 

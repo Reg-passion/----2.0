@@ -8,6 +8,7 @@
  */
 
 import type { NodeRef } from "../../../core/src/model/db.ts";
+import { replaceChildren } from "../util/dom.ts";
 import { normalizeQuery } from "../../../core/src/notes/notes.ts";
 import { panelDialog } from "../ui/dialogs.ts";
 import {
@@ -85,7 +86,7 @@ export async function pickJumpTarget(opts: JumpPickerOptions): Promise<NodeRef |
   const renderList = (): void => {
     const shown = filterPickables(opts.sources, chapterFilter, keyword);
     if (shown.length === 0) {
-      list.replaceChildren();
+      replaceChildren(list);
       const empty = document.createElement("div");
       empty.className = "mm-card-picker-empty";
       empty.textContent =

@@ -3,7 +3,7 @@ import { buildAdjacency } from "./adjacency.ts";
 import { hiddenByCollapse, withCollapsedView } from "./collapse.ts";
 import { levelsOf } from "./levels.ts";
 import { tidyLayout } from "./layout.ts";
-import { attachAsChild, canAttachAsChild, detachToRelation } from "./parentage.ts";
+import { attachAsChild, attachAsChildren, canAttachAsChild, detachToRelation } from "./parentage.ts";
 
 function node(id: string, x: number, y: number, extra: Partial<Node> = {}): Node {
   return { id, text: id, x, y, ...extra } as Node;
@@ -110,6 +110,81 @@ describe("attachAsChild 收编", () => {
 
     const hidden = hiddenByCollapse(withCollapsedView(map, { root: true }));
     expect([...hidden].sort()).toEqual(["a", "a1", "b"]);
+  });
+});
+
+describe("attachAsChildren 批量挂子卡", () => {
+  it("多张卡一次挂上：按顺序收编，同向关系线就地转正", () => {
+    const map = sample();
+    const result = attachAsChildren(map, "b", ["a", "a1"]);
+
+    expect(result).toEqual({ attached: ["a", "a1"], skipped: [], rejected: [] });
+    // a 从 root 下面挪到 b 下面
+    expect(linkOf(map, "root", "a")).toBeUndefined();
+    expect(linkOf(map, "b", "a")).toEqual({ from: "b", to: "a" });
+    // a1 从 a 下面挪到 b 下面；原来那条 b --关系线--> a1 就地转正，不重合画两条
+    expect(linkOf(map, "a", "a1")).toBeUndefined();
+    expect(linkOf(map, "b", "a1")).toEqual({ from: "b", to: "a1" });
+    expect(map.links.filter((l) => l.to === "a1")).toHaveLength(1);
+    // 坐标一律不动
+    expect(map.nodes.find((n) => n.id === "a")).toEqual(node("a", 300, 0));
+    expect(map.nodes.find((n) => n.id === "a1")).toEqual(node("a1", 600, 0));
+  });
+
+  it("挂不上的记理由、已是子卡的静默跳过，其余照挂", () => {
+    const map = sample();
+    const result = attachAsChildren(map, "b", ["root", "a", "gone", "a"]);
+
+    expect(result).toEqual({
+      attached: ["a"],
+      skipped: ["a"],
+      rejected: [
+        { id: "root", reason: "中心卡不能挂到别的卡下面" },
+        { id: "gone", reason: "这张卡已经不在了" },
+      ],
+    });
+    // 没挂上的那张卡原样留在原地
+    expect(linkOf(map, "root", "b")).toEqual({ from: "root", to: "b" });
+    expect(linkOf(map, "b", "a")).toEqual({ from: "b", to: "a" });
+  });
+
+  it("已经是子卡 → 跳过，不算失败，也不改图", () => {
+    const map = sample();
+    const before = JSON.stringify(map);
+    const result = attachAsChildren(map, "a", ["a1"]);
+
+    expect(result).toEqual({ attached: [], skipped: ["a1"], rejected: [] });
+    expect(JSON.stringify(map)).toBe(before);
+  });
+
+  it("先挂上的会改变后面的判断：孙子先挂走，原来的子卡就成了已是子卡", () => {
+    const map = sample();
+    const result = attachAsChildren(map, "root", ["a1", "a"]);
+
+    expect(result).toEqual({ attached: ["a1"], skipped: ["a"], rejected: [] });
+    expect(linkOf(map, "root", "a1")).toEqual({ from: "root", to: "a1" });
+    expect(linkOf(map, "a", "a1")).toBeUndefined();
+  });
+
+  it("父卡挂到自己下面 / 自己的后代下面 → 拒绝", () => {
+    const map = sample();
+    const result = attachAsChildren(map, "a1", ["a1", "a"]);
+
+    expect(result.attached).toEqual([]);
+    expect(result.rejected).toEqual([
+      { id: "a1", reason: "不能把卡片挂到自己下面" },
+      { id: "a", reason: "这两张卡本来就上下相连，挂过去会绕成环" },
+    ]);
+  });
+
+  it("空列表 → 什么都不做", () => {
+    const map = sample();
+    expect(attachAsChildren(map, "b", [])).toEqual({
+      attached: [],
+      skipped: [],
+      rejected: [],
+    });
+    expect(map).toEqual(sample());
   });
 });
 

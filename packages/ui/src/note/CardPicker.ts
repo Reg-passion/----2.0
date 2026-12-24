@@ -6,7 +6,14 @@
  */
 
 import type { Card } from "../../../core/src/model/db.ts";
-import { cardHaystack, cardType, normalizeQuery } from "../../../core/src/notes/notes.ts";
+import { replaceChildren } from "../util/dom.ts";
+import {
+  cardAnswerSnippet,
+  cardHaystack,
+  cardQuestionPlain,
+  cardType,
+  normalizeQuery,
+} from "../../../core/src/notes/notes.ts";
 import { countHoles } from "../../../core/src/cloze/parse.ts";
 import { countMarks } from "../../../core/src/cloze/keywords.ts";
 import { panelDialog } from "../ui/dialogs.ts";
@@ -18,13 +25,14 @@ export interface CardPickerOptions {
   selected: string[];
 }
 
-type Filter = "all" | "basic" | "cloze" | "star";
+type Filter = "all" | "basic" | "cloze" | "star" | "double";
 
 const FILTERS: Array<{ key: Filter; label: string }> = [
   { key: "all", label: "全部" },
   { key: "basic", label: "问答卡" },
   { key: "cloze", label: "挖空卡" },
   { key: "star", label: "星标" },
+  { key: "double", label: "双星" },
 ];
 
 /** 打开选卡弹层：确定返回选中的卡 id（按卡库顺序），取消返回 null */
@@ -62,9 +70,14 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
     if (filter === "basic" && type !== "basic") return false;
     if (filter === "cloze" && type !== "cloze") return false;
     if (filter === "star" && !card.star) return false;
+    if (filter === "double" && card.star !== 2) return false;
     if (!keyword) return true;
     return cardHaystack(card).includes(keyword);
   };
+
+  /** 问题里直接有这个字（不是只在答案里提到） */
+  const questionHit = (card: Card): boolean =>
+    Boolean(keyword) && cardQuestionPlain(card).includes(keyword);
 
   const renderFilters = (): void => {
     // 按钮只建一次：重建会把刚点下去的那颗按钮换掉，焦点掉回 body，键盘用户要重新 Tab 一遍
@@ -91,8 +104,10 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
   };
 
   const renderList = (): void => {
-    list.replaceChildren();
+    replaceChildren(list);
     const shown = opts.cards.filter(matches);
+    // 问题里命中的排前面；只有答案里提到的排后面，行下会注明答案命中片段
+    if (keyword) shown.sort((a, b) => Number(questionHit(b)) - Number(questionHit(a)));
     if (shown.length === 0) {
       const empty = document.createElement("div");
       empty.className = "mm-card-picker-empty";
@@ -124,23 +139,47 @@ export async function openCardPicker(opts: CardPickerOptions): Promise<string[] 
         badge.className = "mm-type-badge " + type;
         badge.textContent = type === "cloze" ? "挖空" : "问答";
 
+        const main = document.createElement("span");
+        main.className = "mm-card-picker-main";
         const text = document.createElement("span");
         text.className = "mm-card-picker-text";
         const first = card.question.trim() || card.answer.trim().split("\n")[0] || "（空白卡）";
         text.textContent = first;
+        const snippet = document.createElement("span");
+        snippet.className = "mm-card-picker-snippet";
+        snippet.hidden = true;
+        main.append(text, snippet);
 
         const meta = document.createElement("span");
         meta.className = "mm-card-picker-meta";
         const marks = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
         meta.textContent = type === "basic" ? `${marks} 处关键词` : `${marks} 处挖空`;
-        if (card.star) meta.textContent += " · ★";
+        if (card.star === 2) meta.textContent += " · ★★";
+        else if (card.star) meta.textContent += " · ★";
 
-        label.append(box, badge, text, meta);
+        label.append(box, badge, main, meta);
         row = label;
         rows.set(card.id, label);
       } else {
         const box = row.querySelector<HTMLInputElement>("input");
         if (box) box.checked = selected.has(card.id);
+      }
+      // 标题没中、只在答案里提到时，把答案里命中的那一小段亮出来，免得看着像「不相关的卡混进来了」
+      const snippet = row.querySelector<HTMLElement>(".mm-card-picker-snippet");
+      if (snippet) {
+        const hit = keyword && !questionHit(card) ? cardAnswerSnippet(card, keyword) : null;
+        if (hit) {
+          const before = document.createTextNode(`答案：${hit.before}`);
+          const mark = document.createElement("span");
+          mark.className = "mm-card-picker-hit";
+          mark.textContent = hit.hit;
+          const after = document.createTextNode(hit.after);
+          replaceChildren(snippet, before, mark, after);
+          snippet.hidden = false;
+        } else if (!snippet.hidden) {
+          snippet.hidden = true;
+          replaceChildren(snippet);
+        }
       }
       list.append(row);
     }

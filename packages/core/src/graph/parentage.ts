@@ -76,6 +76,48 @@ export function attachAsChild(map: MapDoc, parentId: string, childId: string): v
   map.links.push({ from: parentId, to: childId });
 }
 
+/** 批量收编的结果：谁挂上了、谁本来就是子卡（没动）、谁挂不上及理由 */
+export interface AttachChildrenResult {
+  /** 这次新挂上的子卡 id（按传入顺序） */
+  attached: string[];
+  /** 已经是 parentId 的子卡，原样跳过 */
+  skipped: string[];
+  /** 挂不上的（成环 / 中心卡 / 卡不在了）及给用户看的理由 */
+  rejected: { id: string; reason: string }[];
+}
+
+/**
+ * 把多张卡一起收编成 parentId 的子卡（原地改 map.links）
+ *
+ * Ctrl 批量挂子卡用：一次写完、一次撤销。按传入顺序逐张判断，
+ * 前一张挂上会改树（比如把某张卡从原来的父卡下面挪走），后一张的
+ * 成环判断按改到这一步的树算；已经是子卡的静默跳过，挂不上的记下理由
+ * 接着处理后面的，不因为其中一张失败就整批作废。
+ */
+export function attachAsChildren(
+  map: MapDoc,
+  parentId: string,
+  childIds: string[],
+): AttachChildrenResult {
+  const result: AttachChildrenResult = { attached: [], skipped: [], rejected: [] };
+  for (const childId of childIds) {
+    // 先看是不是已经是子卡：canAttachAsChild 对这种情况也返回理由，
+    // 但「本来就挂着」不是错误，不该弹提示
+    if (parentId !== childId && hasParent(map, parentId, childId)) {
+      result.skipped.push(childId);
+      continue;
+    }
+    const reason = canAttachAsChild(map, parentId, childId);
+    if (reason !== null) {
+      result.rejected.push({ id: childId, reason });
+      continue;
+    }
+    attachAsChild(map, parentId, childId);
+    result.attached.push(childId);
+  }
+  return result;
+}
+
 /**
  * 把一条父子连线降级成关系线（原地改）
  *

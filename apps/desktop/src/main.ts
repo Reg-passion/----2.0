@@ -23,6 +23,7 @@ import type {
   SubMap,
   ViewState,
 } from "../../../packages/core/src/model/db.ts";
+import { replaceChildren } from "../../../packages/ui/src/util/dom.ts";
 import {
   emptyChapter,
   emptyDB,
@@ -83,6 +84,7 @@ import {
 } from "../../../packages/core/src/graph/relation.ts";
 import {
   attachAsChild,
+  attachAsChildren,
   canAttachAsChild,
   detachToRelation,
 } from "../../../packages/core/src/graph/parentage.ts";
@@ -143,11 +145,13 @@ import {
   removeCard,
   renameChapter,
   setCardType,
+  sortCardsByStar,
   toggleCardStar,
   transferCards,
   updateCardAnswer,
   updateCardQuestion,
 } from "../../../packages/core/src/notes/notes.ts";
+import { applyCardRepairs, type CardRepairOp } from "../../../packages/core/src/notes/repair.ts";
 import {
   cardIdsOf,
   cardsOfNode,
@@ -182,6 +186,7 @@ import { focusableIn } from "../../../packages/ui/src/ui/a11y.ts";
 import { closeTopLayer, pushLayer, removeLayer } from "../../../packages/ui/src/ui/layerStack.ts";
 import {
   alertDialog,
+  askSideBlocks,
   askText,
   choiceDialog,
   confirmDialog,
@@ -332,7 +337,7 @@ function demoDB(): DB {
         x: 60,
         y: 300,
         raw: 1,
-        side: "中心卡 · 题干",
+        sides: ["中心卡 · 题干"],
       },
       { id: aId, text: "是马克思主义理论本身发展的内在要求", x: 420, y: 165 },
       {
@@ -639,6 +644,22 @@ function boot(): void {
   }
 
   /**
+   * 引用索引缓存：按库的身份挂住
+   *
+   * 总图上的引用卡要现读源卡，源卡又散在各个学科的章和子图里，
+   * 所以每解析一次引用就得给那个源学科建一遍全量节点索引。
+   * 库一写整份克隆一遍，索引就跟着作废；这里按「库对象身份」挂着：
+   * 库没变（选中一张卡、切模式、滚动这类只改视图的刷新）就复用同一份索引，
+   * 库一换（写库、撤销、导入）自动重建 —— 不会拿旧库的节点去当新的用。
+   */
+  let refIndexByDb: { db: DB; cache: RefIndexCache } | null = null;
+
+  function refIndexCache(db: DB): RefIndexCache {
+    if (!refIndexByDb || refIndexByDb.db !== db) refIndexByDb = { db, cache: new Map() };
+    return refIndexByDb.cache;
+  }
+
+  /**
    * 内容该写进哪张卡
    *
    * 总图上的引用节点是源卡的一个视图：改字 / 改答案 / 改加粗都落到源卡，
@@ -653,7 +674,7 @@ function boot(): void {
     // 指向本学科时就是它自己（overview.ts 的 ownerOf）
     const subject = subjectNow(db);
     // db 要传：总图能引用别的学科的卡，只拿本学科去查会把跨科引用当成死引用
-    return (subject ? refSource(subject, node.ref, db) : null) ?? node;
+    return (subject ? refSource(subject, node.ref, db, refIndexCache(db)) : null) ?? node;
   }
 
   /** 读内容用的那张卡：引用节点读源卡，菜单上的加粗 / 答案 / 卡片数才不会是旧快照 */
@@ -673,7 +694,7 @@ function boot(): void {
     const node = mapNow(db)?.nodes.find((n) => n.id === id) ?? null;
     if (node?.ref?.subjectId && cur && node.ref.subjectId !== cur.id) {
       const owner = db.subjects[node.ref.subjectId] ?? null;
-      if (owner && refSource(cur, node.ref, db)) return owner;
+      if (owner && refSource(cur, node.ref, db, refIndexCache(db))) return owner;
     }
     return cur;
   }
@@ -1332,6 +1353,7 @@ function boot(): void {
         canvas.startNewNode(x, y, parentId);
       },
       onAttachChild: (parentId, childId) => attachChild(parentId, childId),
+      onAttachChildren: (parentId, childIds) => attachChildren(parentId, childIds),
       onLinkContextMenu: (from, to, clientX, clientY) =>
         openLinkMenu(from, to, clientX, clientY),
       onRevealNode: (id) => {
@@ -1419,19 +1441,6 @@ function boot(): void {
         });
         saver.schedule("view");
       },
-      onQuickAdd: (text, chapterId) => {
-        mutateDB((db) => {
-          const subject = subjectNow(db);
-          if (!subject) return;
-          const book = ensureNotebook(subject);
-          // 新卡一律落进选中的章（章节视图 = 这一章；「全部」= 造卡台当前章）
-          if (!chapterId || !chaptersOf(book).some((ch) => ch.id === chapterId)) return;
-          const card = cardFromText(text);
-          book.cards.push(card);
-          assignToChapter(book, [card.id], chapterId);
-          book.updatedAt = Date.now();
-        }, false);
-      },
       onAddCard: (type, chapterId) => {
         mutateDB((db) => {
           const subject = subjectNow(db);
@@ -1472,6 +1481,21 @@ function boot(): void {
           const note = noteOf(subjectId, db);
           if (note) toggleCardStar(note, cardId);
         }, false);
+      },
+      onSortCardsByStar: (subjectId) => {
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (note) sortCardsByStar(note);
+        }, false);
+      },
+      onRepairCards: (ops: CardRepairOp[], subjectId: string): number => {
+        let changed = 0;
+        // 记撤销（record 默认 true）：批量修复必须能 Ctrl+Z 一步整批退回
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (note) changed = applyCardRepairs(note, ops);
+        });
+        return changed;
       },
       onMoveCard: (cardId, direction, subjectId) => {
         mutateDB((db) => {
@@ -1615,13 +1639,18 @@ function boot(): void {
     }
     const ao = a as Record<string, unknown>;
     const bo = b as Record<string, unknown>;
-    const ak = Object.keys(ao);
-    if (ak.length !== Object.keys(bo).length) return false;
-    for (const k of ak) {
+    let countA = 0;
+    for (const k in ao) {
+      if (!Object.prototype.hasOwnProperty.call(ao, k)) continue;
+      countA += 1;
       if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
       if (!sameValue(ao[k], bo[k])) return false;
     }
-    return true;
+    let countB = 0;
+    for (const k in bo) {
+      if (Object.prototype.hasOwnProperty.call(bo, k)) countB += 1;
+    }
+    return countA === countB;
   }
 
   function mutateDB(recipe: (db: DB) => void, record = true): boolean {
@@ -1643,7 +1672,8 @@ function boot(): void {
         // 时 changed 恒为 true，于是每次按键都会白刷一遍全学科总图快照 + 强制落盘整库，
         // recipe 早退的空操作（笔记找不到、点同一个章节）也照样走全套。
         changed = !sameValue(db, before);
-        if (!changed) return;
+        // 空操作返回 false 让 store 丢弃 draft：保持原 db 引用（引用相等缓存不失效）且不触发订阅刷新
+        if (!changed) return false;
         // ★ 库变了：之前量到的整库尺寸就作数了（存盘有 400ms 防抖，这期间量到的还是旧尺寸）。
         //   标一下过期，裁剪历史栈时现量一次，预算按改完的尺寸算。
         markDbChanged(dbSize);
@@ -1785,7 +1815,7 @@ function boot(): void {
       // 否则「双击打开又原样关掉」也会被当成一次改动，白占一步撤销。
       const subject = subjectNow();
       const live =
-        (current.ref && subject ? refSource(subject, current.ref, dbStore.get()) : null) ?? current;
+        (current.ref && subject ? refSource(subject, current.ref, dbStore.get(), refIndexCache(dbStore.get())) : null) ?? current;
       if (live.text !== edit.text) {
         mutateDB((db) => {
           // 引用节点改字改的是源卡：总图上显示的本来就是源卡的文字
@@ -1870,23 +1900,23 @@ function boot(): void {
     if (!node) return;
     const subject = subjectNow();
     const live =
-      (node.ref && subject ? refSource(subject, node.ref, dbStore.get()) : null) ?? node;
+      (node.ref && subject ? refSource(subject, node.ref, dbStore.get(), refIndexCache(dbStore.get())) : null) ?? node;
 
-    const text = await askText({
+    const sides = await askSideBlocks({
       title: "答案 / 补充文字",
-      value: live.side ?? "",
+      values: live.sides ?? [],
       placeholder: "折叠在卡片里的内容：答案、解释、出处、易错点…",
-      multiline: true,
-      hint: "回车换行 · Ctrl/⌘+回车保存；留空并保存 = 删除答案区",
+      hint: "回车换行 · Ctrl/⌘+回车保存；留空的块不保存",
       okText: "保存",
     });
-    if (text == null) return;
+    if (sides == null) return;
 
     mutateDB((db) => {
       const n = contentNode(db, id);
       if (!n) return;
-      if (text.trim()) n.side = text;
-      else delete n.side;
+      const kept = sides.filter((s) => s.trim() !== "");
+      if (kept.length > 0) n.sides = kept;
+      else delete n.sides;
     });
   }
 
@@ -2061,15 +2091,18 @@ function boot(): void {
       { label: "新建子节点", onClick: () => beginChildEditor(nodeId) },
       { label: "新建同级", onClick: () => beginSiblingEditor(nodeId) },
       {
-        label: live.side ? "编辑答案 / 补充…" : "添加答案 / 补充…",
+        label: live.sides?.length ? "编辑答案 / 补充…" : "添加答案 / 补充…",
         divider: true,
         onClick: () => void editSideNote(nodeId),
       },
     ];
 
-    if (live.side?.trim()) {
+    if (live.sides?.length) {
+      const many = live.sides.length > 1;
       items.push({
-        label: canvas.isDetailOpen(nodeId) ? "收起答案" : "展开答案",
+        label: canvas.isDetailOpen(nodeId)
+          ? many ? "收起全部答案" : "收起答案"
+          : many ? "展开全部答案" : "展开答案",
         onClick: () => canvas.toggleDetail(nodeId),
       });
     }
@@ -2082,7 +2115,7 @@ function boot(): void {
     // 跳转：这张卡的细节记在别处（自己写的话 + 一枚路标，内容不搬过来）
     if (live.goto) {
       const subject = subjectNow();
-      const site = subject ? refSite(subject, live.goto, dbStore.get()) : null;
+      const site = subject ? refSite(subject, live.goto, dbStore.get(), refIndexCache(dbStore.get())) : null;
       if (site && subject) {
         // 目标在别的学科时把学科名写进菜单：否则两个学科里都有「第二章」时分不清要去哪
         const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
@@ -2137,7 +2170,7 @@ function boot(): void {
       });
       if (node.ref) {
         const subject = subjectNow();
-        const site = subject ? refSite(subject, node.ref, dbStore.get()) : null;
+        const site = subject ? refSite(subject, node.ref, dbStore.get(), refIndexCache(dbStore.get())) : null;
         // 来源已删的卡跳不过去，这里不给入口（画布上同样不显示来源签）
         if (site && subject) {
           const spot = site.subjectId !== subject.id ? `${site.subjectName} · ` : "";
@@ -2241,7 +2274,7 @@ function boot(): void {
     });
   }
 
-  /** 拖圆点 / Ctrl 批量连线：一次写入，一次撤销 */
+  /** Ctrl 拖圆点：建立关系线，一次写入、一次撤销 */
   function createRelationLinks(from: string, targets: string[]): void {
     const map = mapNow();
     if (!map) return;
@@ -2274,6 +2307,32 @@ function boot(): void {
       const m = mapNow(db);
       if (m) attachAsChild(m, parentId, childId);
     });
+  }
+
+  /**
+   * Ctrl 批量点击：把多张卡一起收编成起点的子卡（一次写入、一次撤销）
+   *
+   * 已经是子卡的静默跳过；挂不上的（成环 / 中心卡 / 卡不在了）照常处理其余卡，
+   * 最后把没挂上的连名字带理由列出来 —— 与单张 attachChild 的提示口径一致。
+   */
+  function attachChildren(parentId: string, childIds: string[]): void {
+    const map = mapNow();
+    if (!map) return;
+
+    let rejected: { id: string; reason: string }[] = [];
+    mutateDB((db) => {
+      const m = mapNow(db);
+      if (!m) return;
+      rejected = attachAsChildren(m, parentId, childIds).rejected;
+    });
+
+    if (rejected.length === 0) return;
+    const lines = rejected.map((r) => {
+      const node = map.nodes.find((n) => n.id === r.id);
+      const name = node?.text.trim() ? node.text.trim().slice(0, 18) : "（空）";
+      return `${name}：${r.reason}`;
+    });
+    void alertDialog(lines.join("\n"), "有些卡没挂上");
   }
 
   /** 父子线降级成关系线：这一支就此脱离主树，位置归用户自己摆 */
@@ -3302,22 +3361,6 @@ function boot(): void {
   let overviewShown: { subjectId: string; raw: MapDoc; db: DB; view: ResolvedOverview } | null = null;
 
   /**
-   * 引用索引缓存：按库的身份挂住
-   *
-   * 总图上的引用卡要现读源卡，源卡又散在各个学科的章和子图里，
-   * 所以每解析一次引用就得给那个源学科建一遍全量节点索引。
-   * 库一写整份克隆一遍，索引就跟着作废；这里按「库对象身份」挂着：
-   * 库没变（选中一张卡、切模式、滚动这类只改视图的刷新）就复用同一份索引，
-   * 库一换（写库、撤销、导入）自动重建 —— 不会拿旧库的节点去当新的用。
-   */
-  let refIndexByDb: { db: DB; cache: RefIndexCache } | null = null;
-
-  function refIndexCache(db: DB): RefIndexCache {
-    if (!refIndexByDb || refIndexByDb.db !== db) refIndexByDb = { db, cache: new Map() };
-    return refIndexByDb.cache;
-  }
-
-  /**
    * 库里现存的科目，按科目顺序排好
    *
    * 科目顺序里可能留着已经删掉的 id（正常路径会清干净，但导入的库不一定），
@@ -3351,7 +3394,7 @@ function boot(): void {
   function openRefSource(ref: NodeRef): void {
     const subject = subjectNow();
     if (!subject) return;
-    const site = refSite(subject, ref, dbStore.get());
+    const site = refSite(subject, ref, dbStore.get(), refIndexCache(dbStore.get()));
     if (!site) {
       void alertDialog("来源已经不在了，这张卡现在是总图上的普通卡。", "找不到来源");
       return;
@@ -3479,7 +3522,7 @@ function boot(): void {
               // selfId 传本学科 id：库里存的引用可能带本学科的 subjectId（规范化会留着），
               // 挑卡器的 ref 不带 —— 不归一就认不出「已经在图上」
               inMap: inMapKeys.has(refKey(ref, subject.id)),
-              hasSide: Boolean(n.side?.trim()),
+              hasSide: Boolean(n.sides?.length),
             };
             if (foreign) pick.subjectName = owner.name;
             out.push(pick);
@@ -3686,8 +3729,9 @@ function boot(): void {
     const subject = subjectNow();
     if (!subject) return JUMP_DEAD;
     const db = dbStore.get();
-    const node = refSource(subject, goto, db);
-    const site = refSite(subject, goto, db);
+    const cache = refIndexCache(db);
+    const node = refSource(subject, goto, db, cache);
+    const site = refSite(subject, goto, db, cache);
     if (!node || !site) return JUMP_DEAD;
     const text = (node.text || "（空白卡）").trim();
     // 目标在别的学科时带上学科名：两个学科都有「第二章」时分得清要去哪
@@ -3699,7 +3743,7 @@ function boot(): void {
   function openJumpTarget(goto: NodeRef): void {
     const subject = subjectNow();
     if (!subject) return;
-    if (!refSite(subject, goto, dbStore.get())) {
+    if (!refSite(subject, goto, dbStore.get(), refIndexCache(dbStore.get()))) {
       void alertDialog("跳转目标已经不在了。右键这张卡可以重指一个，或者把跳转摘掉。", "找不到目标");
       return;
     }
@@ -4094,7 +4138,7 @@ function boot(): void {
       .join("\u0002");
     if (sig === lastCrumbSig) return;
     lastCrumbSig = sig;
-    crumb.replaceChildren();
+    replaceChildren(crumb);
     segs.forEach((seg, i) => {
       if (i > 0) {
         const sep = document.createElement("span");

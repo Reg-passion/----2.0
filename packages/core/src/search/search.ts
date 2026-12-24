@@ -6,9 +6,9 @@
  *   - 卡片：所有学科随身记里的卡（正面 + 背面）
  *
  * 匹配口径与卡库页内搜一致：归一化查询词（normalizeQuery），
- * 卡片走 cardHaystack（去【】、小写），节点走 toPlainText + side + tags。
+ * 卡片走 cardHaystack（去【】、小写），节点走 toPlainText + sides + tags。
  *
- * 排序：主文本命中（节点 text / 卡片 question）排在只在附文命中（side / tags / answer）的前面；
+ * 排序：主文本命中（节点 text / 卡片 question）排在只在附文命中（sides / tags / answer）的前面；
  * 同分时短文本优先；再按遍历顺序稳定排。
  */
 
@@ -56,12 +56,14 @@ export interface SearchOutcome {
   cardTotal: number;
 }
 
-function plainNodeHay(node: { text: string; side?: string; tags?: string[] }): {
+function plainNodeHay(node: { text: string; sides?: string[]; tags?: string[] }): {
   main: string;
   extra: string;
 } {
   const main = toPlainText(node.text).replace(/[【】]/g, "").toLowerCase();
-  const extra = `${node.side ?? ""} ${(node.tags ?? []).join(" ")}`.toLowerCase();
+  // 答案区里的【关键词】括号只是标记，搜「关键词」不该被括号卡住；多块答案都进检索
+  const sides = (node.sides ?? []).map((s) => s.replace(/[【】]/g, "")).join(" ");
+  const extra = `${sides} ${(node.tags ?? []).join(" ")}`.toLowerCase();
   return { main, extra };
 }
 
@@ -80,7 +82,7 @@ export function searchAll(db: DB, raw: string, limitPerGroup = 20): SearchOutcom
     for (const cid of subject.order) {
       const chapter = subject.chapters[cid];
       if (!chapter) continue;
-      const visit = (nodesList: { id: string; text: string; side?: string; tags?: string[] }[], subMapId: string | null, subName: string | null): void => {
+      const visit = (nodesList: { id: string; text: string; sides?: string[]; tags?: string[] }[], subMapId: string | null, subName: string | null): void => {
         const basePath = subName
           ? `${subject.name} › ${chapter.name} › ${subName}`
           : `${subject.name} › ${chapter.name}`;

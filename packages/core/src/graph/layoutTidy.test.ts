@@ -484,8 +484,20 @@ describe("estimateNodeHeight", () => {
 
   it("补充文字框计入高度", () => {
     const plain = estimateNodeHeight({ text: "卡片" });
-    const withSide = estimateNodeHeight({ text: "卡片", side: "补充说明" });
+    const withSide = estimateNodeHeight({ text: "卡片", sides: ["补充说明"] });
     expect(withSide > plain).toBe(true);
+    // 窄卡放不下第二枚按钮，折行后多占一行高度
+    const twoSides = estimateNodeHeight({ text: "卡片", sides: ["补充说明", "再补一块"] });
+    expect(twoSides > withSide).toBe(true);
+  });
+
+  it("多块答案按折行估算：宽卡上并排的按钮不占多行", () => {
+    const wideText = "这是一段足够长的卡片正文用来把估算宽度撑到最大";
+    const one = estimateNodeHeight({ text: wideText, sides: ["补充说明"] });
+    const two = estimateNodeHeight({ text: wideText, sides: ["补充说明", "再补一块"] });
+    const many = estimateNodeHeight({ text: wideText, sides: ["一", "二", "三", "四", "五", "六"] });
+    expect(two).toBe(one);
+    expect(many > two).toBe(true);
   });
 
   it("栏目标签与跳转签各让出一行", () => {
@@ -498,6 +510,14 @@ describe("estimateNodeHeight", () => {
     expect(estimateNodeHeight({ text: "卡片", goto: { chapterId: "c", nodeId: "n" } }) > plain).toBe(
       true,
     );
+  });
+});
+
+describe("estimateNodeWidth", () => {
+  it("答案区的【关键词】按去掉括号后的字宽估算", () => {
+    const plain = estimateNodeWidth({ text: "卡片", sides: ["关键词关键词"] });
+    const marked = estimateNodeWidth({ text: "卡片", sides: ["【关键词】关键词"] });
+    expect(marked).toBe(plain);
   });
 });
 
@@ -638,4 +658,3 @@ describe("时间线档：总纲卡压在轴上方", () => {
     expect(withHelm.get("k1")!.y).toBeGreaterThan(withHelm.get("p1")!.y);
   });
 });
-

@@ -11,6 +11,8 @@
  *   - 形状规整的状态可以走 shallow 模式：只复制第一层，少一次整库克隆
  */
 
+import { deepClone } from "../util/clone.ts";
+
 export type Listener<T> = (state: T) => void;
 export type Selector<T, S> = (state: T) => S;
 
@@ -41,11 +43,13 @@ export interface Store<T> {
   /**
    * 用 recipe 原地修改副本，然后替换 state 并通知
    *
+   * recipe 返回 `false` 表示放弃本次修改：丢弃 draft，不换 state 引用、不通知订阅者。
+   *
    * shallow 模式下 draft 与旧 state 共享嵌套对象，想改它们必须换成一个新对象
    * （`v.collapsed = { ...v.collapsed, [id]: true }`），不能 `delete v.collapsed[id]`。
    * 会变异的部分自己写个 `clone` 告诉我们怎么复制。
    */
-  update(recipe: (draft: T) => void): void;
+  update(recipe: (draft: T) => void | boolean): void;
 }
 
 export interface StoreOptions<T> {
@@ -78,22 +82,6 @@ function shallowCopy<T extends object>(value: T, cloneNested?: (v: unknown) => u
   return out as T;
 }
 
-/**
- * 深拷贝
- *
- * 优先用 structuredClone（Node 17+ / 现代浏览器都有），
- * 兜底用 JSON 往返（会丢 undefined / Date，但我们的数据全是 JSON 安全的）。
- */
-function deepClone<T>(value: T): T {
-  if (typeof structuredClone === "function") {
-    try {
-      return structuredClone(value);
-    } catch {
-      // 含不可克隆内容时退回 JSON
-    }
-  }
-  return JSON.parse(JSON.stringify(value)) as T;
-}
 
 export function createStore<T extends object>(initial: T, options: StoreOptions<T> = {}): Store<T> {
   let state = initial;
@@ -171,7 +159,7 @@ export function createStore<T extends object>(initial: T, options: StoreOptions<
 
     update(recipe) {
       const draft = shallow ? shallowCopy(state, cloneNested) : deepClone(state);
-      recipe(draft);
+      if (recipe(draft) === false) return;
       state = draft;
       if (batchDepth > 0) {
         for (const sub of listeners) pending.add(sub);

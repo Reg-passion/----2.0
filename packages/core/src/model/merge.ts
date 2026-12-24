@@ -16,25 +16,9 @@ import { makeBlockId, makeNoteId } from "./ids.ts";
 import { CardIndex, sameCard } from "./cardIdentity.ts";
 import { walkSubjectNodes } from "./traverse.ts";
 import { notebookOf } from "../notes/notes.ts";
+import { deepClone } from "../util/clone.ts";
 import { sweepOverviewRefs, type RefIndexCache } from "../graph/overview.ts";
 
-/**
- * 深拷贝
- *
- * 优先 structuredClone（Node 17+ / 现代浏览器），没有就退回 JSON 往返（我们的数据
- * 全是 JSON 安全的）。裸调 structuredClone 会在 Chrome < 98 的老 WebView 上抛
- * ReferenceError / TypeError —— 合并导入整个失败（A5）。
- */
-function deepClone<T>(value: T): T {
-  if (typeof structuredClone === "function") {
-    try {
-      return structuredClone(value);
-    } catch {
-      // 含不可克隆内容时退回 JSON
-    }
-  }
-  return JSON.parse(JSON.stringify(value)) as T;
-}
 
 export interface MergeResult {
   /** 新增学科 */

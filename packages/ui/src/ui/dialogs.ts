@@ -19,7 +19,17 @@ export interface AskTextOptions {
   okText?: string;
 }
 
+export interface AskSideBlocksOptions {
+  title: string;
+  /** 现有的答案 / 补充块（按顺序） */
+  values: string[];
+  placeholder?: string;
+  hint?: string;
+  okText?: string;
+}
+
 import { closeTopModal, createModalLayer, type ModalLayer } from "./modal.ts";
+import { createKeywordInput, type KeywordInput } from "./keywordInput.ts";
 
 let dialogSeq = 0;
 
@@ -52,6 +62,10 @@ interface MountSpec {
   onOk: () => void;
   onAlt?: () => void;
   onCancel: () => void;
+  /** 弹层挂好之后调用（拿得到遮罩层，浮动按钮要挂进去） */
+  onMounted?: (mask: HTMLElement) => void;
+  /** 关闭前收尾（摘监听、摘浮动按钮） */
+  onDispose?: () => void;
 }
 
 function mount(spec: MountSpec): void {
@@ -116,6 +130,7 @@ function mount(spec: MountSpec): void {
   const finish = (fn: () => void): void => {
     if (done) return;
     done = true;
+    spec.onDispose?.();
     layer?.close();
     fn();
   };
@@ -141,6 +156,9 @@ function mount(spec: MountSpec): void {
   });
 
   (spec.focus === "cancel" && cancel ? cancel : ok).focus();
+  // 挂载回调放在默认聚焦之后：自定义控件（如带标记的答案框）要自己接管焦点，
+  // 否则焦点会被默认按钮抢走，输入框里的选区浮钮也就永远不出现
+  spec.onMounted?.(mask);
 }
 
 function messageEl(message: string): HTMLElement {
@@ -184,6 +202,121 @@ export function askText(opts: AskTextOptions): Promise<string | null> {
     control.focus();
     if (control instanceof HTMLInputElement) control.select();
     else control.setSelectionRange(control.value.length, control.value.length);
+  });
+}
+
+/**
+ * 编辑一张卡的「答案 / 补充」块（可多块）：返回按顺序过滤掉空块后的数组；取消 / Esc 给 null。
+ * 每块都是带关键词标记的多行框，和问答卡编辑器同一套交互；浮动按钮挂进遮罩（挂 body 会被 inert 掉）。
+ */
+export function askSideBlocks(opts: AskSideBlocksOptions): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    const editor = document.createElement("div");
+    editor.className = "mm-side-editor";
+    const list = document.createElement("div");
+    list.className = "mm-side-list";
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "mm-btn mm-btn-sm mm-side-add";
+    add.textContent = "＋ 新建一个";
+    add.title = "再加一块答案 / 补充";
+    editor.append(list, add);
+
+    const inputs: KeywordInput[] = [];
+    const blocks: HTMLElement[] = [];
+
+    /** 块数变了就重排：>1 块时露出「答案 N」和「删除」，只剩一块时都藏起来 */
+    const refresh = (): void => {
+      const many = blocks.length > 1;
+      for (let i = 0; i < blocks.length; i++) {
+        const head = blocks[i]!.querySelector<HTMLElement>(".mm-side-block-head");
+        const label = blocks[i]!.querySelector<HTMLElement>(".mm-side-block-label");
+        if (head) head.style.display = many ? "" : "none";
+        if (label) label.textContent = `答案 ${i + 1}`;
+      }
+    };
+
+    const addBlock = (value: string, focus: boolean): void => {
+      const block = document.createElement("div");
+      block.className = "mm-side-block";
+      const head = document.createElement("div");
+      head.className = "mm-side-block-head";
+      const label = document.createElement("span");
+      label.className = "mm-side-block-label";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "mm-btn mm-btn-sm mm-side-remove";
+      remove.textContent = "删除";
+      remove.title = "删掉这一块";
+      remove.addEventListener("click", () => {
+        if (blocks.length <= 1) return;
+        const at = blocks.indexOf(block);
+        const dead = inputs.splice(at, 1)[0];
+        blocks.splice(at, 1);
+        dead?.destroy();
+        block.remove();
+        refresh();
+        const next = inputs[Math.min(at, inputs.length - 1)];
+        next?.ta.focus();
+      });
+      head.append(label, remove);
+      block.append(head);
+      blocks.push(block);
+      list.append(block);
+      refresh();
+      // 控件要等块进了文档、遮罩挂好之后才能建（量位置、挂浮动按钮都靠它）
+      const input = createKeywordInput({
+        value,
+        placeholder: opts.placeholder ?? "",
+        rows: 3,
+        floatHost: floatHost,
+      });
+      inputs.push(input);
+      block.append(input.wrap);
+      input.refresh();
+      if (focus) {
+        input.ta.focus();
+        input.ta.setSelectionRange(input.ta.value.length, input.ta.value.length);
+      }
+    };
+
+    let floatHost: HTMLElement = document.body;
+    const initial = opts.values.filter((v) => v.trim() !== "");
+    mount({
+      title: opts.title,
+      body: editor,
+      hint: opts.hint,
+      okText: opts.okText ?? "确定",
+      cancelText: "取消",
+      danger: false,
+      focus: "ok",
+      enterSubmits: "modifier",
+      onMounted: (mask) => {
+        floatHost = mask;
+        if (initial.length === 0) addBlock("", true);
+        else {
+          for (const value of initial) addBlock(value, false);
+          // 和单块时一样：打开就把光标放到第一块末尾，直接能改
+          const first = inputs[0];
+          if (first) {
+            first.ta.focus();
+            first.ta.setSelectionRange(first.ta.value.length, first.ta.value.length);
+          }
+        }
+        add.addEventListener("click", () => {
+          addBlock("", true);
+          list.scrollTop = list.scrollHeight;
+        });
+      },
+      onDispose: () => {
+        for (const input of inputs) input.destroy();
+      },
+      onOk: () => {
+        const kept = inputs.map((i) => i.ta.value).filter((v) => v.trim() !== "");
+        resolve(kept);
+      },
+      onCancel: () => resolve(null),
+    });
   });
 }
 

@@ -1,6 +1,8 @@
 import {
   addCard,
   assignToChapter,
+  cardAnswerPlain,
+  cardAnswerSnippet,
   cardFromText,
   cardHaystack,
   cardType,
@@ -20,6 +22,7 @@ import {
   removeCard,
   renameChapter,
   setCardType,
+  sortCardsByStar,
   studyCards,
   toggleCardStar,
   transferCards,
@@ -90,11 +93,13 @@ describe("卡片操作", () => {
     expect(note.cards[0]!.question).toBe("问题");
   });
 
-  it("toggleCardStar 加星 / 取消", () => {
+  it("toggleCardStar 加星 / 双星标 / 取消", () => {
     const note = createNote("t");
     const c = addCard(note, "q", "a");
     toggleCardStar(note, c.id);
     expect(note.cards[0]!.star).toBe(1);
+    toggleCardStar(note, c.id);
+    expect(note.cards[0]!.star).toBe(2);
     toggleCardStar(note, c.id);
     expect(note.cards[0]!.star).toBeUndefined();
   });
@@ -157,175 +162,108 @@ describe("卡片操作", () => {
   });
 });
 
-describe("加星上移", () => {
-  it("上面没有星标卡：卡落到最顶", () => {
-    const note = createNote("t");
-    addCard(note, "A", "");
-    addCard(note, "B", "");
-    const c = addCard(note, "C", "");
-
-    toggleCardStar(note, c.id);
-
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
-    expect(note.cards[0]!.star).toBe(1);
-  });
-
-  it("落到上一张星标卡的下面", () => {
+describe("星标不改位置", () => {
+  it("点星标只换档位，卡留在原位", () => {
     const note = createNote("t");
     const a = addCard(note, "A", "");
     addCard(note, "B", "");
     const c = addCard(note, "C", "");
 
-    toggleCardStar(note, a.id);
     toggleCardStar(note, c.id);
-
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "C", "B"]);
-  });
-
-  it("已经在上一张星标卡下面时原地不动", () => {
-    const note = createNote("t");
-    const a = addCard(note, "A", "");
-    const b = addCard(note, "B", "");
-    addCard(note, "C", "");
-
-    toggleCardStar(note, a.id);
-    toggleCardStar(note, b.id);
-
     expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
-  });
-
-  it("连续加星：星标卡在顶上堆成一摞", () => {
-    const note = createNote("t");
-    const a = addCard(note, "A", "");
-    addCard(note, "B", "");
-    const c = addCard(note, "C", "");
-    addCard(note, "D", "");
+    expect(note.cards[2]!.star).toBe(1);
 
     toggleCardStar(note, c.id);
-    toggleCardStar(note, a.id);
-
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
-  });
-
-  it("取消星标：卡回到加星前的原位", () => {
-    const note = createNote("t");
-    addCard(note, "A", "");
-    addCard(note, "B", "");
-    const c = addCard(note, "C", "");
-    addCard(note, "D", "");
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+    expect(note.cards[2]!.star).toBe(2);
 
     toggleCardStar(note, c.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
-
-    toggleCardStar(note, c.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C", "D"]);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
     expect(note.cards[2]!.star).toBeUndefined();
-    // 原位记号用完就抹掉，别留脏数据
-    expect(note.cards[2]!.starHome).toBeUndefined();
-    expect(note.cards[2]!.starAfter).toBeUndefined();
-  });
-
-  it("取消星标：卡回到它原来那个位置（紧跟在谁后面）", () => {
-    const note = createNote("t");
-    const a = addCard(note, "A", "");
-    const b = addCard(note, "B", "");
-    addCard(note, "C", "");
-
-    toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["B", "A", "C"]);
-
-    toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
     expect(a.id).toBeTruthy();
   });
 
-  it("取消星标：原位上头那张卡被删了，按记下的下标回", () => {
-    const note = createNote("t");
-    const a = addCard(note, "A", "");
-    const b = addCard(note, "B", "");
-    const c = addCard(note, "C", "");
-    addCard(note, "D", "");
-
-    toggleCardStar(note, c.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B", "D"]);
-    removeCard(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "D"]);
-
-    toggleCardStar(note, c.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "D", "C"]);
-    expect(a.id).toBeTruthy();
-  });
-
-  it("取消星标：老数据没记原位就送到星标区之后", () => {
-    const note = createNote("t");
-    const a = addCard(note, "A", "");
-    addCard(note, "B", "");
-    addCard(note, "C", "");
-
-    // 模拟老数据：A 在星标区里，但没有原位记录
-    note.cards[0]!.star = 1;
-    toggleCardStar(note, a.id);
-
-    expect(note.cards.map((x) => x.question)).toEqual(["B", "C", "A"]);
-    expect(note.cards[0]!.star).toBeUndefined();
-  });
-
-  it("取消星标：星标区还有别的卡时，没原位的卡也送到星标区之后（C14）", () => {
+  it("卡不存在返回 false", () => {
     const note = createNote("t");
     addCard(note, "A", "");
-    const b = addCard(note, "B", "");
-    const c = addCard(note, "C", "");
-
-    toggleCardStar(note, c.id); // C 有原位，排到星标区最前
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
-    // 模拟老数据：B 这张卡在星标区里、但没有原位记录（cards[0] 此时是 C）
-    const idx = note.cards.findIndex((x) => x.id === b.id);
-    note.cards[idx]!.star = 1;
-
-    toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["C", "A", "B"]);
-    expect(note.cards.find((x) => x.id === b.id)!.star).toBeUndefined();
+    expect(toggleCardStar(note, "ghost")).toBe(false);
   });
 
-  it("跨本子搬过来的星标卡取消星标：不落到源库行号上（C14）", () => {
+  it("跨本子搬过来的星标卡保留档位，顺序不动", () => {
     const source = createNote("源");
     addCard(source, "X", "");
-    addCard(source, "Y", "");
     const y = addCard(source, "Y2", "");
     toggleCardStar(source, y.id);
-    expect(y.starHome).toBe(2);
+    toggleCardStar(source, y.id);
 
     const target = createNote("目标");
     addCard(target, "T1", "");
     addCard(target, "T2", "");
-    addCard(target, "T3", "");
     expect(transferCards(source, target, [y.id], "copy")).toBe(1);
     const moved = target.cards[target.cards.length - 1]!;
-    expect(moved.star).toBe(1);
-    expect(moved.starHome).toBeUndefined();
+    expect(moved.star).toBe(2);
+  });
+});
 
-    // 星标区只有目标自己一张、已取消星标 → 送到星标区之后（此时星标区为空），
-    // 不落到源库行号 starHome=2 上
-    toggleCardStar(target, moved.id);
-    expect(target.cards[0]!.id).not.toBe(moved.id);
-    expect(target.cards[target.cards.length - 1]!.id).toBe(moved.id);
-    expect(target.cards.some((x) => x.star)).toBe(false);
+describe("按星标数整理卡库", () => {
+  it("双星标 → 星标 → 无星，同档保持原有相对顺序", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    const c = addCard(note, "C", "");
+    addCard(note, "D", "");
+    const e = addCard(note, "E", "");
+
+    toggleCardStar(note, c.id); // C ★
+    toggleCardStar(note, e.id); // E ★
+    toggleCardStar(note, e.id); // E ★★
+    toggleCardStar(note, b.id); // B ★
+    toggleCardStar(note, a.id); // A ★
+    toggleCardStar(note, a.id); // A ★★
+
+    // 点星标不挪位置：顺序仍是 A B C D E
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C", "D", "E"]);
+    expect(sortCardsByStar(note)).toBe(true);
+    // A 在 E 前（同为双星，保持原顺序）；B、C 单星保持原顺序
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "E", "B", "C", "D"]);
+    expect(note.cards.map((x) => x.star ?? 0)).toEqual([2, 2, 1, 1, 0]);
   });
 
-  it("取消再重新加星：原位跟着更新", () => {
+  it("整理过的库再点返回 false，不碰 updatedAt", () => {
     const note = createNote("t");
-    addCard(note, "A", "");
+    const a = addCard(note, "A", "");
     const b = addCard(note, "B", "");
-    addCard(note, "C", "");
+    toggleCardStar(note, b.id);
+    expect(sortCardsByStar(note)).toBe(true);
+    expect(note.cards.map((x) => x.question)).toEqual(["B", "A"]);
+    const stamp = note.updatedAt;
+    expect(sortCardsByStar(note)).toBe(false);
+    expect(note.updatedAt).toBe(stamp);
+    expect(a.star).toBeUndefined();
+  });
 
-    toggleCardStar(note, b.id);
-    toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+  it("没星标 / 空库 / 单张 → 返回 false，顺序不变", () => {
+    const note = createNote("t");
+    expect(sortCardsByStar(note)).toBe(false);
+    addCard(note, "A", "");
+    expect(sortCardsByStar(note)).toBe(false);
+    addCard(note, "B", "");
+    expect(sortCardsByStar(note)).toBe(false);
+    expect(note.cards.map((x) => x.question)).toEqual(["A", "B"]);
+  });
 
+  it("整理只改顺序，不改章节归属", () => {
+    const note = createNote("t");
+    const ch = createChapter(note, "第一章", []);
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    assignToChapter(note, [b.id], ch.id);
     toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["B", "A", "C"]);
-    toggleCardStar(note, b.id);
-    expect(note.cards.map((x) => x.question)).toEqual(["A", "B", "C"]);
+    expect(sortCardsByStar(note)).toBe(true);
+    expect(note.cards.map((x) => x.question)).toEqual(["B", "A"]);
+    expect(note.cards[0]!.chapterId).toBe(ch.id);
+    expect(note.cards[1]!.chapterId).toBeUndefined();
+    expect(a.id).toBeTruthy();
   });
 });
 
@@ -431,6 +369,7 @@ describe("卡片类型", () => {
     addCard(note, "q1", "无挖空");
     const c = addCard(note, "提示", "（甲）和（乙），还有（丙）", "cloze");
     toggleCardStar(note, c.id);
+    toggleCardStar(note, c.id); // 双星标
     addCard(note, "q3", "普通（洞）");
     const stats = noteStats(note);
     expect(stats.cards).toBe(3);
@@ -438,6 +377,7 @@ describe("卡片类型", () => {
     expect(stats.cloze).toBe(1);
     expect(stats.holes).toBe(3);
     expect(stats.starred).toBe(1);
+    expect(stats.doubleStarred).toBe(1);
   });
 
   it("空笔记统计全 0", () => {
@@ -447,6 +387,7 @@ describe("卡片类型", () => {
       cloze: 0,
       holes: 0,
       starred: 0,
+      doubleStarred: 0,
     });
   });
 });
@@ -472,6 +413,40 @@ describe("背诵顺序", () => {
     toggleCardStar(note, b.id);
 
     expect(studyCards(note, { starOnly: true }).map((c) => c.question)).toEqual(["B"]);
+  });
+
+  it("只看双星：只留双星标卡；只看星标包含双星标", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    addCard(note, "C", "");
+    toggleCardStar(note, a.id); // A 单星
+    toggleCardStar(note, b.id);
+    toggleCardStar(note, b.id); // B 双星
+
+    expect(studyCards(note, { doubleStarOnly: true }).map((c) => c.question)).toEqual(["B"]);
+    // 星标不改位置 → 只看星标按卡库原顺序 A、B
+    expect(studyCards(note, { starOnly: true }).map((c) => c.question)).toEqual(["A", "B"]);
+    // 双星筛选优先于星标筛选
+    expect(
+      studyCards(note, { starOnly: true, doubleStarOnly: true }).map((c) => c.question),
+    ).toEqual(["B"]);
+  });
+
+  it("只看双星可按章叠加；没有双星卡返回空数组", () => {
+    const note = createNote("t");
+    const a = addCard(note, "A", "");
+    const b = addCard(note, "B", "");
+    const ch = createChapter(note, "甲", [a.id]);
+    toggleCardStar(note, a.id);
+    toggleCardStar(note, a.id);
+    toggleCardStar(note, b.id);
+    toggleCardStar(note, b.id);
+
+    expect(
+      studyCards(note, { chapterId: ch.id, doubleStarOnly: true }).map((c) => c.question),
+    ).toEqual(["A"]);
+    expect(studyCards(createNote("空"), { doubleStarOnly: true })).toEqual([]);
   });
 
   it("没有星标卡时返回空数组", () => {
@@ -692,5 +667,57 @@ describe("cardHaystack 搜索口径", () => {
     const b = createCard("香蕉", "");
     expect(cardHaystack(a)).not.toContain("香蕉");
     expect(cardHaystack(b)).not.toContain("苹果");
+  });
+});
+
+describe("cardAnswerSnippet 答案命中片段", () => {
+  it("答案检索形态去【】、小写", () => {
+    const card = createCard("标题", "答案是【新时代】");
+    expect(cardAnswerPlain(card)).toBe("答案是新时代");
+  });
+
+  it("命中在答案里，前后原样带出", () => {
+    const card = createCard("标题", "前文 新时代 后文");
+    expect(cardAnswerSnippet(card, "新时代")).toEqual({
+      before: "前文 ",
+      hit: "新时代",
+      after: " 后文",
+    });
+  });
+
+  it("前后超出窗口就截断并加省略号", () => {
+    const card = createCard("标题", "甲".repeat(30) + "新时代" + "乙".repeat(30));
+    expect(cardAnswerSnippet(card, "新时代", 4, 5)).toEqual({
+      before: "…甲甲甲甲",
+      hit: "新时代",
+      after: "乙乙乙乙乙…",
+    });
+  });
+
+  it("只在答案里找：问题里有、答案里没有返回 null", () => {
+    const card = createCard("新时代", "没有那个词");
+    expect(cardAnswerSnippet(card, "新时代")).toBe(null);
+  });
+
+  it("空关键词返回 null；大小写与【】归一后照样命中", () => {
+    const card = createCard("", "关于【Artificial】 Intelligence");
+    expect(cardAnswerSnippet(card, "")).toBe(null);
+    expect(cardAnswerSnippet(card, normalizeQuery("Artificial"))?.hit).toBe("Artificial");
+  });
+
+  it("命中片段保留答案原文大小写，不因检索转小写", () => {
+    const card = createCard("光合作用", "The process of Photosynthesis converts light");
+    const s = cardAnswerSnippet(card, "PHOTOSYNTHESIS", 14, 14);
+    expect(s).not.toBe(null);
+    expect(s!.hit).toBe("Photosynthesis");
+    expect(s!.before).toContain("process");
+    expect(s!.after.startsWith(" converts")).toBe(true);
+  });
+
+  it("卡被就地改过，片段跟着新答案走", () => {
+    const card = createCard("标题", "旧答案");
+    expect(cardAnswerSnippet(card, "新词")).toBe(null);
+    card.answer = "新词在这里";
+    expect(cardAnswerSnippet(card, "新词")?.hit).toBe("新词");
   });
 });

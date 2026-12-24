@@ -7,20 +7,23 @@
  *   桌面：左侧学科导轨选科（main 管），这里只放当前科目的卡库；造卡台只在手机出现
  *
  * 两种卡：
- *   问答卡  正面问题 → 翻面看答案；答案里的【关键词】高亮，背诵时可一键遮成 ▢
+ *   问答卡  正面问题 → 翻面看答案；答案里的（）和〖〗默认收成 ▢ 可单点揭示，【关键词】高亮（可一键遮）
  *   挖空卡  只有一面：原文遮洞，点洞逐个揭示，点空白 / 空格 一次全揭示
- *           ——答案本来就是同一句原文，再翻一面只是把它显示第二遍
+ *           ——没标（）洞的空挖空卡背诵时按问答卡兜底，绝不把答案全文直接亮出来
  *
- * 三种标记互不干扰：（）是挖空（要背出的答案），【】是关键词（背时盯住哪个词），
- * 〖〗是隐藏段（遮罩打开时收成 ▢、点一下才揭晓的口诀 / 整句话）。
+ * 标记分工：（）是要背出的洞（背面默认遮住），【】是关键词（背时盯住哪个词），
+ * 〖〗是隐藏段：背诵时默认收成 ▢（正面问题、背面答案、背面回显的问题都一样），
+ * 点 ▢ 单独揭晓；【关键词】默认高亮，按「📌 遮住标记」才收成 ▢。
  *
  * 背诵不记进度、不排复习计划——用户明确不要「掌握度」那套。
- * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住标记 / 打乱 / 只看星标。
+ * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住标记 / 打乱 / 只看星标 / 只看双星。
  */
 
 import type { Card, CardType, Note, NoteChapter, Subject } from "../../../core/src/model/db.ts";
+import { replaceChildren } from "../util/dom.ts";
 import {
   cardHaystack,
+  cardQuestionPlain,
   cardType,
   cardsInChapter,
   chaptersOf,
@@ -30,7 +33,15 @@ import {
   studyCards,
 } from "../../../core/src/notes/notes.ts";
 import { countHoles, findHoles, toPlainText } from "../../../core/src/cloze/parse.ts";
-import { countHides, countMarks, findHides, findMarks, stripHiddenMarks } from "../../../core/src/cloze/keywords.ts";
+import {
+  buildEmptyClozeFixOps,
+  countEmptyClozes,
+  studyCardType,
+  suggestClozeText,
+  toBasicPatch,
+  type CardRepairOp,
+} from "../../../core/src/notes/repair.ts";
+import { countHides, countMarks, findHides, stripHiddenMarks } from "../../../core/src/cloze/keywords.ts";
 import {
   alertDialog,
   askText,
@@ -45,13 +56,10 @@ import { appendClozeText, appendMarkText } from "./cardMarkup.ts";
 import { KwGeometryEpoch, KwLayer, insetPx, measureThenApply, staleAreas } from "./kwHighlight.ts";
 import { ListenerBag } from "../util/listeners.ts";
 import { subjectsSig } from "./subjectsSig.ts";
+import { caretPoint, escapeHtml, keywordMarkup } from "../ui/keywordText.ts";
 
 /** 翻页里字号系数 --fit 的下限：再小就认不清字了，放不下的那部分留给卡内滚动 */
 const FEED_FIT_MIN = 0.65;
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
-}
 
 /** 多选行上的一行预览：扒掉（）【】标记、压成一行，太长留给 CSS 截断 */
 function plainPreview(text: string): string {
@@ -59,31 +67,6 @@ function plainPreview(text: string): string {
     .replace(/[【】〖〗]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/**
- * 编辑器里要显示的正文：合法【关键词】的括号藏起来，只留高亮文字。
- * 存储格式不动，仍是【】；这里只改显示。
- * 先扫【关键词】（在原文上扫，下标对得上原文），再把切出来的普通段交给 hideMarkup。
- */
-function keywordMarkup(value: string): string {
-  const marks = findMarks(value);
-  if (marks.length === 0) return hideMarkup(value);
-  let html = "";
-  let at = 0;
-  for (const mark of marks) {
-    html += hideMarkup(value.slice(at, mark.start));
-    // 括号只做隐形占位（visibility:hidden 仍占字宽），否则折行位置会和
-    // 真正带【】排版的 textarea 对不上，光标就会错位
-    html +=
-      `<span class="mm-kw-edit"><span class="mm-kw-bracket">【</span>` +
-      `${escapeHtml(mark.text)}<span class="mm-kw-bracket">】</span></span>`;
-    at = mark.end;
-  }
-  html += hideMarkup(value.slice(at));
-  // 末尾换行会被 pre-wrap 吃掉，补一个零宽字符保住最后一行的高度
-  if (value.endsWith("\n")) html += "\u200b";
-  return html;
 }
 
 /** 纯文本段里把合法〖隐藏〗包成高亮（括号隐形占位），其余按原样转义 */
@@ -101,69 +84,6 @@ function hideMarkup(text: string): string {
   }
   html += escapeHtml(text.slice(at));
   return html;
-}
-
-/** textarea 里第 index 个字符在屏幕上的位置（用同款样式量的隐藏镜像，复用同一个节点） */
-let caretMirror: HTMLDivElement | null = null;
-function caretPoint(
-  ta: HTMLTextAreaElement,
-  index: number,
-): { left: number; top: number; height: number } {
-  const cs = getComputedStyle(ta);
-  if (!caretMirror) {
-    caretMirror = document.createElement("div");
-    caretMirror.style.position = "fixed";
-    caretMirror.style.left = "0";
-    caretMirror.style.top = "0";
-    caretMirror.style.visibility = "hidden";
-    caretMirror.style.pointerEvents = "none";
-    caretMirror.style.boxSizing = "border-box";
-  }
-  const mirror = caretMirror;
-  const s = mirror.style;
-  // clientWidth 已经扣掉边框和滚动条：镜像按它排版，折行位置才和 textarea 一模一样
-  s.width = `${ta.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
-  for (const prop of [
-    "font-family",
-    "font-size",
-    "font-weight",
-    "font-style",
-    "font-variant",
-    "letter-spacing",
-    "word-spacing",
-    "text-align",
-    "text-transform",
-    "text-indent",
-    "line-height",
-    "white-space",
-    "overflow-wrap",
-    "word-break",
-    "tab-size",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "border-top-width",
-    "border-right-width",
-    "border-bottom-width",
-    "border-left-width",
-  ]) {
-    s.setProperty(prop, cs.getPropertyValue(prop));
-  }
-  mirror.replaceChildren(document.createTextNode(ta.value.slice(0, index)));
-  const marker = document.createElement("span");
-  marker.textContent = ta.value.slice(index, index + 1) || "\u200b";
-  mirror.append(marker);
-  if (!mirror.isConnected) document.body.append(mirror);
-  const box = marker.getBoundingClientRect();
-  const taBox = ta.getBoundingClientRect();
-  const height = parseFloat(cs.lineHeight) || box.height;
-  mirror.replaceChildren();
-  return {
-    left: taBox.left + box.left - ta.scrollLeft,
-    top: taBox.top + box.top - ta.scrollTop,
-    height,
-  };
 }
 
 export interface NoteViewCallbacks {
@@ -187,8 +107,6 @@ export interface NoteViewCallbacks {
     subjectId: string,
     chapterId: string,
   ) => void;
-  /** 快捷输入条回车：main 用 cardFromText 成卡；正看着某一章时 chapterId 非空，新卡直接归进去 */
-  onQuickAdd?: (text: string, chapterId?: string | null) => void;
   /** ＋问答卡 / ＋挖空卡；同上，章节视图里建的卡直接归进这一章 */
   onAddCard?: (type: CardType, chapterId?: string | null) => void;
   /**
@@ -204,6 +122,10 @@ export interface NoteViewCallbacks {
   ) => void;
   onSetCardType?: (cardId: string, type: CardType, subjectId: string) => void;
   onToggleStar?: (cardId: string, subjectId: string) => void;
+  /** 按星标数整理卡库（「一键整理」）：双星标 → 星标 → 没星，同档保持原顺序 */
+  onSortCardsByStar?: (subjectId: string) => void;
+  /** 批量修卡（空挖空卡转问答、清星标等）：main 在一次 mutateDB 里落库，只占一步撤销；返回实际改动张数 */
+  onRepairCards?: (ops: CardRepairOp[], subjectId: string) => number;
   onMoveCard?: (cardId: string, direction: -1 | 1, subjectId: string) => void;
   /** 拖拽排序落点：toIndex 是「抽出来之后」的目标下标 */
   onReorderCard?: (cardId: string, toIndex: number, subjectId: string) => void;
@@ -275,18 +197,54 @@ interface StudySession {
   ids: string[];
   index: number;
   flipped: boolean;
+  /** 挖空卡的已揭示洞（cardId:下标） */
   revealed: Set<string>;
   allRevealed: boolean;
+  /** 问答卡背面被单独点开的（）洞：键 = cardId:字段@洞在整段文本里的起始下标（跨【】分段不撞号） */
+  backHolesRevealed: Set<string>;
+  /** 问答卡背面（）是否一键全揭 */
+  backAllHoles: boolean;
   /** 问答卡背面的【关键词】是否收成 ▢ */
   kwHidden: boolean;
+  /** 隐藏段（〖〗）是否收成 ▢：背诵默认遮住，点一下放一个 */
+  hideMasked: boolean;
   /** 遮住状态下被单独点开的关键词 */
   kwRevealed: Set<string>;
   /** 遮住状态下被单独点开的隐藏段（〖〗） */
   hideRevealed: Set<string>;
   starOnly: boolean;
+  /** 只背双星标卡（比星标更重要）；与 starOnly 互斥 */
+  doubleStarOnly: boolean;
   shuffle: boolean;
   /** 背哪一章；null = 整库（开始背诵那一刻定下，中途不变） */
   chapterId: string | null;
+}
+
+/** 星标档位：0 无星、1 星标、2 双星标（比星标更重要，排最顶上） */
+function starLevel(card: { star?: 1 | 2 }): 0 | 1 | 2 {
+  return card.star ?? 0;
+}
+
+/** 点一下星标按钮后的下一档：无星 → 星标 → 双星标 → 无星 */
+function nextStarLevel(level: 0 | 1 | 2): 0 | 1 | 2 {
+  return level === 0 ? 1 : level === 1 ? 2 : 0;
+}
+
+/** 星标按钮的文案与提示（编辑行、阅读卡、背诵底栏共用同一套档位） */
+function starFace(level: 0 | 1 | 2): { text: string; title: string } {
+  if (level === 2) return { text: "★★", title: "双星标（比星标更重要）：再点一次取消星标" };
+  if (level === 1) return { text: "★", title: "星标：再点一次变双星标" };
+  return {
+    text: "☆",
+    title: "加星标（再点变双星标）；位置不变，想按星标排一起用「一键整理」",
+  };
+}
+
+/** 背诵底栏星标按钮的文字 */
+function starFootText(level: 0 | 1 | 2): string {
+  if (level === 2) return "★★ 双星标";
+  if (level === 1) return "★ 星标";
+  return "☆ 加星";
 }
 
 /** 一次进行中的卡片拖拽 */
@@ -391,7 +349,6 @@ export class NoteView {
   #disposed = false;
   #markCtx: KeywordArea | null = null;
   #cardDrag: CardDrag | null = null;
-  #quickInput: HTMLInputElement | null = null;
   // 卡库页内筛选：只在视图层存在，不进库、不进结构签名
   #libQuery = "";
   #libList: HTMLElement | null = null;
@@ -659,7 +616,7 @@ export class NoteView {
       // 跨断点：翻页容器 / 长列表谁上场归 .feeding 说了算。
       // 只有「卡库真的画在屏上」才算：造卡台在手机上也会在后台重画卡库，
       // 那时候整屏给的是造卡台，不能把底栏收掉
-      this.pane.classList.toggle("feeding", e.matches && !this.#home && this.#libList !== null);
+      this.#setModeClass("feeding", e.matches && !this.#home && this.#libList !== null);
       if (e.matches) return;
       for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
         this.#kwAreas.get(ta)?.sync();
@@ -696,6 +653,15 @@ export class NoteView {
   }
 
   // ─────────────────────────── 公开 API ───────────────────────────
+
+  /**
+   * 同步模式类到面板与 document.body（body 上那份替代 Chrome 105+ 的 :has() 选择器，
+   * 供 main.css 收手机底栏用；两个类名只允许由这里写，避免两处状态分叉）
+   */
+  #setModeClass(name: "feeding" | "studying", on: boolean): void {
+    this.pane.classList.toggle(name, on);
+    document.body.classList.toggle("mm-note-" + name, on);
+  }
 
   /**
    * 拆掉常驻监听与观察器（视图不再用的时候叫一次）
@@ -741,6 +707,7 @@ export class NoteView {
     // 拖到一半拆掉：手柄状态也得清，否则下次进来还攥着上一张卡
     this.#abortDrag();
     this.#markCtx = null;
+    document.body.classList.remove("mm-note-feeding", "mm-note-studying");
   }
 
   /** 主应用每次数据变化都会调这个 */
@@ -953,6 +920,7 @@ export class NoteView {
     if (s.cloze > 0) bits.push(`${s.cloze} 挖空`);
     if (s.holes > 0) bits.push(`${s.holes} 处挖空`);
     if (s.starred > 0) bits.push(`${s.starred} 星标`);
+    if (s.doubleStarred > 0) bits.push(`${s.doubleStarred} 双星`);
     const chapters = chaptersOf(note).length;
     if (chapters > 0) bits.push(`${chapters} 章`);
     return bits.join(" · ");
@@ -966,6 +934,7 @@ export class NoteView {
     const bits = [`${s.cards} 张`];
     if (s.cloze > 0) bits.push(`${s.cloze} 挖空`);
     if (s.starred > 0) bits.push(`★${s.starred}`);
+    if (s.doubleStarred > 0) bits.push(`★★${s.doubleStarred}`);
     return bits.join(" · ");
   }
 
@@ -1279,8 +1248,25 @@ export class NoteView {
         if (!t.isConnected) continue;
         t.style.height = "auto";
         t.style.height = `${t.scrollHeight}px`;
+        // 自适应高度：编辑卡的文字变长后，卡片行自己撑开，页面该滚就滚
+        if (t.classList.contains("mm-grow-ta")) this.#growCardTextarea(t);
       }
     });
+  }
+
+  /** 翻页里处于编辑态的那张（以及桌面长列表里所有编辑行）的 textarea 补量一次高度 */
+  #growEditingCards(): void {
+    const targets = this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-grow-ta");
+    for (const ta of targets) this.#scheduleGrow(ta);
+  }
+
+  /** 编辑卡 textarea 随内容长高后：让高亮镜像层的几何缓存作废，下一帧重量一次 */
+  #growCardTextarea(ta: HTMLTextAreaElement): void {
+    if (isPhone()) return;
+    const area = this.#kwAreas.get(ta);
+    if (!area) return;
+    area.geoStamp = -1;
+    this.#queueKeywordGeometry(area);
   }
 
   #readDeckFields(): { question: string; answer: string } {
@@ -1624,7 +1610,6 @@ export class NoteView {
     this.#content.innerHTML = "";
     this.#titleEl = null;
     this.#metaEl = null;
-    this.#quickInput = null;
     // 列表容器要被换成新的了：旧引用一律作废，防抖里那条待渲染的定时器也不能再动它
     if (this.#libTimer !== null) clearTimeout(this.#libTimer);
     this.#libTimer = null;
@@ -1652,10 +1637,10 @@ export class NoteView {
     const subject = this.#currentSubject();
     const book = this.#notebook();
     // 手机上背诵时收起造卡台，把整屏留给卡片
-    this.pane.classList.toggle("studying", Boolean(this.#study && book));
+    this.#setModeClass("studying", Boolean(this.#study && book));
     // 翻页只在手机上接管，而且得等卡库真的画出来（见 #renderEditor）：
     // 背诵 / 没有科目 / 没有卡库这三条路都没有翻页容器，挂着 .feeding 会误收底栏
-    this.pane.classList.toggle("feeding", false);
+    this.#setModeClass("feeding", false);
     this.pane.classList.toggle("searching", false);
     this.#feedSearchOpen = false;
 
@@ -1751,7 +1736,7 @@ export class NoteView {
 
     row.append(b4, b1, b2, b3);
     empty.append(text, row);
-    this.#content.append(head, empty, this.#quickAddBar());
+    this.#content.append(head, empty);
   }
 
   /**
@@ -1769,7 +1754,11 @@ export class NoteView {
       if (prev && prev.question === card.question && prev.answer === card.answer) continue;
       if (!rows) {
         rows = new Map<string, HTMLElement>();
-        for (const row of this.#content.querySelectorAll<HTMLElement>(".mm-note-card")) {
+        // 只查桌面编辑列表的直接子行：手机翻页的 .mm-feed-reader 也带 .mm-note-card 和同一 cardId，
+        // 混查会让它把桌面输入行覆盖掉，结果改了库里、桌面框里的字却没写回
+        const scope = this.#libList ?? this.#content;
+        for (const row of scope.querySelectorAll<HTMLElement>(".mm-note-card")) {
+          if (row.classList.contains("mm-feed-reader")) continue;
           if (row.dataset.cardId) rows.set(row.dataset.cardId, row);
         }
       }
@@ -1963,7 +1952,19 @@ export class NoteView {
     pickBtn.setAttribute("aria-label", pickBtn.title);
     pickBtn.addEventListener("click", () => this.#enterSelection());
 
-    feedTools.append(searchBtn, pickBtn);
+    const sortTool = document.createElement("button");
+    sortTool.type = "button";
+    sortTool.className = "mm-card-icon-btn mm-feed-tool mm-sort-star-btn";
+    sortTool.textContent = "⇅";
+    sortTool.title = "按星标数整理：双星标 → 星标 → 没星，同档保持原顺序";
+    sortTool.setAttribute("aria-label", sortTool.title);
+    sortTool.disabled = !book || !book.cards.some((c) => c.star);
+    sortTool.addEventListener("click", () => {
+      this.flush();
+      this.#cb.onSortCardsByStar?.(this.#owningSid());
+    });
+
+    feedTools.append(searchBtn, sortTool, pickBtn);
     actions.prepend(feedTools);
     head.append(heading, actions);
     return head;
@@ -2063,11 +2064,32 @@ export class NoteView {
     addCloze.textContent = "＋ 挖空卡";
     addCloze.addEventListener("click", () => this.#addCard("cloze"));
 
+    const sortBtn = document.createElement("button");
+    sortBtn.type = "button";
+    sortBtn.className = "mm-btn mm-sort-star-btn";
+    sortBtn.textContent = "⇅ 一键整理";
+    sortBtn.title = "按星标数整理：双星标 → 星标 → 没星，同档保持原顺序";
+    sortBtn.disabled = !book.cards.some((c) => c.star);
+    sortBtn.addEventListener("click", () => {
+      this.flush();
+      this.#cb.onSortCardsByStar?.(this.#owningSid());
+    });
+
+    const repairBtn = document.createElement("button");
+    repairBtn.type = "button";
+    repairBtn.className = "mm-btn mm-repair-empty-btn";
+    const emptyNow = countEmptyClozes(book);
+    repairBtn.textContent = emptyNow > 0 ? `修复空挖空 (${emptyNow})` : "修复空挖空";
+    repairBtn.style.display = emptyNow > 0 ? "" : "none";
+    repairBtn.title = "把标了挖空但没写（）的卡一次性转成问答卡，背的时候先想后看";
+    repairBtn.addEventListener("click", () => void this.#openEmptyClozeRepairDialog());
+
     const hint = document.createElement("span");
     hint.className = "mm-note-toolbar-hint";
-    hint.textContent = "挖空：（关键词）选中 → 点「挖空选中」　关键词：选中 → 点「标记」";
+    hint.textContent = "遮洞（关键词）背面自动遮 · 关键词【】 · 隐藏〖〗";
 
-    toolbar.append(addBasic, addCloze, hint);
+    toolbar.append(addBasic, addCloze, sortBtn, repairBtn, hint);
+    this.#syncSortTools();
 
     const list = document.createElement("div");
     list.className = "mm-note-card-list";
@@ -2076,7 +2098,6 @@ export class NoteView {
     // 手机端卡库：一屏一张的翻页容器（桌面不放；由 CSS 决定显隐）
     const feed = this.#feedShell();
 
-    // 快捷输入条：桌面端常驻（手机端 CSS 收起/换入口），回车成卡
     this.#content.append(
       head,
       toolbar,
@@ -2084,14 +2105,15 @@ export class NoteView {
       this.#chapterBar(book),
       list,
       feed,
-      this.#quickAddBar(),
     );
     // 翻页只在手机上接管：桌面（>760px）CSS 把 .mm-lib-feed 藏掉，列表照常。
     // 造卡台在手机上也会在后台画这份卡库，但整屏给的是造卡台，不能算翻页
     const feeding = isPhone() && !this.#home;
-    this.pane.classList.toggle("feeding", feeding);
+    this.#setModeClass("feeding", feeding);
     this.pane.classList.toggle("searching", feeding && (this.#feedSearchOpen || this.#libQuery !== ""));
     this.#renderList(book);
+    // 编辑卡 textarea 插进文档后才量得到高度：补一次自适应高度
+    this.#growEditingCards();
     // 卡片刚插进文档才有布局；补一次让位同步，显示层才能让出滚动条的宽度
     this.#syncKeywordGeometry();
   }
@@ -2154,6 +2176,7 @@ export class NoteView {
   #chapterBar(book: Note): HTMLElement {
     const bar = document.createElement("div");
     bar.className = "mm-chapter-bar" + (this.#selecting ? " picking" : "");
+    this.pane.classList.toggle("chapter-picking", this.#selecting);
     if (this.#selecting) {
       this.#fillPickBar(bar, book);
       return bar;
@@ -2573,12 +2596,22 @@ export class NoteView {
   /** 当前屏上应该出现的卡（章节筛选 + 页内搜索），带库里的真下标 */
   #shownEntries(book: Note): Array<{ card: Card; index: number }> {
     const chapter = this.#activeChapter(book);
-    return book.cards
+    const entries = book.cards
       .map((card, index) => ({ card, index }))
       .filter(
         (entry) =>
           (!chapter || entry.card.chapterId === chapter.id) && this.#matchesQuery(entry.card),
       );
+    // 搜词时：题干里有的排前面，只在答案里提到的排后面（同选卡弹层的口径）
+    if (this.#libQuery) {
+      const q = this.#libQuery;
+      entries.sort(
+        (a, b) =>
+          Number(cardQuestionPlain(b.card).includes(q)) -
+          Number(cardQuestionPlain(a.card).includes(q)),
+      );
+    }
+    return entries;
   }
 
   /** 只换列表容器里的行：搜索行不动，敲到一半的字和光标才不会被吞掉 */
@@ -2656,7 +2689,7 @@ export class NoteView {
         }
       }
       empty.append(text, actions);
-      list.replaceChildren(empty);
+      replaceChildren(list, empty);
       // 筛空了：手机翻页容器也得清掉，别留着上一轮的那些页
       this.#renderFeed([]);
       return;
@@ -2676,7 +2709,7 @@ export class NoteView {
     const nextRows: HTMLElement[] = [];
     for (const entry of shown) {
       const sig = `${entry.card.question}\u0001${entry.card.answer}\u0001${entry.card.type}\u0001${
-        entry.card.star ? 1 : 0
+        entry.card.star ?? 0
       }\u0001${entry.index}\u0001${total}\u0001${this.#selecting ? 1 : 0}\u0001${visiblePos.get(
         entry.card.id,
       )}`;
@@ -2785,6 +2818,8 @@ export class NoteView {
       page.dataset.cardId = entry.card.id;
       // 多选（勾卡归章）时还是那一排勾选行；平时默认只读，点「编辑」才换回编辑行
       const editing = this.#selecting || this.#feedEditing.has(entry.card.id);
+      // 编辑行随内容长高：这一页不受「一屏高」约束，整页滚（只读阅读卡仍是一屏一张）
+      if (editing) page.classList.add("editing");
       const row = editing
         ? this.#renderCardRow(entry.card, entry.index, total, ids)
         : this.#renderFeedReader(entry.card, entry.index);
@@ -2793,11 +2828,10 @@ export class NoteView {
         const del = head?.querySelector(".mm-card-icon-btn.danger") ?? null;
         head?.insertBefore(this.#feedDoneButton(entry.card), del);
       }
-      row.classList.add("mm-note-card-feed");
       page.append(row);
       pages.push(page);
     }
-    scroller.replaceChildren(...pages);
+    replaceChildren(scroller, ...pages);
     this.#syncFeedCount();
     this.#feedHintEl?.classList.toggle("gone", this.#feedHintDone || this.#feedIndex > 0);
     this.#scheduleFeedFit();
@@ -2808,6 +2842,8 @@ export class NoteView {
       const page = scroller.children[this.#feedIndex] as HTMLElement | undefined;
       if (page) scroller.scrollTop = page.offsetTop;
     });
+    // 编辑态的行是「随内容长高」的，插入文档后先把高度量一遍
+    this.#growEditingCards();
   }
 
   #syncFeedCount(): void {
@@ -2921,6 +2957,7 @@ export class NoteView {
     editBtn.addEventListener("click", () => {
       this.#feedEditing.add(card.id);
       this.#refreshFeed();
+      this.#growEditingCards();
     });
 
     head.append(num, badge, spacer, this.#starButton(card), editBtn);
@@ -2934,7 +2971,7 @@ export class NoteView {
       const q = document.createElement("div");
       q.className = "mm-feed-q";
       if (card.question.trim()) {
-        this.#appendMarks(q, card, "question", { mask: false, holes: false });
+        this.#appendMarks(q, card, "question", { maskKw: false, maskHide: false, holes: false });
       } else {
         q.textContent = "（这张卡还没有写问题）";
         q.classList.add("mm-feed-empty");
@@ -2942,7 +2979,7 @@ export class NoteView {
       const a = document.createElement("div");
       a.className = "mm-feed-a";
       if (card.answer.trim()) {
-        this.#appendMarks(a, card, "answer", { mask: false, holes: true });
+        this.#appendMarks(a, card, "answer", { maskKw: false, maskHide: false, holes: true });
       } else {
         a.textContent = "（这张卡还没有写答案）";
         a.classList.add("mm-feed-empty");
@@ -3018,58 +3055,6 @@ export class NoteView {
     btn.addEventListener("click", () => this.#addCard(type));
     return btn;
   }
-
-  #quickAddBar(): HTMLElement {
-    const quick = document.createElement("div");
-    quick.className = "mm-quick-add";
-    const input = document.createElement("input");
-    input.type = "text";
-    input.className = "mm-quick-input";
-    input.placeholder = "随手记一句，回车成卡";
-    input.title = "含（）自动成挖空卡；问句自动成问答卡（首行当问题）";
-    const submit = (): void => {
-      const value = input.value.trim();
-      if (!value) return;
-      // 重绘会换掉正在编辑的行，先把手头没落盘的字冲掉，别丢 220ms 窗口里的输入
-      this.flush();
-      // 新卡归哪章：正筛着某一章 → 这一章；「全部」→ 当前选中的造卡章；
-      // 都没有 → 不落未分章（main 那边也会兜底拒绝）
-      const chapterId = this.#libChapter ?? this.#deckChapterId();
-      if (!chapterId) {
-        void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再记卡。", "还没有选章节");
-        return;
-      }
-      input.value = "";
-      if (this.#libQuery) {
-        this.#libQuery = "";
-        if (this.#libInput) this.#libInput.value = "";
-      }
-      this.#selecting = false;
-      this.#selected.clear();
-      this.#cb.onQuickAdd?.(value, chapterId);
-      // 重绘会换掉这一条、滚动也会归零：滚到底露出刚记的卡，焦点送回新输入框方便连续记
-      setTimeout(() => {
-        this.#content.scrollTop = this.#content.scrollHeight;
-        this.#quickInput?.focus();
-      }, 0);
-    };
-    input.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" || e.isComposing) return;
-      e.preventDefault();
-      submit();
-    });
-    const send = document.createElement("button");
-    send.type = "button";
-    send.className = "mm-btn primary mm-btn-sm";
-    send.textContent = "记下";
-    // 别让按钮抢走焦点：手机上一失焦软键盘就收起，连续记会很难受
-    send.addEventListener("mousedown", (e) => e.preventDefault());
-    send.addEventListener("click", submit);
-    quick.append(input, send);
-    this.#quickInput = input;
-    return quick;
-  }
-
   #addCard(type: CardType): void {
     this.flush();
     // 新卡是空的，多半不在这几条命中里：与其把光标塞进别人的卡里，不如先把筛掉的那层掀开
@@ -3095,30 +3080,148 @@ export class NoteView {
     }, 0);
   }
 
-  /** 加星 / 取消星标：挪的是卡的位置，列表会整块重画（编辑行和翻页里的阅读卡共用） */
+  /** 点一下翻档：无星 → 星标 → 双星标 → 无星（不改位置；「一键整理」才按星标数排） */
   #starButton(card: Card): HTMLButtonElement {
     const starBtn = document.createElement("button");
     starBtn.type = "button";
-    starBtn.className = "mm-card-icon-btn" + (card.star ? " star" : "");
-    starBtn.textContent = card.star ? "★" : "☆";
-    starBtn.title = card.star
-      ? "取消星标：卡回到加星前的位置"
-      : "加星：卡往上挪到上一张星号卡下面（可只看星标背诵）";
+    let level = starLevel(card);
+    const paint = (next: 0 | 1 | 2): void => {
+      const face = starFace(next);
+      starBtn.className =
+        "mm-card-icon-btn" + (next ? " star" : "") + (next === 2 ? " double" : "");
+      starBtn.textContent = face.text;
+      starBtn.title = face.title;
+    };
+    paint(level);
     starBtn.addEventListener("click", () => {
-      // 加星/取消都要挪位置 → 整块列表会重画，先把别处没落盘的字冲进库，别被重建吞掉
+      // 先把别处没落盘的字冲进库，别被重绘吞掉
       this.flush();
-      // 顺序变了 → signature 变了，列表整个重画，按钮长什么样由新 DOM 说了算；
-      // 这里先自己翻一面，手感不等重画
-      const on = !starBtn.classList.contains("star");
-      starBtn.classList.toggle("star", on);
-      starBtn.textContent = on ? "★" : "☆";
-      starBtn.title = on
-        ? "取消星标：卡回到加星前的位置"
-        : "加星：卡往上挪到上一张星号卡下面（可只看星标背诵）";
+      // 星标不进结构签名（列表不重建），按钮先自己翻到下一档，手感不等数据回来
+      level = nextStarLevel(level);
+      paint(level);
       this.#cb.onToggleStar?.(card.id, this.#owningSid());
-      // 视角不动：挪的是卡，不是用户正在看的那一屏
+      // 位置不动：卡的顺序是用户自己排的，想按星标排一起用「一键整理」
+      // 星标变了但列表没重建 →「一键整理」的可点状态得自己同步
+      this.#syncSortTools();
     });
     return starBtn;
+  }
+
+  /** 「一键整理 / 修复空挖空卡」：库里有对应目标才可点（星标不进结构签名，列表不重画，得手动同步） */
+  #syncSortTools(): void {
+    const note = this.#notebook();
+    const hasStar = !!note && note.cards.some((c) => c.star);
+    for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-sort-star-btn")) {
+      el.disabled = !hasStar;
+    }
+    const emptyCount = note ? countEmptyClozes(note) : 0;
+    for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-repair-empty-btn")) {
+      el.textContent = emptyCount > 0 ? `修复空挖空 (${emptyCount})` : "修复空挖空";
+      el.style.display = emptyCount > 0 ? "" : "none";
+    }
+  }
+
+  /** 单卡「分点辅助挖空」：生成建议稿放进可编辑预览框，用户改完括号点确认才写回 */
+  async #openClozeSuggestDialog(cardId: string, currentAnswer: string): Promise<void> {
+    const suggestion = suggestClozeText(currentAnswer);
+    const box = document.createElement("div");
+    const tip = document.createElement("p");
+    tip.style.margin = "0 0 8px";
+    tip.style.lineHeight = "1.6";
+    tip.textContent =
+      suggestion.added > 0
+        ? `已按分点结构建议加 ${suggestion.added} 处（）。（）里的字背诵时遮住，可直接增删括号调整后再确认。`
+        : "没自动找到合适的分点词。你可以在下面原文里直接用中文括号（答案）包上要遮的词，再点确认。";
+    const ta = document.createElement("textarea");
+    ta.className = "mm-field-input";
+    ta.rows = 10;
+    ta.value = suggestion.text;
+    ta.style.width = "100%";
+    ta.style.boxSizing = "border-box";
+    ta.style.fontFamily = "inherit";
+    ta.setAttribute("aria-label", "辅助挖空预览（可直接修改括号位置）");
+    box.append(tip, ta);
+
+    const ok = await panelDialog({
+      title: "分点辅助挖空预览",
+      body: box,
+      okText: "确认用这份挖空",
+      cancelText: "取消",
+      focus: "ok",
+    });
+    if (!ok) return;
+    const nextAnswer = ta.value;
+    if (nextAnswer === currentAnswer) return;
+    this.#cb.onRepairCards?.([{ cardId, answer: nextAnswer }], this.#owningSid());
+  }
+
+  /** 批量修复当前卡库（或正看着的一章）里的 0 挖空挖空卡，可选顺带清星；一次落库只占一步撤销 */
+  async #openEmptyClozeRepairDialog(): Promise<void> {
+    const note = this.#notebook();
+    if (!note) return;
+    const chapterId = this.#libChapter;
+    const chapterName = chapterId
+      ? chaptersOf(note).find((ch) => ch.id === chapterId)?.name ?? null
+      : null;
+    const emptyInScope = countEmptyClozes(note, chapterId);
+    if (emptyInScope === 0) {
+      await alertDialog(
+        chapterName
+          ? `「${chapterName}」里没有需要修复的空挖空卡。`
+          : "当前卡库里没有需要修复的空挖空卡（挖空卡都有（）洞）。",
+        "不用修",
+      );
+      return;
+    }
+
+    let starredInScope = 0;
+    let totalInScope = 0;
+    for (const c of note.cards) {
+      if (chapterId && c.chapterId !== chapterId) continue;
+      totalInScope++;
+      if (c.star) starredInScope++;
+    }
+
+    const box = document.createElement("div");
+    const scopeText = chapterName ? `本章「${chapterName}」` : "当前卡库全部范围";
+    const p1 = document.createElement("p");
+    p1.style.margin = "0 0 10px";
+    p1.style.lineHeight = "1.6";
+    p1.textContent = `${scopeText}里有 ${emptyInScope} 张标了「挖空卡」、但正文没有（）挖空的卡。现在会把它们全部转为「问答卡」：正面保留你的问题，答案原文一字不动，翻面才显示答案。`;
+    const p2 = document.createElement("p");
+    p2.style.margin = "0 0 12px";
+    p2.style.lineHeight = "1.6";
+    p2.textContent = "确认后整批只占一步撤销（电脑 Ctrl+Z / 撤销按钮可一次退回）。想保留挖空形式的单卡，也可以不批量转，回卡库逐张点「分点辅助挖空」。";
+
+    const starLabel = document.createElement("label");
+    starLabel.style.display = "flex";
+    starLabel.style.alignItems = "flex-start";
+    starLabel.style.gap = "8px";
+    starLabel.style.cursor = "pointer";
+    starLabel.style.lineHeight = "1.5";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    // 星标占比超过七成时默认建议清空重标（全标星等于没筛），其余情况默认不动星标
+    cb.checked = starredInScope > 0 && starredInScope / Math.max(1, totalInScope) >= 0.7;
+    const starText = document.createElement("span");
+    starText.textContent = `同时清空${scopeText}的星标（现有 ${starredInScope} / ${totalInScope} 张带星；全标星筛不出重点，清空后可按 2027 大纲应用层考点重新分层）`;
+    starLabel.append(cb, starText);
+    box.append(p1, p2, starLabel);
+
+    const ok = await panelDialog({
+      title: `修复 ${emptyInScope} 张空挖空卡`,
+      body: box,
+      okText: "确认批量修复",
+      cancelText: "取消",
+      focus: "ok",
+    });
+    if (!ok) return;
+    this.flush();
+    const freshNote = this.#notebook() ?? note;
+    const ops = buildEmptyClozeFixOps(freshNote, chapterId, cb.checked);
+    const changed = this.#cb.onRepairCards?.(ops, this.#owningSid()) ?? 0;
+    this.#syncSortTools();
+    await alertDialog(`已修复 ${changed} 张卡（空挖空卡已转为问答卡）。`, "修复完成");
   }
 
   #renderCardRow(card: Card, index: number, total: number, visibleIds?: string[]): HTMLElement {
@@ -3291,8 +3394,12 @@ export class NoteView {
       refreshCount = (): void => {
         const n = countMarks(qTa.value) + countMarks(aTa.value);
         const h = countHides(qTa.value) + countHides(aTa.value);
-        kwCount.textContent =
-          h > 0 ? `${n} 处关键词 · ${h} 处隐藏` : n > 0 ? `${n} 处关键词` : "还没标关键词";
+        const p = countHoles(aTa.value);
+        const parts: string[] = [];
+        if (n > 0) parts.push(`${n} 处关键词`);
+        if (h > 0) parts.push(`${h} 处隐藏`);
+        if (p > 0) parts.push(`${p} 处（）背面遮洞`);
+        kwCount.textContent = parts.length > 0 ? parts.join(" · ") : "未标标记（可手打（洞）或〖隐藏〗）";
       };
 
       const insertMark = (kind: "kw" | "hide"): void => {
@@ -3329,11 +3436,14 @@ export class NoteView {
 
       tools.append(markKind, kwCount);
       fields.append(tools);
+      qTa.addEventListener("input", refreshCount);
+      aTa.addEventListener("input", refreshCount);
       refreshCount();
     } else {
+      const qInput = this.#textInput(card, "question", "这张卡在问什么？不填也行");
       fields.append(
         this.#fieldLabel("提示（可空）"),
-        this.#textInput(card, "question", "这张卡在问什么？不填也行"),
+        qInput,
         this.#fieldLabel("挖空原文"),
         this.#textArea(
           card,
@@ -3351,12 +3461,25 @@ export class NoteView {
       wrapBtn.textContent = "挖空选中";
       wrapBtn.title = "选中文字后点这里包上（）；不选则插入空白挖空";
 
+      const suggestBtn = document.createElement("button");
+      suggestBtn.className = "mm-btn mm-btn-sm";
+      suggestBtn.textContent = "分点辅助挖空";
+      suggestBtn.title = "按①②/标签：内容等结构建议挖空，弹出预览改完括号再确认";
+
+      const toBasicBtn = document.createElement("button");
+      toBasicBtn.type = "button";
+      toBasicBtn.className = "mm-btn mm-btn-sm";
+      toBasicBtn.textContent = "转为问答卡";
+      toBasicBtn.title = "正面看问题、翻面看答案（没洞的挖空卡建议这样背，原文不动）";
+
       const countEl = document.createElement("span");
       countEl.className = "mm-cloze-count";
 
       const answerTa = fields.querySelector<HTMLTextAreaElement>("textarea")!;
       const refreshCount = (): void => {
-        countEl.textContent = `${countHoles(answerTa.value)} 处挖空`;
+        const n = countHoles(answerTa.value);
+        countEl.textContent = n > 0 ? `${n} 处挖空` : "0 处挖空（背诵将按问答卡遮住答案）";
+        toBasicBtn.style.display = n === 0 ? "" : "none";
       };
 
       // 用 mousedown 阻止默认，别让按钮抢走 textarea 的选区
@@ -3374,7 +3497,22 @@ export class NoteView {
         this.#queueUpdate(card.id, { answer: answerTa.value });
       });
 
-      tools.append(wrapBtn, countEl);
+      suggestBtn.addEventListener("click", () => {
+        this.#dropPending(card.id);
+        void this.#openClozeSuggestDialog(card.id, answerTa.value);
+      });
+
+      toBasicBtn.addEventListener("click", () => {
+        this.#dropPending(card.id);
+        const patch = toBasicPatch({ question: qInput.value, answer: answerTa.value });
+        this.#cb.onRepairCards?.(
+          [{ cardId: card.id, type: patch.type, question: patch.question, answer: patch.answer }],
+          this.#owningSid(),
+        );
+      });
+
+      answerTa.addEventListener("input", refreshCount);
+      tools.append(wrapBtn, suggestBtn, toBasicBtn, countEl);
       fields.append(tools);
       refreshCount();
     }
@@ -3649,7 +3787,7 @@ export class NoteView {
 
   #textArea(card: Card, field: "question" | "answer", rows: number, placeholder: string): HTMLTextAreaElement {
     const ta = document.createElement("textarea");
-    ta.className = `mm-field-input ${field}`;
+    ta.className = `mm-field-input ${field} mm-grow-ta`;
     ta.dataset.field = field;
     ta.rows = rows;
     ta.value = card[field];
@@ -3660,6 +3798,8 @@ export class NoteView {
         const countEl = ta.closest(".mm-note-card")?.querySelector(".mm-cloze-count");
         if (countEl) countEl.textContent = `${countHoles(ta.value)} 处挖空`;
       }
+      // 挖空原文同样自适应高度（手机端一屏放不下时整页滚）
+      if (ta.classList.contains("mm-grow-ta")) this.#scheduleGrow(ta);
     });
     return ta;
   }
@@ -3697,7 +3837,7 @@ export class NoteView {
     display.setAttribute("aria-hidden", "true");
 
     const ta = document.createElement("textarea");
-    ta.className = `mm-field-input ${field} mm-kw-input`;
+    ta.className = `mm-field-input ${field} mm-kw-input mm-grow-ta`;
     ta.dataset.field = field;
     ta.rows = rows;
     ta.value = card[field];
@@ -3743,7 +3883,7 @@ export class NoteView {
         display.scrollLeft = ta.scrollLeft;
         return;
       }
-      const next = layer.htmlToWrite(keywordMarkup(ta.value));
+      const next = layer.htmlToWrite(keywordMarkup(ta.value, hideMarkup));
       if (next !== null) display.innerHTML = next;
       display.scrollTop = ta.scrollTop;
       display.scrollLeft = ta.scrollLeft;
@@ -3773,6 +3913,8 @@ export class NoteView {
       sync();
       refresh();
       this.#hideMarkFloat();
+      // 编辑卡随内容自适应高度：长卡一屏放不下时整页滚，不再只在框里滚
+      if (ta.classList.contains("mm-grow-ta")) this.#scheduleGrow(ta);
     });
     ta.addEventListener("scroll", () => {
       display.scrollTop = ta.scrollTop;
@@ -4000,10 +4142,14 @@ export class NoteView {
       flipped: false,
       revealed: new Set(),
       allRevealed: false,
+      backHolesRevealed: new Set(),
+      backAllHoles: false,
       kwHidden: false,
+      hideMasked: true,
       kwRevealed: new Set(),
       hideRevealed: new Set(),
       starOnly: false,
+      doubleStarOnly: false,
       shuffle: false,
       chapterId,
     };
@@ -4070,14 +4216,23 @@ export class NoteView {
     shuffleBtn.textContent = "打乱";
     shuffleBtn.title = "重新洗牌";
     shuffleBtn.addEventListener("click", () =>
-      void this.#rebuildStudy(note, s.starOnly, !s.shuffle),
+      void this.#rebuildStudy(note, s.starOnly, !s.shuffle, s.doubleStarOnly),
     );
 
     const starOnlyBtn = document.createElement("button");
     starOnlyBtn.className = "mm-btn mm-btn-sm" + (s.starOnly ? " on" : "");
     starOnlyBtn.textContent = "只看星标";
+    starOnlyBtn.title = "只背加了星（含双星标）的卡";
     starOnlyBtn.addEventListener("click", () =>
-      void this.#rebuildStudy(note, !s.starOnly, s.shuffle),
+      void this.#rebuildStudy(note, !s.starOnly, s.shuffle, false),
+    );
+
+    const doubleStarBtn = document.createElement("button");
+    doubleStarBtn.className = "mm-btn mm-btn-sm" + (s.doubleStarOnly ? " on" : "");
+    doubleStarBtn.textContent = "只看双星";
+    doubleStarBtn.title = "只背双星标的卡（比星标更重要）";
+    doubleStarBtn.addEventListener("click", () =>
+      void this.#rebuildStudy(note, false, s.shuffle, !s.doubleStarOnly),
     );
 
     const restartBtn = document.createElement("button");
@@ -4094,7 +4249,7 @@ export class NoteView {
     progress.className = "mm-study-progress";
     progress.textContent = `${s.index + 1} / ${cards.length}`;
 
-    filters.append(shuffleBtn, starOnlyBtn, restartBtn);
+    filters.append(shuffleBtn, starOnlyBtn, doubleStarBtn, restartBtn);
     bar.append(exitBtn, title, filters, progress);
 
     // 舞台
@@ -4124,30 +4279,42 @@ export class NoteView {
     foot.className = "mm-study-foot";
 
     const starBtn = document.createElement("button");
-    starBtn.className = "mm-btn mm-btn-sm" + (card.star ? " on" : "");
-    starBtn.textContent = card.star ? "★ 已加星" : "☆ 加星";
+    starBtn.type = "button";
+    starBtn.className = "mm-btn mm-btn-sm";
+    let footStar = starLevel(card);
+    const paintFootStar = (level: 0 | 1 | 2): void => {
+      starBtn.classList.toggle("on", level > 0);
+      starBtn.textContent = starFootText(level);
+    };
+    paintFootStar(footStar);
     starBtn.addEventListener("click", () => {
+      footStar = nextStarLevel(footStar);
+      paintFootStar(footStar);
       this.#cb.onToggleStar?.(card.id, this.#owningSid());
-      starBtn.classList.toggle("on");
-      const on = starBtn.classList.contains("on");
-      starBtn.textContent = on ? "★ 已加星" : "☆ 加星";
       // 主应用同步后数据会更新，按钮文字以数据为准
       setTimeout(() => {
         const latest = this.#notebook()?.cards.find((c) => c.id === card.id);
         if (!latest) return;
-        starBtn.classList.toggle("on", Boolean(latest.star));
-        starBtn.textContent = latest.star ? "★ 已加星" : "☆ 加星";
+        footStar = starLevel(latest);
+        paintFootStar(footStar);
       }, 0);
     });
 
-    const type = cardType(card);
+    const type = studyCardType(card);
     const holes = countHoles(card.answer);
     const eyeBtn = document.createElement("button");
     eyeBtn.className = "mm-btn mm-btn-sm";
     eyeBtn.dataset.role = "eye";
-    eyeBtn.textContent = s.allRevealed ? "👁 收起" : "👁 全部揭示";
-    eyeBtn.style.display = type === "cloze" && holes > 0 ? "" : "none";
-    eyeBtn.addEventListener("click", () => this.#toggleRevealAll());
+    eyeBtn.textContent =
+      type === "cloze"
+        ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
+        : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
+    eyeBtn.style.display =
+      type === "cloze" ? (holes > 0 ? "" : "none") : s.flipped && holes > 0 ? "" : "none";
+    eyeBtn.addEventListener("click", () => {
+      if (studyCardType(card) === "cloze") this.#toggleRevealAll();
+      else this.#toggleBackHolesAll();
+    });
 
     const flipBtn = document.createElement("button");
     flipBtn.className = "mm-btn mm-btn-sm primary";
@@ -4171,18 +4338,20 @@ export class NoteView {
     hint.textContent =
       type === "cloze"
         ? "点 ▢ 逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
-        : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
+        : holes > 0
+          ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
+          : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
 
     foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
 
     wrap.append(bar, stage, foot);
-    this.#content.replaceChildren(wrap);
+    replaceChildren(this.#content, wrap);
     this.#content.scrollTop = 0;
   }
 
   #renderStudyCard(card: Card): HTMLElement {
     const s = this.#study!;
-    const type = cardType(card);
+    const type = studyCardType(card);
 
     const holder = document.createElement("div");
     holder.className = "mm-study-card";
@@ -4200,9 +4369,7 @@ export class NoteView {
 
       const faceHint = document.createElement("div");
       faceHint.className = "mm-study-face-hint";
-      faceHint.textContent = countHoles(card.answer) > 0
-        ? "点 ▢ 只揭示那一处 · 点空白处全部揭示"
-        : "这张卡还没有挖空";
+      faceHint.textContent = "点 ▢ 只揭示那一处 · 点空白处全部揭示";
 
       face.append(body, faceHint);
       face.addEventListener("click", (e) => {
@@ -4265,7 +4432,7 @@ export class NoteView {
 
   #fillFrontBody(body: HTMLElement, card: Card, type: CardType): void {
     const s = this.#study;
-    body.replaceChildren();
+    replaceChildren(body);
 
     const badge = document.createElement("span");
     badge.className = "mm-type-badge " + type;
@@ -4276,9 +4443,12 @@ export class NoteView {
       const q = document.createElement("div");
       q.className = "mm-study-question";
       if (card.question.trim()) {
-        // 正面同样吃「遮住标记」：问题里标了〖…〗的段，遮住时收成 ▢、点一下单独揭晓；
-        // 没打开遮罩时照常显示（不强制隐藏正面）。
-        this.#appendMarks(q, card, "question", { mask: Boolean(s?.kwHidden), holes: false });
+        // 正面：〖隐藏〗默认收成 ▢（点 ▢ 单独揭晓）；【关键词】照常高亮，按「遮住标记」才收
+        this.#appendMarks(q, card, "question", {
+          maskKw: Boolean(s?.kwHidden),
+          maskHide: Boolean(s?.hideMasked),
+          holes: false,
+        });
       } else {
         q.textContent = "（未填写问题）";
       }
@@ -4300,29 +4470,26 @@ export class NoteView {
       interactive: true,
     });
     body.append(text);
-
-    if (countHoles(card.answer) === 0) {
-      const warn = document.createElement("div");
-      warn.className = "mm-study-warning";
-      warn.textContent = "这张挖空卡还没有挖空：回到卡片里选中关键词，点「挖空选中」。";
-      body.append(warn);
-    }
   }
 
   /** 背面只服务问答卡 —— 挖空卡是单面的 */
   #fillBackBody(body: HTMLElement, card: Card): void {
     const s = this.#study;
-    body.replaceChildren();
+    replaceChildren(body);
 
     const badge = document.createElement("span");
     badge.className = "mm-type-badge basic";
-    badge.textContent = "问答卡 · 答案";
+    badge.textContent = cardType(card) === "cloze" ? "问答卡 · 答案（本卡未标挖空）" : "问答卡 · 答案";
     body.append(badge);
 
     if (card.question.trim()) {
       const context = document.createElement("div");
       context.className = "mm-study-context";
-      this.#appendMarks(context, card, "question", { mask: false, holes: false });
+      this.#appendMarks(context, card, "question", {
+        maskKw: false,
+        maskHide: Boolean(s?.hideMasked),
+        holes: false,
+      });
       body.append(context);
     }
 
@@ -4332,7 +4499,11 @@ export class NoteView {
       answer.textContent = "（这张卡还没有写答案）";
       answer.classList.add("muted");
     } else {
-      this.#appendMarks(answer, card, "answer", { mask: Boolean(s?.kwHidden), holes: true });
+      this.#appendMarks(answer, card, "answer", {
+        maskKw: Boolean(s?.kwHidden),
+        maskHide: Boolean(s?.hideMasked),
+        holes: true,
+      });
     }
     body.append(answer);
   }
@@ -4355,15 +4526,16 @@ export class NoteView {
   /**
    * 渲染带【关键词】/〖隐藏〗的文本
    *
-   * mask = 遮住状态：关键词和隐藏段都收成 ▢，点一个放一个。此时点击必须被 span 吃掉，
-   * 否则会冒到背面上去触发「翻回正面」。
+   * maskKw = 【关键词】收成 ▢；maskHide = 隐藏段（〖〗）收成 ▢。两者分开：
+   * 隐藏段背诵默认遮住，关键词默认高亮。被遮住的 span 可点，点一个放一个；
+   * 此时点击必须被 span 吃掉，否则会冒到背面上去触发「翻回正面」。
    * holes = 普通文本段里还可能夹着（）挖空（答案有，问题没有）。
    */
   #appendMarks(
     parent: HTMLElement,
     card: Card,
     field: "question" | "answer",
-    opts: { mask: boolean; holes: boolean },
+    opts: { maskKw: boolean; maskHide: boolean; holes: boolean },
   ): void {
     // 点开/收起之后重建的是「当前渲染的这面」：正面（问答卡问题）or 背面
     const refresh =
@@ -4374,8 +4546,8 @@ export class NoteView {
     // 不带字段时问题第 1 个标记和答案第 1 个标记共用一个键，点开一个会连带揭晓另一个
     const prefix = `${card.id}:${field === "question" ? "q" : "a"}`;
     appendMarkText(parent, card[field], {
-      shown: (i) => !opts.mask || Boolean(this.#study?.kwRevealed.has(`${prefix}:${i}`)),
-      interactive: opts.mask,
+      shown: (i) => !opts.maskKw || Boolean(this.#study?.kwRevealed.has(`${prefix}:${i}`)),
+      interactive: opts.maskKw,
       onToggle: (i) => {
         const st = this.#study;
         if (!st) return;
@@ -4384,7 +4556,8 @@ export class NoteView {
         else st.kwRevealed.add(key);
         refresh();
       },
-      hideShown: (i) => !opts.mask || Boolean(this.#study?.hideRevealed.has(`${prefix}:h${i}`)),
+      hideShown: (i) => !opts.maskHide || Boolean(this.#study?.hideRevealed.has(`${prefix}:h${i}`)),
+      hideInteractive: opts.maskHide,
       onToggleHide: (i) => {
         const st = this.#study;
         if (!st) return;
@@ -4393,16 +4566,52 @@ export class NoteView {
         else st.hideRevealed.add(key);
         refresh();
       },
-      plain: (p, t) => this.#appendPlain(p, t, opts.holes),
+      plain: (p, t, offset) =>
+        this.#appendPlain(p, t, opts.holes, card, field, offset ?? 0),
     });
   }
 
-  #appendPlain(parent: HTMLElement, text: string, holes: boolean): void {
-    if (!holes) {
+  /**
+   * 普通文本段里的（）洞：问答卡背面 / 兜底问答卡背面默认遮住，点一个洞揭一个，
+   * 「👁 揭示括号」一键全开。key 用「字段@洞在原文里的起始下标」：答案被【】切成多段时序号不会撞车。
+   */
+  #appendPlain(
+    parent: HTMLElement,
+    text: string,
+    maskHoles: boolean,
+    card: Card,
+    field: "question" | "answer",
+    offset: number,
+  ): void {
+    if (!maskHoles) {
       parent.append(document.createTextNode(text));
       return;
     }
-    this.#appendCloze(parent, { id: "", answer: text }, { revealAll: true, interactive: false });
+    const holes = findHoles(text);
+    if (holes.length === 0) {
+      parent.append(document.createTextNode(text));
+      return;
+    }
+    const keyOf = (i: number): string => {
+      const h = holes[i];
+      return `${card.id}:${field}@${offset + (h ? h.start : i)}`;
+    };
+    appendClozeText(parent, text, {
+      revealed: (i) => {
+        const s = this.#study;
+        return Boolean(s && (s.backAllHoles || s.backHolesRevealed.has(keyOf(i))));
+      },
+      interactive: true,
+      onToggle: (i) => {
+        const s = this.#study;
+        if (!s) return;
+        const key = keyOf(i);
+        if (s.backHolesRevealed.has(key)) s.backHolesRevealed.delete(key);
+        else s.backHolesRevealed.add(key);
+        this.#refreshBackBody();
+        this.#syncStudyControls();
+      },
+    });
   }
 
   #toggleHole(card: Pick<Card, "id" | "answer">, key: string): void {
@@ -4433,7 +4642,10 @@ export class NoteView {
     if (!s) return;
     s.revealed.clear();
     s.allRevealed = false;
+    s.backHolesRevealed.clear();
+    s.backAllHoles = false;
     s.kwHidden = false;
+    s.hideMasked = true;
     s.kwRevealed.clear();
     s.hideRevealed.clear();
   }
@@ -4455,11 +4667,13 @@ export class NoteView {
     this.#syncStudyControls();
   }
 
-  /** 问答卡：遮住 / 放出【关键词】和〖隐藏〗（正面问题、背面答案一起） */
+  /** 问答卡：遮住 / 放出【关键词】和〖隐藏〗（正面问题、背面答案一起）；隐藏段默认就是遮住的 */
   #toggleKwHidden(): void {
     const s = this.#study;
     if (!s) return;
     s.kwHidden = !s.kwHidden;
+    // 遮住标记：关键词和隐藏段一起收；放出标记：一起放
+    s.hideMasked = s.kwHidden;
     s.kwRevealed.clear();
     s.hideRevealed.clear();
     this.#refreshFrontCloze();
@@ -4486,7 +4700,17 @@ export class NoteView {
       ".mm-study-card .mm-flip-front .mm-flip-body",
     );
     if (!body) return;
-    this.#fillFrontBody(body, card, cardType(card));
+    this.#fillFrontBody(body, card, studyCardType(card));
+  }
+
+  /** 问答卡背面（）洞一键全揭 / 全收 */
+  #toggleBackHolesAll(): void {
+    const s = this.#study;
+    if (!s) return;
+    s.backAllHoles = !s.backAllHoles;
+    s.backHolesRevealed.clear();
+    this.#refreshBackBody();
+    this.#syncStudyControls();
   }
 
   /** 同步翻面 / 全部揭示按钮的显示与文字 */
@@ -4494,13 +4718,15 @@ export class NoteView {
     const s = this.#study;
     const card = this.#studyCard();
     if (!s) return;
-    const isCloze = card !== null && cardType(card) === "cloze";
+    const isCloze = card !== null && studyCardType(card) === "cloze";
 
     const eyeBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="eye"]');
     if (eyeBtn) {
       const holes = card ? countHoles(card.answer) : 0;
-      eyeBtn.style.display = isCloze && holes > 0 ? "" : "none";
-      eyeBtn.textContent = s.allRevealed ? "👁 收起" : "👁 全部揭示";
+      eyeBtn.style.display = isCloze ? (holes > 0 ? "" : "none") : s.flipped && holes > 0 ? "" : "none";
+      eyeBtn.textContent = isCloze
+        ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
+        : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
     }
 
     const flipBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="flip"]');
@@ -4522,20 +4748,29 @@ export class NoteView {
     inner?.classList.toggle("flipped", s.flipped);
   }
 
-  async #rebuildStudy(note: Note, starOnly: boolean, shuffle: boolean): Promise<void> {
+  async #rebuildStudy(
+    note: Note,
+    starOnly: boolean,
+    shuffle: boolean,
+    doubleStarOnly = false,
+  ): Promise<void> {
     // 同 #renderStudy：背诵中刚加的星还没进闭包，筛选必须按最新库算
     note = this.#notebook() ?? note;
     const chapterId = this.#study?.chapterId ?? null;
-    const cards = studyCards(note, { starOnly, shuffle, chapterId });
+    const cards = studyCards(note, { starOnly, doubleStarOnly, shuffle, chapterId });
     if (cards.length === 0) {
       await alertDialog(
-        starOnly
+        doubleStarOnly
           ? chapterId
-            ? "这一章还没有星标卡。"
-            : "这个卡库还没有星标卡。"
-          : chapterId
-            ? "这一章还没有卡片。"
-            : "这个卡库还没有卡片。",
+            ? "这一章还没有双星标卡。"
+            : "这个卡库还没有双星标卡。"
+          : starOnly
+            ? chapterId
+              ? "这一章还没有星标卡。"
+              : "这个卡库还没有星标卡。"
+            : chapterId
+              ? "这一章还没有卡片。"
+              : "这个卡库还没有卡片。",
         "没得背",
       );
       return;
@@ -4546,10 +4781,14 @@ export class NoteView {
       flipped: false,
       revealed: new Set(),
       allRevealed: false,
+      backHolesRevealed: new Set(),
+      backAllHoles: false,
       kwHidden: false,
+      hideMasked: true,
       kwRevealed: new Set(),
       hideRevealed: new Set(),
       starOnly,
+      doubleStarOnly,
       shuffle,
       chapterId,
     };
@@ -4610,7 +4849,14 @@ export class NoteView {
     for (const veil of document.querySelectorAll<HTMLElement>(
       ".mm-rail-scrim, .mm-sheet-mask, .mm-menu-scrim",
     )) {
-      if (veil.isConnected && getComputedStyle(veil).pointerEvents !== "none") return;
+      // display:none 的帘子（桌面上抽屉遮罩常驻 DOM）没有盒子，不算「压在上面」
+      if (
+        veil.isConnected &&
+        veil.getClientRects().length > 0 &&
+        getComputedStyle(veil).pointerEvents !== "none"
+      ) {
+        return;
+      }
     }
     const s = this.#study;
     if (!s) {
@@ -4665,7 +4911,7 @@ export class NoteView {
     if (e.key === " " || e.key === "Enter") {
       e.preventDefault();
       const card = this.#studyCard();
-      if (card && cardType(card) === "cloze") this.#toggleRevealAll();
+      if (card && studyCardType(card) === "cloze") this.#toggleRevealAll();
       else this.#toggleFlip();
     }
   }

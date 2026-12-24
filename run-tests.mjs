@@ -126,15 +126,25 @@ function deepEqual(a, b, seen = new Map()) {
   }
   if (a instanceof Set || b instanceof Set) {
     if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
+    // 原始值集合直接按 SameValueZero 查表 O(n)；对象元素才退回逐项深比较（且一项只配对一次）
+    let allPrimitive = true;
     for (const v of a) {
-      let hit = false;
-      for (const w of b) {
-        if (deepEqual(v, w, seen)) {
-          hit = true;
-          break;
+      if (v !== null && typeof v === "object") { allPrimitive = false; break; }
+    }
+    if (allPrimitive) {
+      for (const v of a) if (!b.has(v)) return false;
+      return true;
+    }
+    const pool = Array.from(b);
+    for (const v of a) {
+      let idx = pool.indexOf(v);
+      if (idx < 0) {
+        for (let i = 0; i < pool.length; i += 1) {
+          if (deepEqual(v, pool[i], seen)) { idx = i; break; }
         }
       }
-      if (!hit) return false;
+      if (idx < 0) return false;
+      pool.splice(idx, 1);
     }
     return true;
   }
@@ -157,9 +167,10 @@ export function expect(actual) {
       assert(actual === expected, `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
     },
     toEqual(expected) {
-      const a = JSON.stringify(actual);
-      const b = JSON.stringify(expected);
-      assert(deepEqual(actual, expected), `期望 ${b}\n         实际 ${a}`);
+      // 只在失败时 stringify：大对象断言以前每次通过也白白序列化两边两遍
+      if (deepEqual(actual, expected)) return;
+      const fmt = (v) => { try { return JSON.stringify(v); } catch { return String(v); } };
+      assert(false, `期望 ${fmt(expected)}\n         实际 ${fmt(actual)}`);
     },
     toHaveLength(n) {
       assert(actual?.length === n, `期望长度 ${n}，实际 ${actual?.length}`);

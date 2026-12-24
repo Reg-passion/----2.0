@@ -442,6 +442,28 @@ body {
   color: var(--accent-strong);
 }
 
+/* Chrome 80–85 没有 :focus-visible：先用 :focus 兜底保证键盘焦点可见；
+   支持 :focus-visible 的内核再在下面的 @supports 里收掉鼠标点击产生的外框。
+   注意 :focus 与 :focus-visible 必须分条写，不能混进同一个逗号列表（老内核会丢整条）。 */
+button:focus,
+select:focus,
+input:focus,
+textarea:focus,
+[tabindex]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@supports selector(:focus-visible) {
+  button:focus:not(:focus-visible),
+  select:focus:not(:focus-visible),
+  input:focus:not(:focus-visible),
+  textarea:focus:not(:focus-visible),
+  [tabindex]:focus:not(:focus-visible) {
+    outline: none;
+  }
+}
+
 button:focus-visible,
 select:focus-visible,
 input:focus-visible,
@@ -752,6 +774,11 @@ button.mm-crumb-seg:hover {
   border-color: var(--line-strong);
 }
 
+.mm-select:focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
 .mm-select:focus-visible {
   border-color: var(--accent);
   box-shadow: var(--ring);
@@ -1008,6 +1035,10 @@ body[data-rail="off"] .mm-rail {
   cursor: pointer;
 }
 
+.mm-rail-pick:focus {
+  outline-offset: -2px;
+}
+
 .mm-rail-pick:focus-visible {
   outline-offset: -2px;
 }
@@ -1067,7 +1098,14 @@ body[data-rail="off"] .mm-rail {
 }
 
 .mm-rail-item:hover .mm-rail-more,
-.mm-rail-item.active .mm-rail-more,
+.mm-rail-item.active .mm-rail-more {
+  opacity: 1;
+}
+
+.mm-rail-more:focus {
+  opacity: 1;
+}
+
 .mm-rail-more:focus-visible {
   opacity: 1;
 }
@@ -1693,7 +1731,10 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-node-cards::after {
   content: "";
   position: absolute;
-  inset: -7px;
+  top: -7px;
+  right: -7px;
+  bottom: -7px;
+  left: -7px;
 }
 
 /* 正在改文字时不添乱 */
@@ -1702,13 +1743,22 @@ body[data-pane="note"] .mm-rail-map-only {
 }
 
 /* 答案 / 补充：默认折叠，先回忆再展开 */
-.mm-node-detail {
+.mm-node-details {
   display: block;
   margin-top: 6px;
 }
 
+/* 多块答案的按钮横排一行，放不下再折行；展开的正文接在按钮行下面 */
+.mm-node-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .mm-node-detail-toggle {
   display: inline-block;
+  flex: 0 0 auto;
+  margin: 0 6px 4px 0;
   padding: 1px 6px;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-1);
@@ -1718,6 +1768,7 @@ body[data-pane="note"] .mm-rail-map-only {
   font-size: var(--fs-micro);
   font-weight: 500;
   line-height: var(--lh-ui);
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   transition: background var(--d-1) var(--ease), border-color var(--d-1) var(--ease);
@@ -1729,7 +1780,7 @@ body[data-pane="note"] .mm-rail-map-only {
 }
 
 /* 遮字时整块答案（含展开按钮）都不出现，避免提前露答案 */
-.mm-node.masked .mm-node-detail {
+.mm-node.masked .mm-node-details {
   display: none;
 }
 
@@ -1762,7 +1813,7 @@ body[data-pane="note"] .mm-rail-map-only {
 }
 
 .mm-node.editing .mm-node-text,
-.mm-node.editing .mm-node-detail,
+.mm-node.editing .mm-node-details,
 .mm-node.editing .mm-fold-btn {
   display: none;
 }
@@ -1944,7 +1995,10 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-node-submap::before {
   content: "";
   position: absolute;
-  inset: -7px 0 -7px -7px;
+  top: -7px;
+  right: 0;
+  bottom: -7px;
+  left: -7px;
 }
 
 /* 正在改文字时不添乱 */
@@ -1984,6 +2038,11 @@ body[data-pane="note"] .mm-rail-map-only {
 /* 键盘 Tab 到这两个控件上时它们得看得见：
    圆点平时是透明的（只在悬停/选中时显），折叠签展开态也是透明的 ——
    焦点停在一个看不见的东西上，键盘用户等于卡住了。 */
+.mm-node .mm-link-handle:focus,
+.mm-node .mm-fold-btn:focus {
+  opacity: 1;
+}
+
 .mm-node .mm-link-handle:focus-visible,
 .mm-node .mm-fold-btn:focus-visible {
   opacity: 1;
@@ -1997,7 +2056,10 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-link-handle::after {
   content: "";
   position: absolute;
-  inset: -5px;
+  top: -5px;
+  right: -5px;
+  bottom: -5px;
+  left: -5px;
   border-radius: 50%;
 }
 
@@ -2017,14 +2079,14 @@ body[data-pane="note"] .mm-rail-map-only {
   display: none;
 }
 
-/* Ctrl 批量连线：起点与已选目标 */
+/* Ctrl 批量挂子卡：起点（父卡）与已选子卡 */
 .mm-node.ctrl-root {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .mm-node.ctrl-add {
-  outline: 2px dashed var(--accent);
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
 
@@ -2582,14 +2644,14 @@ body[data-pane="note"] .mm-rail-map-only {
   /* 背诵整屏给卡片：这一条在背诵屏里一个都用不上（目录开的是导图的抽屉，
      撤销/重做也是导图的历史），留着只是把卡片压矮 64px。
      背诵只发生在笔记页；切到导图时笔记页只是藏起来，底栏必须回来。 */
-  body[data-pane="note"]:has(.mm-notes-pane.studying) .mm-mobile-bar {
+  body[data-pane="note"].mm-note-studying .mm-mobile-bar {
     display: none;
   }
 
   /* 卡库翻页同理：整屏给一张卡。撤销/重做是导图的历史，目录开的是导图的抽屉，
      「更多」里的字号/主题在造卡台和导图里都能点。.feeding 只在卡库真的画在屏上时
      才挂（造卡台后台重画的那份不算），所以造卡台和空卡库不受影响。 */
-  body[data-pane="note"]:has(.mm-notes-pane.feeding) .mm-mobile-bar {
+  body[data-pane="note"].mm-note-feeding .mm-mobile-bar {
     display: none;
   }
 
@@ -2712,7 +2774,10 @@ body[data-pane="note"] .mm-rail-map-only {
      遮罩背后保持当前页可见；上滑入场，点遮罩 / 再点＋ / 返回键都能收 */
   .mm-sheet-mask {
     position: fixed;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     z-index: 50;
     display: flex;
     align-items: flex-end;
@@ -2939,7 +3004,10 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-rail-scrim {
     display: block;
     position: fixed;
-    inset: 0 0 calc(var(--phone-bar-h) + var(--phone-edge-bottom)) 0;
+    top: 0;
+    right: 0;
+    bottom: calc(var(--phone-bar-h) + var(--phone-edge-bottom));
+    left: 0;
     z-index: 39;
     background: var(--veil);
     opacity: 0;
@@ -2981,7 +3049,18 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-node-detail-toggle::after {
     content: "";
     position: absolute;
-    inset: -6px -12px -14px -12px;
+    top: -6px;
+    right: -12px;
+    bottom: -14px;
+    left: -12px;
+  }
+
+  /* 按钮横排后左右各有邻居：命中圈只上下扩，左右不再伸到隔壁按钮上 */
+  .mm-node-detail-row .mm-node-detail-toggle::after {
+    top: -6px;
+    right: 0;
+    bottom: -14px;
+    left: 0;
   }
 
   /* 画布上的小控件在触屏上放大：折叠签与连线圆点。
@@ -3000,7 +3079,10 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-fold-btn::after {
     content: "";
     position: absolute;
-    inset: -14px -14px -14px 0;
+    top: -14px;
+    right: -14px;
+    bottom: -14px;
+    left: 0;
   }
 
   /* 触屏没有悬停：展开态的签必须常驻，否则「收起这一支」这个动作根本点不到 */
@@ -3020,7 +3102,10 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-node-submap::before {
     content: "";
     position: absolute;
-    inset: -14px 0 -14px -14px;
+    top: -14px;
+    right: 0;
+    bottom: -14px;
+    left: -14px;
   }
 
   .mm-link-handle {
@@ -3030,7 +3115,10 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 
   .mm-link-handle::after {
-    inset: -12px;
+    top: -12px;
+    right: -12px;
+    bottom: -12px;
+    left: -12px;
   }
 
   /* 触屏上滚动条会一直压在画布边缘，像桌面控件残留 */
@@ -3145,7 +3233,10 @@ body[data-pane="note"] .mm-rail-map-only {
   }
 
   .mm-link-handle::after {
-    inset: -5px;
+    top: -5px;
+    right: -5px;
+    bottom: -5px;
+    left: -5px;
   }
 }
 

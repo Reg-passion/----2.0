@@ -6,7 +6,9 @@
  */
 
 import type { Card } from "../../../core/src/model/db.ts";
+import { replaceChildren } from "../util/dom.ts";
 import { cardType } from "../../../core/src/notes/notes.ts";
+import { studyCardType } from "../../../core/src/notes/repair.ts";
 import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
 import { countHides, countMarks } from "../../../core/src/cloze/keywords.ts";
 import type { NodeCardsAnchor } from "../canvas/CanvasView.ts";
@@ -86,7 +88,7 @@ export class CardPeek {
         active instanceof HTMLElement && root.contains(active)
           ? (active.dataset.peekKey ?? "")
           : "";
-      root.replaceChildren(
+      replaceChildren(root, 
         ...(current < 0 ? renderList() : renderCard(opts.cards[current]!)),
       );
       const nextBody = root.querySelector<HTMLElement>(".mm-card-peek-body");
@@ -171,7 +173,8 @@ export class CardPeek {
         meta.className = "mm-card-peek-row-meta";
         const n = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
         meta.textContent = type === "basic" ? `${n} 处关键词` : `${n} 处挖空`;
-        if (card.star) meta.textContent += " · ★";
+        if (card.star === 2) meta.textContent += " · ★★";
+        else if (card.star) meta.textContent += " · ★";
         main.append(question, meta);
 
         row.append(badge, main);
@@ -212,6 +215,29 @@ export class CardPeek {
           else kwRevealed.add(key);
           render();
         },
+        plain: (p, t, offset = 0) => {
+          // 遮住标记时，答案里的（）也一并收成 ▢（位置下标做键，跨【】分段不撞号）
+          if (!masked || which === "q") {
+            appendClozeText(p, t, { revealed: () => true, interactive: false });
+            return;
+          }
+          const localHoles = findHoles(t);
+          appendClozeText(p, t, {
+            revealed: (i) => {
+              const h = localHoles[i];
+              return holesRevealed.has(`${cardId}:${which}@${offset + (h ? h.start : i)}`);
+            },
+            interactive: true,
+            onToggle: (i) => {
+              const h = localHoles[i];
+              if (!h) return;
+              const key = `${cardId}:${which}@${offset + h.start}`;
+              if (holesRevealed.has(key)) holesRevealed.delete(key);
+              else holesRevealed.add(key);
+              render();
+            },
+          });
+        },
       });
     };
 
@@ -239,7 +265,8 @@ export class CardPeek {
     };
 
     const renderCard = (card: Card): HTMLElement[] => {
-      const type = cardType(card);
+      // 复习抽背时 0 挖空的挖空卡也按问答卡走（先问题后「看答案」），不直接摊开全文
+      const type = opts.review ? studyCardType(card) : cardType(card);
       const index = opts.cards.indexOf(card);
       const out: HTMLElement[] = [];
       out.push(
@@ -280,7 +307,11 @@ export class CardPeek {
           }),
         );
         const hasMarks =
-          countMarks(card.answer) + countHides(card.question) + countHides(card.answer) > 0;
+          countMarks(card.answer) +
+            countHides(card.question) +
+            countHides(card.answer) +
+            countHoles(card.answer) >
+          0;
         if (open && hasMarks) {
           tools.append(
             button(kwMaskedCards.has(card.id) ? "显示标记" : "遮住标记", () => {
@@ -321,7 +352,7 @@ export class CardPeek {
         if (countHoles(card.answer) === 0) {
           const warn = document.createElement("div");
           warn.className = "mm-card-peek-warning";
-          warn.textContent = "这张挖空卡还没有挖空。";
+          warn.textContent = "这张挖空卡还没有挖空；回卡库点「修复空挖空」或「分点辅助挖空」可一键修好。";
           body.append(warn);
         } else {
           const allOn = findHoles(card.answer).every((_, i) => holesRevealed.has(`${card.id}:${i}`));

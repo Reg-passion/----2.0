@@ -6,6 +6,7 @@
  */
 
 import type { NodeRef } from "../../../core/src/model/db.ts";
+import { replaceChildren } from "../util/dom.ts";
 import { normalizeQuery } from "../../../core/src/notes/notes.ts";
 // 引用怎么比、键怎么拼：只有 core 里那一份实现（那边还带「本学科 id」的归一）
 import { refKey, sameRef } from "../../../core/src/graph/overview.ts";
@@ -72,7 +73,7 @@ export function renderChapterChips(
   current: string,
   onSelect: (c: PickChapter) => void,
 ): void {
-  filters.replaceChildren();
+  replaceChildren(filters);
   const all: PickChapter[] = [{ key: "all", name: "全部章" }, ...chapters];
   for (const c of all) {
     const btn = document.createElement("button");

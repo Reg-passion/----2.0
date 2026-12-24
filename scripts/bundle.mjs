@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Script } from "node:vm";
 import { sourceFingerprint } from "./build-info.mjs";
 import { verifyBuildStamp } from "./build-stamp.mjs";
 
@@ -42,16 +43,22 @@ const SIDE_EFFECT_RE = /^[ \t]*import\s*["']([^"']+)["'];?[ \t]*$/gm;
 const UNSUPPORTED_IMPORT_RE = /^[ \t]*import\s+(?:\*\s+as\s+\w+|\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*["']/m;
 /**
  * `export const x` / `export function f` / `export class C` / `export async function g`
- * 分组：1 = 缩进，2 = 声明名
+ * 分组：1 = 缩进，2 = 紧贴在 export 前面的注释尾巴或行首整段块注释（原样保留）
  *
  * 剥的时候只删 `export ` 这个前缀（含其后的空白），关键字和名字原样留着：
  * 之前试过把关键字一起换成 `$1$2`，结果 `function emptyMapDoc` 变成 `emptyMapDoc(`，语法直接崩。
+ *
+ * ★ 行首块注释紧贴 export（形如 /＊ test-only ＊／ export function f）的形态：
+ *   tsc 会把注释和声明挤在同一行，旧正则只认行首是「注释结尾」或直接 export，
+ *   这种以 /＊ 开头的行匹配不上 —— 不剥 export 前缀，产物就是非法脚本，
+ *   浏览器一加载整包 SyntaxError → 白屏（18 日就是这样）。这里把整段块注释
+ *   也纳入匹配、原样保留，只删 export。
  */
 const EXPORT_DECL_RE =
-  /^([ \t]*)(\*\/[ \t]*)?export\s+(?=(?:const|let|var|class|async\s+function|function)\b)/gm;
+  /^([ \t]*)((?:\/\*[^\n]*?\*\/|\*\/)[ \t]*)?export\s+(?=(?:const|let|var|class|async\s+function|function)\b)/gm;
 /** 用来看「这个模块导出了哪些名字」，只在统计导出表时用 */
 const EXPORT_NAME_RE =
-  /^[ \t]*export\s+(?:(?:const|let|var|class)\s+|(?:async\s+)?function\s*\*?\s*)([\w$]+)/gm;
+  /^[ \t]*(?:\/\*[^\n]*?\*\/[ \t]*)?export\s+(?:(?:const|let|var|class)\s+|(?:async\s+)?function\s*\*?\s*)([\w$]+)/gm;
 /**
  * `export { a, b as c };` 聚合导出
  *
@@ -236,18 +243,51 @@ function* codeMatches(src, re, mask) {
   }
 }
 
+/**
+ * 残留检测专用的宽松匹配：只要匹配区间里**有任何字符**落在代码区就算命中。
+ *
+ * ★ 不能复用 codeMatches 的 `mask[m.index]`：行首锚定的正则（如
+ *   `^[^\n]*?\*\/ export ...`）匹配到的起点是行首的 `/`（注释区，mask=0），
+ *   但真正要找的 `export` 在后面（mask=1）。旧写法会把它整个过滤掉，
+ *   于是 `/* test-only *\/ export function` 这种漏网之鱼永远报不出来 ——
+ *   18 日白屏就是这么漏的。
+ *   对字符串/注释里的假 export：整个匹配区间 mask 全是 0，仍然正确跳过。
+ */
+function hasCodeMatchInRange(src, re, mask) {
+  const copy = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+  for (const m of src.matchAll(copy)) {
+    const end = m.index + m[0].length;
+    for (let i = m.index; i < end; i++) {
+      if (mask[i]) return true;
+    }
+  }
+  return false;
+}
+
 function hasCodeMatch(src, re, mask) {
   for (const m of codeMatches(src, re, mask)) {
     if (m) return true;
   }
   return false;
 }
-
 function replaceCode(src, re, replacer) {
   const mask = codeMask(src);
   let out = "";
   let last = 0;
-  for (const m of codeMatches(src, re, mask)) {
+  const copy = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+  for (const m of src.matchAll(copy)) {
+    // 判定放宽为「匹配区间里任何字符在代码区」：行首注释紧贴 export 的形态，匹配起点是
+    // 注释开头（mask=0），但 export 本身在代码区 —— 旧写法按 m.index 判定会把它整条漏掉，
+    // 于是 export 前缀剥不掉。对字符串/注释里的假语句：区间 mask 全 0，照旧跳过。
+    let inCode = false;
+    const end = m.index + m[0].length;
+    for (let i = m.index; i < end; i++) {
+      if (mask[i]) {
+        inCode = true;
+        break;
+      }
+    }
+    if (!inCode) continue;
     out += src.slice(last, m.index) + replacer(m);
     last = m.index + m[0].length;
   }
@@ -531,13 +571,21 @@ function assertDistFresh(options, root, dist) {
  */
 const RESIDUAL_PATTERNS = [
   ["静态 import", /^[ \t]*import\s*[\{*"']/m],
-  ["export 语句", /^[ \t]*(?:\*\/)?[ \t]*export\s+(?:\{|default|\*|const|let|var|function|class|async)/m],
+  // ★ tsc 会把块注释和声明挤到同一行：`/* test-only */ export function f`。
+  //   这里只认「行首是注释、紧跟着 export」这一种形态；旧正则只认行首就是 `*/`
+  //   （独立注释行 + 换行 + export 的形态），这种行首是 `/*` 的照样漏检 —— 18 日白屏就是它。
+  //   ★ 不能写成 `^[^\n]*?\*\/ ...`：`[^\n]*?` 会把字符串/模板里的假 export 也吞进来
+  //   （匹配起点落在字符串前的代码区），误报；限定成 `^[ \t]*\/\*` 后，匹配区间里
+  //   包含的字符只有行首空白（代码区）和注释（非代码区），`hasCodeMatchInRange`
+  //   按「区间里有代码字符」判定时，字符串/注释里的假 export 整个区间 mask 全 0，正确跳过。
+  ["export 语句", /^[ \t]*\/\*[^\n]*?\*\/[ \t]*export\s+(?:\{|default|\*|const|let|var|function|class|async)/m],
+  ["export 语句", /^[ \t]*export\s+(?:\{|default|\*|const|let|var|function|class|async)/m],
 ];
 
 export function findResidualModuleSyntax(code) {
   const mask = codeMask(code);
   for (const [label, re] of RESIDUAL_PATTERNS) {
-    if (hasCodeMatch(code, re, mask)) return label;
+    if (hasCodeMatchInRange(code, re, mask)) return label;
   }
   return null;
 }
@@ -584,8 +632,145 @@ export function bundle(options = {}) {
   return { code, order };
 }
 
+export { compactCss } from "./css-compact.mjs";
+
+/**
+ * 保守压缩打包产物：去注释、去行首缩进、去空行，但**保留每一行代码之间的换行**。
+ *
+ * 为什么不合并行：JS 的自动分号插入（ASI）对 `return\n x`、`a\n++b` 这类换行敏感，
+ * 随便把两行拼成一行会悄悄改语义。这里只删「整行都是注释/空白且不在模板字符串里」的行，
+ * 并用单个空格替换块注释（防止相邻两个标识符被粘成一个词）。
+ * 最后过一遍 `node:vm` 的 Script 编译检查（只解析不执行），不通过就原样回退，绝不发出坏包。
+ */
+export function compactBundleCode(src) {
+  const n = src.length;
+  // kind: 0 = 注释, 1 = 代码, 2 = 字面量/模板文本（一字不动）
+  const kind = new Uint8Array(n);
+  let i = 0;
+
+  function mark(start, k) {
+    for (let j = start; j < i; j++) kind[j] = k;
+  }
+  function skipLineComment() {
+    const st = i;
+    i += 2;
+    while (i < n && src[i] !== "\n") i++;
+    mark(st, 0);
+  }
+  function skipBlockComment() {
+    const st = i;
+    i += 2;
+    while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+    i = Math.min(n, i + 2);
+    mark(st, 0);
+  }
+  function skipString(q) {
+    const st = i;
+    i++;
+    while (i < n) {
+      if (src[i] === "\\") { i += 2; continue; }
+      if (src[i] === q) { i++; break; }
+      i++;
+    }
+    mark(st, 2);
+  }
+  function skipRegex() {
+    const st = i;
+    i++;
+    let inClass = false;
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\") { i += 2; continue; }
+      if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) { i++; break; }
+      i++;
+    }
+    while (i < n && /[a-z]/i.test(src[i])) i++;
+    mark(st, 2);
+  }
+  function scanTemplate() {
+    // 反引号本身算字面量，内部文本标 2，${...} 表达式走代码扫描
+    kind[i] = 2;
+    i++;
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\") { kind[i] = 2; kind[i + 1] = 2; i += 2; continue; }
+      if (c === "`") { kind[i] = 2; i++; return; }
+      if (c === "$" && src[i + 1] === "{") {
+        kind[i] = 1; kind[i + 1] = 1;
+        i += 2;
+        scanCode(true);
+        continue;
+      }
+      kind[i] = 2;
+      i++;
+    }
+  }
+  function scanCode(stopAtBrace) {
+    let depth = 0;
+    while (i < n) {
+      const c = src[i];
+      if (c === "/" && src[i + 1] === "/") { skipLineComment(); continue; }
+      if (c === "/" && src[i + 1] === "*") { skipBlockComment(); continue; }
+      if (c === "/" && isRegexStart(src, i)) { skipRegex(); continue; }
+      if (c === '"' || c === "'") { skipString(c); continue; }
+      if (c === "`") { scanTemplate(); continue; }
+      if (c === "{") depth++;
+      if (c === "}") {
+        if (stopAtBrace && depth === 0) { kind[i] = 1; i++; return; }
+        if (depth > 0) depth--;
+      }
+      kind[i] = 1;
+      i++;
+    }
+  }
+  scanCode(false);
+
+  const outLines = [];
+  let lineStart = 0;
+  const isCodeSpace = (idx) =>
+    kind[idx] === 1 && (src[idx] === " " || src[idx] === "\t" || src[idx] === "\r");
+  const flushLine = (end, insideLiteralNewline) => {
+    // 只 trim 不属于字面量的首尾空白；块注释压成一个空格，行注释删掉；换行保留
+    let sIdx = lineStart;
+    while (sIdx < end && isCodeSpace(sIdx)) sIdx++;
+    let eIdx = end;
+    while (eIdx > sIdx && isCodeSpace(eIdx - 1)) eIdx--;
+    let line = "";
+    let inComment = false;
+    for (let p = sIdx; p < eIdx; p++) {
+      if (kind[p] === 0) {
+        if (!inComment) { line += " "; inComment = true; }
+      } else {
+        inComment = false;
+        line += src[p];
+      }
+    }
+    if (line.trim().length > 0 || insideLiteralNewline) outLines.push(line);
+    lineStart = end + 1;
+  };
+
+  // 按换行切行：模板文本或字符串续行里的换行（kind=2）所在行一律保留，空行不删
+  for (let p = 0; p < n; p++) {
+    if (src[p] === "\n") flushLine(p, kind[p] === 2);
+  }
+  flushLine(n, false);
+  const out = outLines.join("\n");
+  try {
+    new Script(out);
+    if (findResidualModuleSyntax(out)) return src;
+    return out + "\n";
+  } catch {
+    return src;
+  }
+}
+
+
 function main() {
-  const { code, order } = bundle();
+  const raw = bundle();
+  const code = compactBundleCode(raw.code);
+  const { order } = raw;
   const out = join(DIST, "bundle.js");
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, code, "utf8");

@@ -61,9 +61,11 @@ public class MainActivity extends BridgeActivity {
                     if ("true".equals(handled)) return;
                     // ★ 回调可能晚于 Activity / WebView 的销毁才到：这时候再碰 UI 会炸，
                     //   canGoBack() 也会在已销毁的 WebView 上抛异常。
+                    //   WebView#isDestroyed() 是 API 30 才有的，compileSdk 34 下编译不过
+                    //   （老设备上也没有）；Activity 的 isDestroyed() 已经覆盖销毁场景。
                     if (isFinishing() || isDestroyed()) return;
                     WebView cur = (bridge != null) ? bridge.getWebView() : null;
-                    if (cur != null && !cur.isDestroyed() && cur.canGoBack()) {
+                    if (cur != null && cur.canGoBack()) {
                         cur.goBack();
                         return;
                     }
@@ -83,7 +85,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onDestroy() {
+    public void onDestroy() {
         // 别让超时回调活着：Activity 都没了，再去改 backInFlight 毫无意义
         mainHandler.removeCallbacks(backTimeout);
         super.onDestroy();

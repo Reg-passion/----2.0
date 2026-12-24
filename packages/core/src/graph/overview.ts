@@ -163,8 +163,9 @@ export function refSite(
   subject: Subject,
   ref: NodeRef,
   db?: DB,
+  indexCache?: RefIndexCache,
 ): RefSite | null {
-  const hit = resolveRef(subject, ref, db);
+  const hit = resolveRef(subject, ref, db, indexCache);
   if (!hit) return null;
   const { owner, chapter, sub } = hit;
   return {
@@ -226,115 +227,6 @@ export interface RefLabel {
   subjectName?: string;
 }
 
-/** 章里那张卡的反向签：它在总图上挂在哪一段 */
-export interface RefBack {
-  /** 总图上那张引用卡的 id（点反向签就跳过去） */
-  overviewNodeId: string;
-  /** 它在轴上那一段的文字；顺着连线找不到轴时为空串 */
-  where: string;
-  /** 挂它的总图在别的学科的时候才写（点反向签要先切学科） */
-  subjectId?: string;
-  subjectName?: string;
-}
-
-/**
- * 一章里的节点 id 集合（含子图）
- *
- * 章里那张卡要能在总图上挂上反向签，前提是「总图上的那张引用卡指向的节点
- * 就在这一章里」。这张表就是用来提前问这句话的：id 不在里面就别去解析，
- * 省掉为别的学科建一遍全量节点索引那笔开销。
- */
-function chapterNodeIds(subject: Subject, chapterId: string): Set<string> {
-  const ids = new Set<string>();
-  const chapter = ownGet(subject.chapters, chapterId);
-  if (!chapter) return ids;
-  for (const n of chapter.map.nodes) ids.add(n.id);
-  for (const s of Object.values(chapter.subMaps)) for (const n of s.nodes) ids.add(n.id);
-  return ids;
-}
-
-/**
- * 章里 → 总图的反向索引
- *
- * 总图上的引用卡记着「指向哪张源卡」，反过来在章里看，要知道这张卡在总图上
- * 挂在哪一段得把整份总图扫一遍。不落盘：总图一改，下一次现算就是新的。
- * 只认同一章；子图里的卡也一并给出（id 全局唯一，落在哪张图上都认得出）。
- * 别的学科的总图也可能引用了这一章的卡：传了全库（db）就把那些学科的总图也扫一遍，
- * 反向签上带学科名，点它先切过去。
- */
-export function refBackLabels(
-  subject: Subject,
-  chapterId: string,
-  db?: DB,
-  indexCache: RefIndexCache = new Map(),
-): Map<string, RefBack> {
-  const out = new Map<string, RefBack>();
-  // 只有「指到本章」的引用才算数：本章节点的 id 先收成一张表，
-  // 别的总图上 id 不在这张表里的引用直接跳过 —— 少解析一次就少建一次全量索引。
-  const targetIds = chapterNodeIds(subject, chapterId);
-  const owners: Subject[] = [subject];
-  if (db) {
-    for (const sid of db.subjectOrder) {
-      const s = db.subjects[sid];
-      if (s && s.id !== subject.id) owners.push(s);
-    }
-  }
-
-  // 本学科的先扫：同一张源卡被两份总图同时引用时，章里看到的是自己这份
-  for (const owner of owners) {
-    const overview = owner.overview;
-    if (!overview) continue;
-
-    // 往上找最近的轴卡：引用卡一般直接挂在轴下面，但用户也可能挂到别处；
-    // 多父结构时不能只走第一条父链，要把所有父链都走完。
-    // 邻接表按需只建一次，再从所有轴卡同时向下 BFS 一次算完整张图，
-    // 不必每张引用卡各走一趟。
-    let adjCache: ReturnType<typeof buildAdjacency> | null = null;
-    let whereByNode: Map<string, string> | null = null;
-    const whereOf = (id: string): string => {
-      if (!whereByNode) {
-        whereByNode = new Map();
-        if (!adjCache) adjCache = buildAdjacency(overview);
-        const adj = adjCache;
-        const queue: string[] = [];
-        for (const n of overview.nodes) {
-          if (n.axis === 1) {
-            whereByNode.set(n.id, n.text);
-            queue.push(n.id);
-          }
-        }
-        for (let head = 0; head < queue.length; head++) {
-          const cur = queue[head]!;
-          const text = whereByNode.get(cur)!;
-          for (const kid of adj.children.get(cur) ?? []) {
-            if (whereByNode.has(kid)) continue;
-            whereByNode.set(kid, text);
-            queue.push(kid);
-          }
-        }
-      }
-      return whereByNode.get(id) ?? "";
-    };
-
-    for (const n of overview.nodes) {
-      if (!n.ref) continue;
-      // 指向的节点不在本章 → 不可能是本章那张卡的后续（resolveRef 的命中节点
-      // 必然在章里或子图里），早一步掐掉
-      if (!targetIds.has(n.ref.nodeId)) continue;
-      const hit = resolveRef(owner, n.ref, db, indexCache);
-      if (!hit || hit.owner.id !== subject.id || hit.chapter.id !== chapterId) continue;
-      if (out.has(n.ref.nodeId)) continue;
-      const back: RefBack = { overviewNodeId: n.id, where: whereOf(n.id) };
-      if (owner.id !== subject.id) {
-        back.subjectId = owner.id;
-        back.subjectName = owner.name;
-      }
-      out.set(n.ref.nodeId, back);
-    }
-  }
-  return out;
-}
-
 export interface ResolvedOverview {
   /** 喂给画布的图：引用节点的文字已换成源节点的当前文字 */
   map: MapDoc;
@@ -376,15 +268,15 @@ export function resolveOverview(
 
     // 源卡没了就用快照：这张卡此刻已经是总图上的普通卡（sweep 会摘掉 ref）
     const text = source?.text ?? n.text;
-    const side = source ? source.side : n.side;
+    const sides = source ? source.sides : n.sides;
     const bold = source ? source.bold : n.bold;
     const cards = source ? source.cards : n.cards;
-    if (text === n.text && side === n.side && bold === n.bold && sameIds(cards, n.cards)) return n;
+    if (text === n.text && sameIds(sides, n.sides) && bold === n.bold && sameIds(cards, n.cards)) return n;
 
     changed = true;
     const out: Node = { ...n, text };
-    if (side) out.side = side;
-    else delete out.side;
+    if (sides && sides.length > 0) out.sides = [...sides];
+    else delete out.sides;
     if (bold) out.bold = 1;
     else delete out.bold;
     if (cards?.length) out.cards = [...cards];
@@ -398,7 +290,7 @@ export function resolveOverview(
   };
 }
 
-/** 挂卡列表按顺序比 */
+/** 字符串列表按顺序比（挂卡列表、答案块共用） */
 function sameIds(a: string[] | undefined, b: string[] | undefined): boolean {
   const x = a ?? [];
   const y = b ?? [];
@@ -413,8 +305,8 @@ function sameIds(a: string[] | undefined, b: string[] | undefined): boolean {
  */
 function copySnapshot(node: Node, source: Node): void {
   node.text = source.text;
-  if (source.side) node.side = source.side;
-  else delete node.side;
+  if (source.sides?.length) node.sides = [...source.sides];
+  else delete node.sides;
   if (source.bold) node.bold = 1;
   else delete node.bold;
   if (source.cards?.length) node.cards = [...source.cards];
@@ -482,7 +374,7 @@ export function syncOverviewSnapshots(subject: Subject, db?: DB, indexCache?: Re
     if (!source) continue;
     if (
       n.text === source.text &&
-      n.side === source.side &&
+      sameIds(n.sides, source.sides) &&
       n.bold === source.bold &&
       sameIds(n.cards, source.cards)
     ) {

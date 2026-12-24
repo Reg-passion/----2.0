@@ -10,18 +10,13 @@ import type { Card } from "./db.ts";
 
 /**
  * 两张卡的内容是不是一字不差（**不含章节归属**）
- *
- * ★ 含星标原位（starHome / starAfter）：内容相同、加星原位不同的两张卡不是同一张 ——
- *   判成同一张时合并会丢掉其中一张，原位信息跟着消失（cancelStar 送不回去）。
  */
 export function sameCardContent(a: Card, b: Card): boolean {
   return (
     a.question === b.question &&
     a.answer === b.answer &&
     a.type === b.type &&
-    a.star === b.star &&
-    a.starHome === b.starHome &&
-    a.starAfter === b.starAfter
+    a.star === b.star
   );
 }
 
@@ -45,8 +40,6 @@ export function cardFingerprint(card: Card): string {
     card.answer,
     card.type ?? "",
     card.star ?? 0,
-    card.starHome ?? "",
-    card.starAfter ?? "",
   ]);
 }
 

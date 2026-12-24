@@ -10,6 +10,12 @@ import { makeBlockId, makeNoteChapterId } from "../ids.ts";
 import { CardIndex, sameCard } from "../cardIdentity.ts";
 import { toStringValue } from "./common.ts";
 
+/** 星标档位归一：2（或更大）→ 双星标，其余真值 → 单星标，假值 → 无星 */
+function normalizeStar(raw: unknown): 1 | 2 | undefined {
+  if (!raw) return undefined;
+  return Number(raw) >= 2 ? 2 : 1;
+}
+
 /**
  * 规范化单问题卡
  *
@@ -38,14 +44,8 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
       question: typeof raw.question === "string" ? raw.question : "",
       answer: typeof raw.answer === "string" ? raw.answer : "",
     };
-    if (raw.star) card.star = 1;
-    // 加星前的原位：取消星标要靠它把卡送回去，读档不能丢
-    if (typeof raw.starHome === "number" && Number.isFinite(raw.starHome)) {
-      card.starHome = raw.starHome;
-    }
-    if (typeof raw.starAfter === "string" && raw.starAfter !== "") {
-      card.starAfter = raw.starAfter;
-    }
+    const star = normalizeStar(raw.star);
+    if (star) card.star = star;
     if (isCardType(raw.type) && raw.type === "cloze") card.type = "cloze";
     // 归属先原样带过来，normalizeNote 里再对着本章节表清悬空
     if (typeof raw.chapterId === "string" && raw.chapterId !== "") {
@@ -77,7 +77,8 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
         }
       : { id: id as Card["id"], question: "", answer: text };
 
-    if (raw.star) card.star = 1;
+    const star = normalizeStar(raw.star);
+    if (star) card.star = star;
     return card;
   }
 

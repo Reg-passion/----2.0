@@ -26,13 +26,17 @@ export const SNAPSHOT_HEAP_RATIO = 2.5;
  * @param dbBytes 最近一次实测的整库 JSON 字符数（0 表示还没量过，只按步数封顶）
  */
 export function trimUndoStack<T>(stack: T[], dbBytes: number): void {
+  const len = stack.length;
+  if (len <= 1) return;
   const stepBytes = dbBytes * SNAPSHOT_HEAP_RATIO;
-  while (
-    stack.length > 1 &&
-    (stack.length > UNDO_STEPS || stack.length * stepBytes > UNDO_BUDGET_BYTES)
-  ) {
-    stack.shift();
-  }
+  // 先按上限算保留几条，再对浮点边界做邻位校正，最后一次性 splice
+  //（以前循环 shift 每次 O(n) 搬数组，超预算几十步就要搬几千个元素）
+  let keep = Math.min(len, UNDO_STEPS);
+  if (stepBytes > 0) keep = Math.min(keep, Math.floor(UNDO_BUDGET_BYTES / stepBytes));
+  keep = Math.max(1, keep);
+  while (keep > 1 && (keep > UNDO_STEPS || keep * stepBytes > UNDO_BUDGET_BYTES)) keep--;
+  while (keep + 1 <= len && keep + 1 <= UNDO_STEPS && (keep + 1) * stepBytes <= UNDO_BUDGET_BYTES) keep++;
+  if (keep < len) stack.splice(0, len - keep);
 }
 
 /**

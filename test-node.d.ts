@@ -9,6 +9,10 @@ declare module "node:fs" {
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function utimesSync(path: string, atime: Date, mtime: Date): void;
   export function existsSync(path: string): boolean;
+  export function readdirSync(
+    path: string,
+    options: { withFileTypes: true },
+  ): Array<{ name: string; isDirectory(): boolean }>;
   export function readFileSync(path: string): Uint8Array;
   export function readFileSync(path: string, encoding: "utf8"): string;
 }
@@ -17,4 +21,13 @@ declare module "node:os" {
 }
 declare module "node:path" {
   export function join(...parts: string[]): string;
+}
+
+declare const process: { cwd(): string; argv: string[]; env: Record<string, string | undefined> };
+
+declare module "node:vm" {
+  export class Script {
+    constructor(code: string);
+  }
+  export function runInNewContext(code: string, sandbox?: Record<string, unknown>): unknown;
 }
