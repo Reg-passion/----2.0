@@ -47,6 +47,7 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
     const star = normalizeStar(raw.star);
     if (star) card.star = star;
     if (isCardType(raw.type) && raw.type === "cloze") card.type = "cloze";
+    if (raw.parenOpen === 1 || raw.parenOpen === true) card.parenOpen = 1;
     // 归属先原样带过来，normalizeNote 里再对着本章节表清悬空
     if (typeof raw.chapterId === "string" && raw.chapterId !== "") {
       card.chapterId = raw.chapterId;

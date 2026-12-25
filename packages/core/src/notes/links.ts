@@ -19,6 +19,37 @@ import type {
   Subject,
 } from "../model/db.ts";
 import { cardIndexOf } from "../model/traverse.ts";
+import { findAllDescendants } from "../graph/descendants.ts";
+
+/**
+ * 收集一张图上「指定分支（或整图）」挂着的笔记卡 id：
+ *   - rootId 指向图内真实节点时取它自己 + 全部后代（沿父子线，防环）；否则取全图节点；
+ *   - 只收 aliveIds 里真实存在的卡，跨节点重复挂的同一张卡只收第一次；
+ *   - 返回顺序按 map.nodes 的先后与各节点 cards 的挂载顺序，稳定可预期。
+ */
+export function collectBranchCardIds(
+  map: MapDoc,
+  rootId: string | null,
+  aliveIds: ReadonlySet<string>,
+  includeBranch = true,
+): string[] {
+  let scope: Set<string> | null = null;
+  if (rootId && map.nodes.some((n) => n.id === rootId)) {
+    scope = new Set<string>([rootId]);
+    if (includeBranch) for (const id of findAllDescendants(map, rootId)) scope.add(id);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const node of map.nodes) {
+    if (scope && !scope.has(node.id)) continue;
+    for (const id of node.cards ?? []) {
+      if (!id || seen.has(id) || !aliveIds.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
 
 /** 一个关联位置：节点 + 它在哪一章 / 哪张子图 */
 export interface CardLinkSite {

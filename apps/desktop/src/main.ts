@@ -9,63 +9,20 @@
  * 改卡仍回「文字笔记」，不出现第二个编辑器。
  */
 
-import type {
-  Card,
-  CardType,
-  Chapter,
-  DB,
-  MapDoc,
-  Node,
-  NodeRef,
-  Note,
-  Settings,
-  Subject,
-  SubMap,
-  ViewState,
-} from "../../../packages/core/src/model/db.ts";
+import type { CardType, Chapter, DB, MapDoc, Node, NodeRef, Note, Settings, Subject, SubMap, ViewState } from "../../../packages/core/src/model/db.ts";
 import { replaceChildren } from "../../../packages/ui/src/util/dom.ts";
-import {
-  emptyChapter,
-  emptyDB,
-  emptyMapDoc,
-  emptySubject,
-} from "../../../packages/core/src/model/db.ts";
+
+import { emptyChapter, emptyMapDoc, emptySubject } from "../../../packages/core/src/model/db.ts";
 import {
   makeChapterId,
   makeFileId,
   makeNodeId,
   makeSubjectId,
 } from "../../../packages/core/src/model/ids.ts";
-import {
-  collectExportCollapsed,
-  collectLegacyCollapsed,
-  isDBLike,
-  isFutureVersion,
-  normalizeDB,
-  normalizeSettings,
-  normalizeViewState,
-  pruneViewCollapsed,
-  splitTags,
-} from "../../../packages/core/src/model/normalize.ts";
-import {
-  countContent,
-  countsLine,
-  exportFileName,
-  makePreImportSnapshot,
-  parsePreImportSnapshots,
-  pushPreImportSnapshot,
-  serializeExport,
-  snapshotTimeLabel,
-  type PreImportSnapshot,
-} from "../../../packages/core/src/model/export.ts";
-import { mergeIntoDB, type MergeResult } from "../../../packages/core/src/model/merge.ts";
+import { collectLegacyCollapsed, isDBLike, isFutureVersion, normalizeDB, normalizeSettings, normalizeViewState, pruneViewCollapsed, splitTags } from "../../../packages/core/src/model/normalize.ts";
+
 import { createStore } from "../../../packages/core/src/store/createStore.ts";
-import {
-  type DbSizeState,
-  freshDbBytes,
-  markDbChanged,
-  trimUndoStack,
-} from "../../../packages/core/src/store/undo.ts";
+import { trimUndoStack } from "../../../packages/core/src/store/undo.ts";
 import {
   KEYS,
   createDebouncedSaver,
@@ -100,22 +57,7 @@ import {
   isFoldedIn,
   withCollapsedView,
 } from "../../../packages/core/src/graph/collapse.ts";
-import {
-  addRefNode,
-  axisNodes,
-  ensureOverview,
-  findRefNode,
-  JUMP_DEAD,
-  refKey,
-  refSite,
-  refSource,
-  resolveOverview,
-  seedChapterAxis,
-  sweepOverviewRefs,
-  syncOverviewSnapshots,
-  type RefIndexCache,
-  type ResolvedOverview,
-} from "../../../packages/core/src/graph/overview.ts";
+import { addRefNode, axisNodes, ensureOverview, findRefNode, JUMP_DEAD, refSite, refSource, resolveOverview, seedChapterAxis, type RefIndexCache, type ResolvedOverview } from "../../../packages/core/src/graph/overview.ts";
 import {
   activateMask,
   computeMaskMap,
@@ -131,42 +73,10 @@ import {
   setMaskMode,
   toggleDirectChildrenReveal,
 } from "../../../packages/core/src/mask/mask.ts";
-import {
-  addCard,
-  assignToChapter,
-  cardFromText,
-  chaptersOf,
-  createCard,
-  createChapter,
-  createNote,
-  // boot() 里已有删「导图章」的 deleteChapter，这是删「笔记章」的，别名分开
-  deleteChapter as deleteNoteChapter,
-  ensureNotebook,
-  moveCard,
-  moveCardTo,
-  notebookOf,
-  removeCard,
-  renameChapter,
-  setCardType,
-  sortCardsByStar,
-  toggleCardStar,
-  transferCards,
-  updateCardAnswer,
-  updateCardQuestion,
-} from "../../../packages/core/src/notes/notes.ts";
+import { addCard, assignToChapter, chaptersOf, createCard, createChapter, deleteChapter as deleteNoteChapter, ensureNotebook, moveCard, moveCardTo, notebookOf, removeCard, renameChapter, setCardType, sortCardsByStar, toggleCardStar, transferCards, updateCardAnswer, updateCardQuestion } from "../../../packages/core/src/notes/notes.ts";
 import { applyCardRepairs, type CardRepairOp } from "../../../packages/core/src/notes/repair.ts";
-import {
-  REVIEW_STORAGE_KEY,
-  applyReviewResult,
-  enrollCards,
-  mergeReviewEntriesOnDedupe,
-  normalizeReviewBook,
-  selectDueCardIds,
-  selectStuckCardIds,
-  todayDayStr,
-  unenrolledCardIds,
-  type ReviewBook,
-} from "../../../packages/core/src/notes/reviewSchedule.ts";
+import { applyCardSplit } from "../../../packages/core/src/notes/splitCard.ts";
+import { REVIEW_PREFS_STORAGE_KEY, REVIEW_STORAGE_KEY, addDaysToDayStr, applyReviewResult, countCardsDueByDay, enrollCards, mergeReviewEntriesOnDedupe, normalizeReviewBook, normalizeReviewPrefs, restoreReviewEntry, selectDueCardIds, selectNewCardIdsToEnroll, selectStuckCardIds, summarizeReviewScope, todayDayStr, type ReviewBook, type ReviewEntry, type ReviewPrefs } from "../../../packages/core/src/notes/reviewSchedule.ts";
 import {
   applyDuplicateMerge,
   type DedupeMergeChoice,
@@ -174,14 +84,11 @@ import {
 import {
   cardIdsOf,
   cardsOfNode,
+  collectBranchCardIds,
   dropCardRefs,
   setNodeCards,
 } from "../../../packages/core/src/notes/links.ts";
-import {
-  lineBlockToCard,
-  type ParsedBlock,
-  type PasteMode,
-} from "../../../packages/core/src/import/paste.ts";
+
 import { searchAll, type SearchResult } from "../../../packages/core/src/search/search.ts";
 import { CanvasView } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import type {
@@ -192,10 +99,7 @@ import type {
 } from "../../../packages/ui/src/canvas/CanvasView.ts";
 import { CardPeek } from "../../../packages/ui/src/note/CardPeek.ts";
 import { openCardPicker } from "../../../packages/ui/src/note/CardPicker.ts";
-import {
-  openRefPicker,
-  type RefPickSource,
-} from "../../../packages/ui/src/canvas/RefPicker.ts";
+import { openRefPicker } from "../../../packages/ui/src/canvas/RefPicker.ts";
 import { pickJumpTarget } from "../../../packages/ui/src/canvas/JumpPicker.ts";
 import { NoteView } from "../../../packages/ui/src/note/NoteView.ts";
 import { ContextMenu, type MenuItem } from "../../../packages/ui/src/ui/ContextMenu.ts";
@@ -203,15 +107,8 @@ import { PasteImport } from "../../../packages/ui/src/ui/PasteImport.ts";
 import { GlobalSearch } from "../../../packages/ui/src/ui/GlobalSearch.ts";
 import { focusableIn } from "../../../packages/ui/src/ui/a11y.ts";
 import { closeTopLayer, pushLayer, removeLayer } from "../../../packages/ui/src/ui/layerStack.ts";
-import {
-  alertDialog,
-  askSideBlocks,
-  askText,
-  choiceDialog,
-  confirmDialog,
-  showTextDialog,
-} from "../../../packages/ui/src/ui/dialogs.ts";
-import { copyText, saveTextFile } from "../../../packages/ui/src/ui/exportFile.ts";
+import { alertDialog, askSideBlocks, askText, confirmDialog } from "../../../packages/ui/src/ui/dialogs.ts";
+
 import {
   enterChapterScope,
   layoutFor,
@@ -220,68 +117,15 @@ import {
   type ScopeTarget,
 } from "./scope.ts";
 import { addChapterToSubject } from "./newChapter.ts";
+import { icon } from "./icons.ts";
+import { demoDB } from "./demoData.ts";
+
+import { subjectsOf, defaultDeckChapter, blocksToCards, overviewSources, segmentOfChapter, sweepAllOverviews } from "./dataHelpers.ts";
+import { setText, setDisplay, setDisabled, mobileBtn, phoneNavBtn, railAddRow, noBranchCardsAlert } from "./uiBasics.ts";
+import { createHistoryController, type UndoScope } from "./historyController.ts";
+import { createImportExportController } from "./importExportController.ts";
 
 // ─────────────────────────── 图标 ───────────────────────────
-
-type IconName =
-  | "undo"
-  | "redo"
-  | "back"
-  | "more"
-  | "plus"
-  | "minus"
-  | "fit"
-  | "layout"
-  | "shape"
-  | "eye"
-  | "rail"
-  | "center"
-  | "sun"
-  | "moon"
-  | "search";
-
-const ICONS: Record<IconName, string[]> = {
-  undo: ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"],
-  redo: ["m15 14 5-5-5-5", "M20 9H9.5a5.5 5.5 0 0 0 0 11H13"],
-  // 直箭头：和弧形的撤销箭头拉开，不会被当成「退一步操作」
-  back: ["M19 12H5", "m11 18-6-6 6-6"],
-  more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
-  plus: ["M12 5v14", "M5 12h14"],
-  minus: ["M5 12h14"],
-  fit: [
-    "M8 3H5a2 2 0 0 0-2 2v3",
-    "M16 3h3a2 2 0 0 1 2 2v3",
-    "M8 21H5a2 2 0 0 1-2-2v-3",
-    "M16 21h3a2 2 0 0 0 2-2v-3",
-  ],
-  layout: [
-    "M3 3h7v9H3z",
-    "M14 3h7v5h-7z",
-    "M14 12h7v9h-7z",
-    "M3 16h7v5H3z",
-  ],
-  // 一级缩进的三行：排版方式的入口
-  shape: ["M4 6h8", "M8 12h11", "M12 18h7"],
-  eye: [
-    "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z",
-    "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z",
-  ],
-  sun: [
-    "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z",
-    "M12 2v2.5",
-    "M12 19.5V22",
-    "M2 12h2.5",
-    "M19.5 12H22",
-    "M4.9 4.9l1.8 1.8",
-    "M17.3 17.3l1.8 1.8",
-    "M17.3 6.7l1.8-1.8",
-    "M4.9 19.1l1.8-1.8",
-  ],
-  moon: ["M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"],
-  rail: ["M3.5 6.5A2.5 2.5 0 0 1 6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z", "M9.5 4v16"],
-  center: ["M12 3.5V6", "M12 18v2.5", "M3.5 12H6", "M18 12h2.5", "M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Z"],
-  search: ["M10.5 4.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z", "m15 15 4.5 4.5"],
-};
 
 /**
  * 字号档 → 字阶倍率
@@ -314,133 +158,7 @@ const TIMELINE_MODE: (typeof LAYOUT_MODES)[number] = {
   hint: "时间节点横排成一条主轴，各段知识点垂在自己下面",
 };
 
-function icon(name: IconName): SVGSVGElement {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.8");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  for (const d of ICONS[name]) {
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", d);
-    svg.append(path);
-  }
-  return svg;
-}
-
 // ─────────────────────────── 示例数据 ───────────────────────────
-
-function demoDB(): DB {
-  const db = emptyDB();
-  const sid = makeSubjectId();
-  const cid = makeChapterId();
-
-  const subject = emptySubject(sid, "政治");
-  const chapter = emptyChapter(cid, "导论 马克思主义中国化时代化");
-
-  const rootId = makeNodeId();
-  const aId = makeNodeId();
-  const a2Id = makeNodeId();
-  const bId = makeNodeId();
-  const b2Id = makeNodeId();
-  const cId = makeNodeId();
-
-  chapter.map = {
-    nodes: [
-      {
-        id: rootId,
-        text: "为什么要马克思主义中国化时代化",
-        x: 60,
-        y: 300,
-        raw: 1,
-        sides: ["中心卡 · 题干"],
-      },
-      { id: aId, text: "是马克思主义理论本身发展的内在要求", x: 420, y: 165 },
-      {
-        id: a2Id,
-        text: "马克思主义只有实现中国化时代化，才能不断发展自身，始终保持蓬勃生机和旺盛活力",
-        x: 780,
-        y: 140,
-      },
-      { id: bId, text: "是解决中国实际问题的客观需要", x: 420, y: 340 },
-      {
-        id: b2Id,
-        text: "只有与中国国情相结合，与时代发展同进步，马克思主义才能真正解决中国实际问题",
-        x: 780,
-        y: 320,
-      },
-      {
-        id: cId,
-        text: "时代不同，国情不同：马克思主义诞生于 19 世纪发达资本主义国家，传到中国时是 20 世纪落后的农业大国",
-        x: 420,
-        y: 500,
-      },
-    ],
-    links: [
-      { from: rootId, to: aId },
-      { from: aId, to: a2Id },
-      { from: rootId, to: bId },
-      { from: bId, to: b2Id },
-      { from: rootId, to: cId },
-    ],
-  };
-
-  // 随身记：一科一本，问答 + 挖空混排
-  const book = createNote("随身记");
-  const c1 = createCard(
-    "为什么要马克思主义中国化时代化？",
-    "第一，是马克思主义理论本身发展的内在要求。\n第二，是解决中国实际问题的客观需要。",
-    "basic",
-  );
-  c1.star = 1;
-  const c2 = createCard(
-    "资本主义工商业的社会主义改造采取了什么方法？",
-    "用（和平赎买）的方法，采取从低级到高级的（国家资本主义）过渡形式。",
-    "basic",
-  );
-  c2.star = 1;
-  book.cards.push(
-    c1,
-    createCard(
-      "内在要求",
-      "马克思主义只有实现（中国化时代化），才能不断发展（自身），始终保持蓬勃生机和旺盛活力。",
-      "cloze",
-    ),
-    createCard(
-      "客观需要",
-      "只有与（中国国情）相结合，与（时代发展）同进步，马克思主义才能真正解决中国实际问题。",
-      "cloze",
-    ),
-    createCard(
-      "资本主义工商业的改造",
-      "第一，用（　　）的方法改造资本主义工商业。\n第二，采取从低级到高级的（国家资本主义）的过渡形式。\n第三，把资本主义工商业者改造成为自食其力的社会主义劳动者。",
-      "cloze",
-    ),
-    c2,
-  );
-  book.updatedAt = Date.now();
-
-  subject.notes[book.id] = book;
-  subject.chapters[cid] = chapter;
-  subject.order = [cid];
-
-  db.subjects[sid] = subject;
-  db.subjectOrder = [sid];
-  return db;
-}
-
-// ─────────────────────────── 导入上限 ───────────────────────────
-
-/**
- * 备份文件的大小闸（32MB ≈ 一千两百年节点的库还要多两百倍）
- *
- * 挑文件这一步在安卓上是系统选择器，accept 拦不住人从「微信文件」里选中视频或 PDF；
- * 整份读进内存再 JSON.parse， WebView 会直接冻死在那一下，看起来像应用崩了。
- */
-const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
 
 // ─────────────────────────── 启动 ───────────────────────────
 
@@ -560,23 +278,6 @@ function boot(): void {
   let lastError: string | null = null;
   /** 最近一次没被接住的异常原文，点开徽标才看 */
   let lastErrorDetail = "";
-  /**
-   * 最近一次量到的整库 JSON 字符数：撤销栈的内存预算按它乘系数估。
-   *
-   * ★ 初始值故意是 0（= 还没量过），不再为了量长度在首帧前把整个库 stringify 一遍。
-   *   core/store/undo.ts:26 约定 0 表示「只按步数封顶」，trimUndoStack 里 stepBytes 会是 0、
-   *   预算那条永不触发，所以不会误删撤销栈；真值在第一次写库时由 saveJSONMeasured 带回，
-   *   导入 / 整库替换另有 refreshDbBytes() 立即补量。
-   */
-  /**
-   * ★ stale：库改了，这个尺寸就作数。
-   *
-   *   存盘有 400ms 防抖，大改动之后到下次存盘之间，量到的还是改之前的尺寸 ——
-   *   库已经胀了一倍，撤销预算却还按老尺寸放行，历史栈就会超出堆预算
-   *   （一步是一份整库对象图，手机上超预算就是 OOM）。
-   *   标成过期后，裁剪前现量一次（见 trimUndo）。
-   */
-  const dbSize: DbSizeState = { bytes: 0, stale: false };
   const saver = createDebouncedSaver((dirtyKeys: ReadonlySet<SaveKey>) => {
     try {
       // 只写这一趟脏的键：点一下卡片只该写 view 那几十字节，不该把整库重序列化一遍。
@@ -611,20 +312,10 @@ function boot(): void {
       queueMicrotask(paintSaveState);
     }
   }, 400);
-
-  // ── 撤销 / 重做（内容级快照；逐字符改卡不进历史，批量导入进） ──
-  // 导图与笔记各一条栈：在笔记页按 Ctrl+Z 不该把上一次导图操作退掉
-  type UndoScope = "map" | "note";
-  const undoStacks: Record<UndoScope, HistoryStep[]> = { map: [], note: [] };
-  const redoStacks: Record<UndoScope, HistoryStep[]> = { map: [], note: [] };
   const activeUndoScope = (): UndoScope => (viewStore.get().pane === "note" ? "note" : "map");
 
   // ── 当前定位 ──
   /** 切到某科时造卡台默认落到哪一章：第一枚章；没章 → null（界面引导建章） */
-  function defaultDeckChapter(subject: Subject): string | null {
-    const book = notebookOf(subject);
-    return book ? chaptersOf(book)[0]?.id ?? null : subject.order[0] ?? null;
-  }
 
   function subjectNow(db: DB = dbStore.get()): Subject | null {
     const id = viewStore.get().current.subjectId;
@@ -1139,11 +830,25 @@ function boot(): void {
   const maskInfo = document.createElement("span");
   maskInfo.className = "mm-mask-info";
 
+  const branchStudyBtn = document.createElement("button");
+  branchStudyBtn.type = "button";
+  branchStudyBtn.className = "mm-btn";
+  branchStudyBtn.dataset.role = "mask-branch-cards";
+  branchStudyBtn.textContent = "抽背挂卡";
+  branchStudyBtn.addEventListener("click", () => startBranchCardReviewFromScope());
+
+  const branchEnrollBtn = document.createElement("button");
+  branchEnrollBtn.type = "button";
+  branchEnrollBtn.className = "mm-btn";
+  branchEnrollBtn.dataset.role = "mask-branch-enroll";
+  branchEnrollBtn.textContent = "挂卡入回炉";
+  branchEnrollBtn.addEventListener("click", () => enrollBranchCardsFromScope());
+
   const maskHint = document.createElement("span");
   maskHint.className = "mm-mask-hint";
   maskHint.textContent = "单击揭示 · 长按揭示整支";
 
-  maskToolbar.append(maskModeSel, maskAllBtn, revealAllBtn, maskInfo, maskHint);
+  maskToolbar.append(maskModeSel, maskAllBtn, revealAllBtn, branchStudyBtn, branchEnrollBtn, maskInfo, maskHint);
 
   // 关联总图的常驻操作条：这条图怎么长起来，得一眼看得见，不能埋在右键菜单里。
   // 复习时整条收掉 —— 抽背现场不该同时是编辑现场（和手机上那颗 ＋ 同一套口径）。
@@ -1210,18 +915,6 @@ function boot(): void {
   mobileBar.className = "mm-mobile-bar";
   mobileBar.setAttribute("aria-label", "移动端操作");
 
-  function mobileBtn(name: IconName, label: string, extra = ""): HTMLButtonElement {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = extra ? `mm-mobile-btn ${extra}` : "mm-mobile-btn";
-    btn.setAttribute("aria-label", label);
-    const text = document.createElement("span");
-    text.className = "mm-mobile-label";
-    text.textContent = label;
-    btn.append(icon(name), text);
-    return btn;
-  }
-
   const mobileRailBtn = mobileBtn("rail", "目录");
   const mobileUndoBtn = mobileBtn("undo", "撤销");
   const mobileRedoBtn = mobileBtn("redo", "重做");
@@ -1234,16 +927,6 @@ function boot(): void {
 
   // 手机上图总是比屏幕大：看全局、回到正在看的那张卡，得有个常驻出口，
   // 不能藏进菜单里（藏进去就等于没有）。
-  function phoneNavBtn(name: IconName, label: string, on: () => void): HTMLButtonElement {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "mm-phone-nav-btn";
-    b.title = label;
-    b.setAttribute("aria-label", label);
-    b.append(icon(name));
-    b.addEventListener("click", on);
-    return b;
-  }
 
   const phoneNav = document.createElement("div");
   phoneNav.className = "mm-phone-nav";
@@ -1441,25 +1124,65 @@ function boot(): void {
   // ── 卡库模块 ──
   // 回炉排期独立存 mindmap2-review-v1：不进内容库、不占内容 Ctrl+Z 撤销栈、不参与备份合并冲突；
   // 卡被删了对应的排期项无害留存（选队列时只扫现存卡 id），以后同 id 恢复时排期也还在。
-  let reviewBook: ReviewBook = (() => {
-    try {
-      const raw = storage.getItem(REVIEW_STORAGE_KEY);
-      return normalizeReviewBook(raw ? JSON.parse(raw) : null);
-    } catch {
-      return normalizeReviewBook(null);
-    }
-  })();
-  const saveReviewBook = (): void => {
+  const loadedReview = loadJSON<unknown>(storage, REVIEW_STORAGE_KEY);
+  if (!loadedReview.ok && loadedReview.error) {
+    queueAlert(loadedReview.error, "回炉排期读不出来");
+  }
+  let reviewBook: ReviewBook = normalizeReviewBook(loadedReview.value);
+  let reviewSavePending = false;
+  let reviewSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let reviewSaveRetried = false;
+  const writeReviewNow = (): boolean => {
     try {
       storage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(reviewBook));
+      reviewSavePending = false;
+      reviewSaveRetried = false;
+      return true;
     } catch {
-      // 存储满或被禁用时本轮排期留在内存里跑完，下次写库再尝试落盘
+      reviewSavePending = true;
+      return false;
     }
   };
+  const saveReviewBook = (): void => {
+    if (reviewSaveTimer) {
+      clearTimeout(reviewSaveTimer);
+      reviewSaveTimer = null;
+    }
+    if (writeReviewNow()) return;
+    // 写失败只重试一次 5s 延迟（不无限轮询耗电）；脏标记保留，关页/切后台前再试一次
+    if (!reviewSaveRetried) {
+      reviewSaveRetried = true;
+      reviewSaveTimer = setTimeout(() => {
+        reviewSaveTimer = null;
+        writeReviewNow();
+      }, 5000);
+    }
+  };
+  window.addEventListener("pagehide", () => {
+    if (reviewSaveTimer) {
+      clearTimeout(reviewSaveTimer);
+      reviewSaveTimer = null;
+    }
+    if (reviewSavePending) writeReviewNow();
+  });
+  /** 回炉排期撤销栈（独立于内容 Ctrl+Z 栈，最多 50 步）：prev 为 undefined 表示判前未入池 */
+  const reviewUndoStack: Array<{ cardId: string; prev: ReviewEntry | undefined }> = [];
   const reviewScopeCards = (subjectId: string, chapterId: string | null) => {
     const note = noteOf(subjectId);
     if (!note) return [];
     return chapterId ? note.cards.filter((c) => c.chapterId === chapterId) : note.cards;
+  };
+
+  // 回炉偏好独立存 mindmap2-review-prefs-v1：不进内容库、不占撤销栈，写失败也不阻塞背诵
+  let reviewPrefs: ReviewPrefs = normalizeReviewPrefs(
+    loadJSON<unknown>(storage, REVIEW_PREFS_STORAGE_KEY).value,
+  );
+  const saveReviewPrefs = (): void => {
+    try {
+      storage.setItem(REVIEW_PREFS_STORAGE_KEY, JSON.stringify(reviewPrefs));
+    } catch {
+      // 偏好记不住只退回默认，不弹错打断复习
+    }
   };
 
   const noteView = new NoteView({
@@ -1553,25 +1276,47 @@ function boot(): void {
           if (!note) return;
           if (patch.question !== undefined) updateCardQuestion(note, cardId, patch.question);
           if (patch.answer !== undefined) updateCardAnswer(note, cardId, patch.answer);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
       },
       onSetCardType: (cardId, type, subjectId) => {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) setCardType(note, cardId, type);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
+      },
+      onSetParenOpen: (cardId, parenOpen, subjectId) => {
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          const card = note?.cards.find((c) => c.id === cardId);
+          if (!card) return;
+          if (parenOpen) card.parenOpen = 1;
+          else delete card.parenOpen;
+          // 显示/遮词偏好不动 note.updatedAt（不把「查重」计数缓存白失效一次）
+        }, false, { subjectId, overviewSync: false });
+      },
+      onSplitCard: (cardId, children, subjectId) => {
+        let ids: string[] = [];
+        // record=true：拆卡涉及多张子卡与节点挂接迁移，必须整批只占一步撤销（Ctrl+Z 退回原卡）
+        mutateDB((db) => {
+          const subject = subjectOf(subjectId, db);
+          const note = noteOf(subjectId, db);
+          if (!subject || !note) return;
+          const res = applyCardSplit(note, subject, cardId, children);
+          if (res) ids = res.ids;
+        });
+        return ids;
       },
       onToggleStar: (cardId, subjectId) => {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) toggleCardStar(note, cardId);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
       },
       onSortCardsByStar: (subjectId) => {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) sortCardsByStar(note);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
       },
       onRepairCards: (ops: CardRepairOp[], subjectId: string): number => {
         let changed = 0;
@@ -1579,7 +1324,7 @@ function boot(): void {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) changed = applyCardRepairs(note, ops);
-        });
+        }, true, { subjectId, overviewSync: false });
         return changed;
       },
       onMergeDuplicateCards: (
@@ -1612,9 +1357,8 @@ function boot(): void {
         const cards = reviewScopeCards(subjectId, chapterId);
         const today = todayDayStr();
         return {
-          due: selectDueCardIds(reviewBook, cards, today).length,
-          stuck: selectStuckCardIds(reviewBook, cards).length,
-          unenrolled: unenrolledCardIds(reviewBook, cards).length,
+          ...summarizeReviewScope(reviewBook, cards, today),
+          tomorrow: countCardsDueByDay(reviewBook, cards, addDaysToDayStr(today, 1)),
         };
       },
       onGetReviewIds: (subjectId: string, chapterId: string | null, mode: "due" | "stuck") => {
@@ -1626,13 +1370,45 @@ function boot(): void {
       },
       onRecordReview: (cardId: string, result: "known" | "stuck", subjectId: string) => {
         const note = noteOf(subjectId);
-        if (!note || !note.cards.some((c) => c.id === cardId)) return;
+        if (!note || !note.cards.some((c) => c.id === cardId)) return false;
+        reviewUndoStack.push({
+          cardId,
+          prev: Object.prototype.hasOwnProperty.call(reviewBook.items, cardId)
+            ? reviewBook.items[cardId]
+            : undefined,
+        });
+        if (reviewUndoStack.length > 50) reviewUndoStack.shift();
         reviewBook = applyReviewResult(reviewBook, cardId, result, todayDayStr());
         saveReviewBook();
+        return true;
       },
-      onEnrollReview: (subjectId: string, chapterId: string | null, when: "today" | "tomorrow") => {
+      onUndoReview: (cardId: string, subjectId: string) => {
+        const top = reviewUndoStack[reviewUndoStack.length - 1];
+        if (!top || top.cardId !== cardId) return false;
+        const note = noteOf(subjectId);
+        if (!note || !note.cards.some((c) => c.id === cardId)) return false;
+        reviewUndoStack.pop();
+        reviewBook = restoreReviewEntry(reviewBook, cardId, top.prev);
+        saveReviewBook();
+        return true;
+      },
+      onResetReviewUndo: () => {
+        reviewUndoStack.length = 0;
+      },
+      onGetReviewRetryGap: () => reviewPrefs.retryGap,
+      onSetReviewRetryGap: (gap) => {
+        reviewPrefs = normalizeReviewPrefs({ retryGap: gap });
+        saveReviewPrefs();
+      },
+      onEnrollReview: (
+        subjectId: string,
+        chapterId: string | null,
+        when: "today" | "tomorrow",
+        limit?: number,
+      ) => {
         const cards = reviewScopeCards(subjectId, chapterId);
-        const ids = unenrolledCardIds(reviewBook, cards);
+        // 限量批次按星标优先（★★ → ★ → 无星）挑新卡；不传 limit 表示用户明确选「全部一次加入」
+        const ids = selectNewCardIdsToEnroll(reviewBook, cards, limit);
         reviewBook = enrollCards(reviewBook, ids, todayDayStr(), when);
         saveReviewBook();
         return ids.length;
@@ -1641,13 +1417,13 @@ function boot(): void {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) moveCard(note, cardId, direction);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
       },
       onReorderCard: (cardId, toIndex, subjectId) => {
         mutateDB((db) => {
           const note = noteOf(subjectId, db);
           if (note) moveCardTo(note, cardId, toIndex);
-        }, false);
+        }, false, { subjectId, overviewSync: false });
       },
       onCreateChapter: (name, cardIds, subjectId) => {
         let id = "";
@@ -1700,6 +1476,38 @@ function boot(): void {
     },
   });
 
+  // 撤销/重做与写库收口已抽成独立控制器（原位置函数声明提前提升；这里所有立即调用点都在本行之后）
+  const { dbSize, undoStacks, redoStacks, refreshDbBytes, mutateDB, undo, redo } = createHistoryController({
+    dbStore,
+    viewStore,
+    activeUndoScope,
+    batchRender,
+    saver,
+    ensureSelection,
+    noteView,
+  });
+
+  const { exportDataFile, pickImportFile, preImportEntries, revertImportFlow } = createImportExportController({
+    noteView,
+    dbStore,
+    viewStore,
+    getReviewBook: () => reviewBook,
+    setReviewBook: (next) => { reviewBook = next; },
+    getImportInput: () => importInput,
+    setImportInput: (el) => { importInput = el; },
+    mutateDB,
+    refreshDbBytes,
+    reviewUndoStack,
+    saveReviewBook,
+    batchRender,
+    chapterLayoutModes,
+    pruneCollapsed,
+    ensureSelection,
+    saver,
+    canvas,
+    storage,
+  });
+
   // ── 浮层 ──
   const contextMenu = new ContextMenu();
   const pasteImport = new PasteImport();
@@ -1713,177 +1521,6 @@ function boot(): void {
     },
     onPick: (hit) => openSearchResult(hit),
   });
-
-  // ─────────────────────────── 数据写入 ───────────────────────────
-
-  /**
-   * 一步历史 = 整库快照 + 那一刻的折叠态。
-   * 折叠/展开会把整支子树让位、坐标跟着变（写进库、record=false），而折叠字典存在视图态：
-   * 只回滚几何的话，撤销回来的是「折叠前的坐标 + 折叠后的状态」，卡片大面积重叠、连线穿卡。
-   */
-  interface HistoryStep {
-    db: DB;
-    collapsed: Record<string, boolean>;
-  }
-
-  /**
-   * 快照直接借「更新前的那个 state 对象」，不再自己 structuredClone 一遍。
-   *
-   * store.update 是「深克隆出草稿 → 改草稿 → 整个换掉引用」，旧 state 从这一刻起只有
-   * 这里还指着；全项目对数据的写都在 recipe 里（改的是克隆出来的草稿），界面层只读不写，
-   * 所以旧 state 天然就是一份不会动的快照 —— 少一整份整库深拷贝。
-   * ★ 谁要是绕开 mutateDB / viewStore.update 原地改库里的对象，历史会跟着一起坏。
-   */
-  function stepNow(): HistoryStep {
-    return { db: dbStore.get(), collapsed: viewStore.get().collapsed };
-  }
-
-  function trimUndo(): void {
-    // 一步是一份整库对象图，预算按堆内存折算（见 core/store/undo.ts）；至少留一步
-    // ★ 预算按「改完」的库算：库刚改过（dbSize.stale）就现量一次 ——
-    //   否则 400ms 存盘窗口里还在按改之前的尺寸放行，历史栈会超出堆预算。
-    const bytes = freshDbBytes(dbSize, () => JSON.stringify(dbStore.get()).length);
-    trimUndoStack(undoStacks.map, bytes);
-    trimUndoStack(undoStacks.note, bytes);
-    trimUndoStack(redoStacks.map, bytes);
-    trimUndoStack(redoStacks.note, bytes);
-  }
-
-  /** 导入 / 整库替换后立即重新量一次，让撤销预算按新库收紧，不等 400ms 存盘 */
-  function refreshDbBytes(): void {
-    dbSize.bytes = JSON.stringify(dbStore.get()).length;
-    dbSize.stale = false;
-    trimUndo();
-  }
-
-  function pushHistory(step: HistoryStep, scope: UndoScope): void {
-    undoStacks[scope].push(step);
-    trimUndo();
-    redoStacks[scope].length = 0;
-  }
-
-  /**
-   * 深比较（只用于 JSON 安全数据）
-   *
-   * 遇到第一处不同就返回，不分配整库字符串；空操作才走完整棵树。
-   */
-  function sameValue(a: unknown, b: unknown): boolean {
-    if (Object.is(a, b)) return true;
-    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-    if (Array.isArray(a) || Array.isArray(b)) {
-      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i += 1) {
-        if (!sameValue(a[i], b[i])) return false;
-      }
-      return true;
-    }
-    const ao = a as Record<string, unknown>;
-    const bo = b as Record<string, unknown>;
-    let countA = 0;
-    for (const k in ao) {
-      if (!Object.prototype.hasOwnProperty.call(ao, k)) continue;
-      countA += 1;
-      if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
-      if (!sameValue(ao[k], bo[k])) return false;
-    }
-    let countB = 0;
-    for (const k in bo) {
-      if (Object.prototype.hasOwnProperty.call(bo, k)) countB += 1;
-    }
-    return countA === countB;
-  }
-
-  function mutateDB(recipe: (db: DB) => void, record = true): boolean {
-    const before = dbStore.get();
-    // 历史里的折叠态必须是「改之前」那一份：toggleFold 之类的动作会先改折叠字典再改库，
-    // 到这里再取就只剩改完后的状态，撤销回来卡片坐标对、折叠却还折着
-    const collapsedBefore = viewStore.get().collapsed;
-    const scope = activeUndoScope();
-    let changed = false;
-    // 渲染要按栈里有没有东西来决定撤销键可用态；一圈 batchRender 把「改库 + 记账」
-    // 合并成一次刷新，记账挪到确认有变更之后，空操作不再入栈也不再清 redo
-    batchRender(() => {
-      dbStore.update((db) => {
-        recipe(db);
-        // ★ 「变了没有」和「要不要记历史」是两件事，这里分开：
-        //   变了没有 → 决定要不要刷总图快照、要不要落盘（两条路径都要判）
-        //   要不要记历史 → 只由 record 决定
-        // 以前写的是 `!record || !sameValue(db, before)`：record=false（逐字笔记提交）
-        // 时 changed 恒为 true，于是每次按键都会白刷一遍全学科总图快照 + 强制落盘整库，
-        // recipe 早退的空操作（笔记找不到、点同一个章节）也照样走全套。
-        changed = !sameValue(db, before);
-        // 空操作返回 false 让 store 丢弃 draft：保持原 db 引用（引用相等缓存不失效）且不触发订阅刷新
-        if (!changed) return false;
-        // ★ 库变了：之前量到的整库尺寸就作数了（存盘有 400ms 防抖，这期间量到的还是旧尺寸）。
-        //   标一下过期，裁剪历史栈时现量一次，预算按改完的尺寸算。
-        markDbChanged(dbSize);
-        // 内容写入的收口处：总图上引用卡的兜底快照跟着刷成最后一稿。
-        // 各科都刷 —— 跨科搬卡时改的是别人那一科的源卡；索引缓存整趟共用，
-        // 每个源学科只建一次节点索引。
-        const indexCache: RefIndexCache = new Map();
-        for (const sid of db.subjectOrder) {
-          const s = db.subjects[sid];
-          if (s?.overview) syncOverviewSnapshots(s, db, indexCache);
-        }
-      });
-      if (record && changed) pushHistory({ db: before, collapsed: collapsedBefore }, scope);
-    });
-    if (changed) saver.schedule("db");
-    return changed;
-  }
-
-  /**
-   * 全库总图清一遍死引用
-   *
-   * 删卡 / 删章 / 删子图 / 删学科都可能把别人总图里的引用打断 —— 不只本学科那份，
-   * 别的学科的总图也可能引用了刚删掉的东西，所以按全库扫，不只看当前这一科。
-   */
-  function sweepAllOverviews(db: DB): void {
-    const indexCache: RefIndexCache = new Map();
-    for (const sid of db.subjectOrder) {
-      const s = db.subjects[sid];
-      if (s?.overview) sweepOverviewRefs(s, db, indexCache);
-    }
-  }
-
-  function restoreDB(step: HistoryStep): void {
-    batchRender(() => {
-      dbStore.update((db) => {
-        db.schemaVersion = step.db.schemaVersion;
-        db.subjects = step.db.subjects;
-        db.subjectOrder = step.db.subjectOrder;
-      });
-      // 整库换回去了：尺寸按新库重算（跟导入 / 整库替换同一条路）
-      markDbChanged(dbSize);
-      viewStore.update((v) => {
-        v.collapsed = { ...step.collapsed };
-      });
-      ensureSelection();
-      saver.schedule("db");
-      saver.schedule("view");
-    });
-  }
-
-  function undo(): void {
-    // 笔记面板里压着 220ms 没回写的字要先落进库：不然快照一盖回来，那一下编辑就凭空没了
-    noteView.flush();
-    const scope = activeUndoScope();
-    const prev = undoStacks[scope].pop();
-    if (!prev) return;
-    redoStacks[scope].push(stepNow());
-    restoreDB(prev);
-  }
-
-  function redo(): void {
-    noteView.flush();
-    const scope = activeUndoScope();
-    const next = redoStacks[scope].pop();
-    if (!next) return;
-    // 走 pushHistory 之外的路：重做要把现状记回撤销栈，但不能清掉 redoStack 自己
-    undoStacks[scope].push(stepNow());
-    trimUndo();
-    restoreDB(next);
-  }
 
   // ─────────────────────────── 导图操作 ───────────────────────────
 
@@ -2251,6 +1888,13 @@ function boot(): void {
       label: live.cards?.length ? `笔记卡（${live.cards.length} 张）…` : "关联笔记卡…",
       onClick: () => void editNodeCards(nodeId),
     });
+    const branchIdsHere = branchCardIdsForRoot(nodeId);
+    if (branchIdsHere.length > 0) {
+      items.push({
+        label: `抽背本支挂卡（${branchIdsHere.length} 张）`,
+        onClick: () => startBranchCardReviewForRoot(nodeId),
+      });
+    }
 
     // 跳转：这张卡的细节记在别处（自己写的话 + 一枚路标，内容不搬过来）
     if (live.goto) {
@@ -2389,6 +2033,93 @@ function boot(): void {
       // 复习模式先遮关键词，答案仍要点开才看
       review: viewStore.get().mode === "review",
     });
+  }
+
+  // ── 导图复习 ↔ 节点挂卡回炉联动 ──
+  let branchEnrollNotice: string | null = null;
+  let branchEnrollNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function branchCardIdsForRoot(rootId: string | null) {
+    const subject = subjectNow();
+    const map = mapNow();
+    if (!subject || !map) return [];
+    const book = notebookOf(subject);
+    const alive = new Set((book?.cards ?? []).map((c) => c.id));
+    return collectBranchCardIds(map, rootId, alive, true);
+  }
+
+  function branchCardScope() {
+    const st = viewStore.get();
+    const subject = subjectNow();
+    const map = mapNow();
+    const sel = st.selectedNodeId;
+    const rootId =
+      sel && map && map.nodes.some((n) => n.id === sel) ? sel : null;
+    const rootNode = rootId && map ? map.nodes.find((n) => n.id === rootId) ?? null : null;
+    const rootNodeText = (rootNode?.text || "未命名节点").trim();
+    return {
+      subject,
+      rootId,
+      rootNodeText,
+      label: rootNode ? `本支·${rootNodeText.slice(0, 12)}` : "全图挂卡",
+      ids: branchCardIdsForRoot(rootId),
+    };
+  }
+
+  function openBranchCardReview(ids: readonly string[], label: string): void {
+    cardPeek.close();
+    // 切到笔记页（同步触发 renderNow → noteView.setSubjects），再开回炉队列。
+    // 不改 view.mode：导图复习遮字状态与已翻开进度原样保留，点「导图」页签即可接着背导图。
+    viewStore.update((v) => {
+      v.pane = "note";
+      v.notesView = "book";
+    });
+    saver.schedule("view");
+    noteView.flush();
+    noteView.startBranchCardReview(ids, label);
+  }
+
+  function startBranchCardReviewFromScope(): void {
+    const scope = branchCardScope();
+    if (!scope.subject || scope.ids.length === 0) {
+      noBranchCardsAlert(scope.rootId ? "当前这一支" : "当前整张图");
+      return;
+    }
+    openBranchCardReview(scope.ids, scope.label);
+  }
+
+  function startBranchCardReviewForRoot(nodeId: string): void {
+    const map = mapNow();
+    const node = map?.nodes.find((n) => n.id === nodeId);
+    const ids = branchCardIdsForRoot(nodeId);
+    if (ids.length === 0) {
+      noBranchCardsAlert("这一支");
+      return;
+    }
+    const shortText = (node?.text || "未命名节点").trim().slice(0, 12);
+    openBranchCardReview(ids, `本支·${shortText || "挂卡"}`);
+  }
+
+  function enrollBranchCardsFromScope(): void {
+    const scope = branchCardScope();
+    if (!scope.subject || scope.ids.length === 0) {
+      noBranchCardsAlert(scope.rootId ? "当前这一支" : "当前整张图");
+      return;
+    }
+    const newCount = scope.ids.filter(
+      (id) => !Object.prototype.hasOwnProperty.call(reviewBook.items, id),
+    ).length;
+    reviewBook = enrollCards(reviewBook, scope.ids, todayDayStr(), "today");
+    saveReviewBook();
+    branchEnrollNotice =
+      newCount > 0 ? `已新入池 ${newCount} 张` : `已全部在池(${scope.ids.length})`;
+    renderNow();
+    if (branchEnrollNoticeTimer) clearTimeout(branchEnrollNoticeTimer);
+    branchEnrollNoticeTimer = setTimeout(() => {
+      branchEnrollNoticeTimer = null;
+      branchEnrollNotice = null;
+      renderNow();
+    }, 2600);
   }
 
   /** 右键「关联笔记卡」：手工多选，不做任何文字匹配 */
@@ -2714,50 +2445,6 @@ function boot(): void {
   }
 
   /**
-   * 导出全部内容成一个 json
-   *
-   * 带内容库 + 折叠快照；当前章、缩放各在视图态键里，不带出去。
-   */
-  async function exportDataFile(): Promise<void> {
-    // 卡片文字在笔记面板里压着 220ms 才回写，不先冲一下导出的就是旧文本
-    noteView.flush();
-    const db = dbStore.get();
-    const counts = countContent(db);
-    if (counts.subjects === 0) {
-      await alertDialog("还没有学科，导出来只会是个空文件。", "没东西可导出");
-      return;
-    }
-
-    const name = exportFileName(new Date());
-    const text = serializeExport(db, viewStore.get().collapsed);
-    const saved = await saveTextFile(name, text);
-    if (saved.ok) {
-      await alertDialog(
-        `${countsLine(counts)}\n\n已存到${saved.where}：${saved.name ?? name}\n\n` +
-          "折叠状态一起带走，导过去还是这个样子；当前章和缩放不带。\n" +
-          "在别的浏览器或手机上打开「导入数据文件…」读回来即可。",
-        "导出完成",
-      );
-      return;
-    }
-
-    // 落盘失败（宿主没给下载通道）→ 复制 + 把整段文本摊出来让人自己带走
-    const copied = await copyText(text);
-    await showTextDialog({
-      title: `导出：${name}`,
-      message:
-        `${saved.reason}\n\n` +
-        (copied
-          ? "已复制到剪贴板，粘进任意文本文件存成 .json 即可。\n"
-          : "剪贴板也没能用，请长按下面文本框全选复制。\n") +
-        `完整内容（${(new Blob([text]).size / 1024).toFixed(0)} KB）：`,
-      value: text,
-      // 剪贴板已经装上了就别再聚焦：118KB 全选一次，手机上还会把软键盘顶出来
-      selectValue: !copied,
-    });
-  }
-
-  /**
    * 选一个备份文件
    *
    * 常驻复用同一个 input：取消选择不会触发 change，每点一次新建一个的话
@@ -2765,292 +2452,6 @@ function boot(): void {
    * 复用带来的代价是每次要先清 value，否则重复选同一个文件不触发 change。
    */
   let importInput: HTMLInputElement | null = null;
-  function pickImportFile(): void {
-    if (!importInput) {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.accept = "application/json,.json";
-      input.style.display = "none";
-      input.addEventListener("change", () => {
-        const file = input.files?.[0];
-        input.value = "";
-        if (file) void importDataFile(file);
-      });
-      document.body.append(input);
-      importInput = input;
-    }
-    importInput.value = "";
-    importInput.click();
-  }
-
-  async function importDataFile(file: File): Promise<void> {
-    // 覆盖前先把笔记面板压着的改动落进库里，不然这份底里少最后一次编辑
-    noteView.flush();
-    // 手机从微信/文件管理器挑的是 content:// 授权：文件可能还在下载、已被移走，或压根读不到
-    if (file.size > MAX_IMPORT_BYTES) {
-      await alertDialog(
-        `「${file.name}」有 ${(file.size / 1024 / 1024).toFixed(1)} MB，` +
-          `比备份该有的大得多（上限 ${MAX_IMPORT_BYTES / 1024 / 1024} MB）。\n\n` +
-          "请确认挑的是这个应用「导出备份」出来的 .json 文件。",
-        "导入失败",
-      );
-      return;
-    }
-    let text: string;
-    try {
-      text = await file.text();
-    } catch (e) {
-      await alertDialog(
-        `读不到「${file.name}」：${e instanceof Error ? e.message : String(e)}\n\n` +
-          "文件可能还在下载、已经被移走，或者这个窗口没拿到它的读取权限。",
-        "导入失败",
-      );
-      return;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
-    } catch {
-      await alertDialog(`「${file.name}」不是有效的 JSON 文件。`, "导入失败");
-      return;
-    }
-
-    // 更高版本的备份：当前版本读不全它的结构，落盘就等于用旧版重写新档，宁可拒收
-    if (isFutureVersion(parsed)) {
-      await alertDialog(
-        `「${file.name}」来自更高版本的应用，现在导入会把新数据改坏。先升级应用再导入。`,
-        "版本太高",
-      );
-      return;
-    }
-
-    const next = normalizeDB(parsed);
-    if (next.subjectOrder.length === 0) {
-      await alertDialog("文件里没有找到可识别的学科 / 章节。", "导入失败");
-      return;
-    }
-    // 折叠态在 2.0 是视图态：旧备份写在节点上，本机备份放在顶层快照里，两种都捞
-    const collapsed = { ...collectExportCollapsed(parsed), ...collectLegacyCollapsed(parsed) };
-
-    const counts = countContent(next);
-    const had = countContent(dbStore.get());
-
-    // 空库没有「保住现状」可言，走老路直接进
-    if (had.subjects === 0) {
-      const ok = await confirmDialog({
-        title: "导入数据",
-        message: `将导入 ${countsLine(counts)}。`,
-        okText: "导入",
-      });
-      if (!ok) return;
-      applyWholeDB(next, collapsed);
-      await alertDialog(`已导入 ${countsLine(counts)}。`, "导入完成");
-      return;
-    }
-
-    // 库里有内容：合并是推荐落点（不丢东西），覆盖留给「换库」的场合
-    const choice = await choiceDialog({
-      title: "导入数据",
-      message:
-        `将导入 ${countsLine(counts)}，当前库里已有 ${countsLine(had)}。\n\n` +
-        "「合并进来」：备份里多出来的学科 / 章 / 笔记加到现有内容后面，" +
-        "同 ID 的内容两边都有时保持现状不动。\n" +
-        "「整库覆盖」：现在库里的全部换成备份内容；覆盖前自动留一份底，" +
-        "之后可在「学科 / 章管理」里撤回。",
-      okText: "合并进来",
-      altText: "整库覆盖",
-    });
-    if (!choice) return;
-
-    // 两条路都先钉底：合并也可能并进一大堆不想要的东西，撤回是同一条退路
-    const stashed = writePreImportSnapshot();
-    // 钉不上必须说：那句「可以撤回」是用户点整库覆盖的唯一理由
-    const noBackupCover =
-      "\n\n注意：本机存储写不进去，覆盖前的底没能留下，这一步之后撤回不了。";
-    // 合并这条还有会话内的撤销栈兜着，别说成「完全退不回去」
-    const noBackupMerge =
-      "\n\n注意：本机存储写不进去，并入前的底没能留下，「学科 / 章管理」里的撤回用不了；" +
-      "本次会话内按 Ctrl+Z 还能退这一步。";
-
-    if (choice === "alt") {
-      applyWholeDB(next, collapsed);
-      await alertDialog(`已导入 ${countsLine(counts)}。` + (stashed ? "" : noBackupCover), "导入完成");
-      return;
-    }
-
-    const result: MergeResult = {
-      subjects: 0,
-      chapters: 0,
-      cards: 0,
-      same: 0,
-      renamedChapters: 0,
-    };
-    mutateDB((db) => {
-      Object.assign(result, mergeIntoDB(db, next));
-    });
-    refreshDbBytes();
-    await alertDialog(
-      `已并入：新增 ${result.subjects} 个学科、${result.chapters} 章、${result.cards} 张卡` +
-        (result.same > 0 ? `；${result.same} 处两边重复，保持现状。` : "。") +
-        // 同 id 但名字不同的章节：备份里改过的名字没并进来，得让用户知道
-        (result.renamedChapters > 0
-          ? `\n${result.renamedChapters} 个章节 id 相同但名字不同，已保留本地那份名字。`
-          : "") +
-        (stashed
-          ? "\n并错了可到「学科 / 章管理」撤回，或按 Ctrl+Z。"
-          : noBackupMerge),
-      "合并完成",
-    );
-  }
-
-  /** 整库换内容 + 回到干净的一章：导入和撤回走同一条落库路径 */
-  function applyWholeDB(next: DB, collapsed: Record<string, true>): void {
-    batchRender(() => {
-      mutateDB((db) => {
-        db.subjects = next.subjects;
-        db.subjectOrder = next.subjectOrder;
-      });
-      refreshDbBytes();
-      viewStore.update((v) => {
-        // 整库换掉，旧的章形状记忆也一起清掉（避免换回同名章时串档）
-        chapterLayoutModes.clear();
-        setScope(v, { subjectId: null, chapterId: null, subMapId: null }, chapterLayoutModes);
-        v.notesView = "home";
-        v.noteChapter = null;
-        v.collapsed = collapsed;
-        v.pane = "map";
-        v.mode = "edit";
-      });
-      // 换进来的折叠快照可能带着旧库里已删节点的死键，按新库清一遍
-      pruneCollapsed();
-      ensureSelection();
-      saver.schedule("view");
-    });
-    requestAnimationFrame(() => canvas.fit());
-  }
-
-  /**
-   * 覆盖 / 合并前钉一份底
-   *
-   * @returns 有没有真的钉上。钉不上（配额满）时调用方必须如实说，
-   *          不能继续讲「可撤回」——那正是用户唯一退路没了的时候。
-   */
-  /**
-   * 本地存储的总配额（字符数，粗算）
-   * 桌面 Chrome 每个源约 5MiB（1024×1024×5 个字符），安卓 WebView 不定；用保守值，
-   * 留底和正常存档抢的是同一个池子——只按「份数」留的话，库一大、留底一齐全，
-   * 先被挤掉的是正常存盘
-   */
-  function storageBudgetChars(): number {
-    const q = (globalThis as unknown as { __MM_STORAGE_QUOTA?: number }).__MM_STORAGE_QUOTA;
-    return typeof q === "number" && q > 0 ? q : 5 * 1024 * 1024;
-  }
-
-  /** 库里已占的字符数（全部键，含键名） */
-  function usedStorageChars(): number {
-    let n = 0;
-    try {
-      const keys: string[] = [];
-      if (storage.keys) for (const k of storage.keys()) keys.push(k);
-      else {
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k) keys.push(k);
-        }
-      }
-      for (const k of keys) n += k.length + (storage.getItem(k)?.length ?? 0);
-    } catch {
-      n = 0;
-    }
-    return n;
-  }
-
-  /** 一份留底序列化后大概多少字符（序列化失败按 0 算，宁可多留一份） */
-  function snapshotChars(snap: PreImportSnapshot): number {
-    try {
-      return JSON.stringify(snap).length;
-    } catch {
-      return 0;
-    }
-  }
-
-  function writePreImportSnapshot(): boolean {
-    const snap = makePreImportSnapshot(dbStore.get(), viewStore.get().collapsed, Date.now());
-    const prev = readPreImportSnapshots();
-    // 留底总共最多占配额的 60%：先看这一份新底 + 之前已有的留底会不会把池子吃掉
-    const budget = Math.floor(storageBudgetChars() * 0.6);
-    const used = usedStorageChars();
-    const oldChars = prev.reduce((sum, p) => sum + snapshotChars(p), 0);
-    let list = [snap, ...prev].slice(0, 2);
-    // 贪心：从「最新两份」开始，放不下更旧的就只留最新的；
-    // used 里已经含旧的留底，这里只加新的一份
-    if (list.length > 1 && used - oldChars + snapshotChars(snap) + snapshotChars(list[1]!) > budget) {
-      list = list.slice(0, 1);
-    }
-    if (used - oldChars + snapshotChars(snap) > budget) {
-      // 连一份新底都放不下：不留，如实告诉调用方
-      return false;
-    }
-    try {
-      // 新底排最前，旧的往里挤：只留一份的话，连着试错两个文件时第二次覆盖就把唯一退路顶掉了
-      saveJSON(storage, KEYS.preimport, list);
-      return true;
-    } catch {
-      // 两份一起写更容易顶到配额：退化成只留最新这份，也别挡住导入
-      try {
-        saveJSON(storage, KEYS.preimport, snap);
-        return true;
-      } catch {
-        // 留底写不下（配额满）也不该挡住导入：用户已经明确点过「导入并覆盖」
-        return false;
-      }
-    }
-  }
-
-  function readPreImportSnapshots(): PreImportSnapshot[] {
-    return parsePreImportSnapshots(loadJSON<unknown>(storage, KEYS.preimport).value);
-  }
-
-  /** 留底那几项的文案：新的一份叫「上次」，更旧的叫「更早一次」 */
-  function preImportEntries(): Array<{ label: string; snap: PreImportSnapshot }> {
-    const names = ["上次", "更早一次"];
-    const now = new Date();
-    return readPreImportSnapshots().map((snap, i) => ({
-      label: `撤回${names[i] ?? "更早"}导入（${snapshotTimeLabel(snap.at, now)}留底）`,
-      snap,
-    }));
-  }
-
-  /**
-   * 换回导入前那份底
-   *
-   * 换之前把当前内容再钉一次底，所以撤错了还能再撤一次换回来。
-   */
-  async function revertImportFlow(snap: PreImportSnapshot): Promise<void> {
-    const back = countContent(snap.db);
-    const now = countContent(dbStore.get());
-    const ok = await confirmDialog({
-      title: "撤回上次导入",
-      message:
-        `换回 ${snapshotTimeLabel(snap.at, new Date())} 留的底：${countsLine(back)}。\n\n` +
-        `现在库里的 ${countsLine(now)} 会顶掉这份底；撤错了可以再撤一次换回来。`,
-      okText: "换回去",
-      danger: true,
-    });
-    if (!ok) return;
-
-    noteView.flush();
-    const stashed = writePreImportSnapshot();
-    applyWholeDB(snap.db, snap.collapsed);
-    await alertDialog(
-      `已换回 ${countsLine(back)}。` +
-        (stashed
-          ? ""
-          : "\n\n注意：本机存储写不进去，换回来之前那份内容没能钉底；" +
-            "想再换回去只能靠「导出备份」了。"),
-      "撤回完成",
-    );
-  }
 
   async function createSubjectFlow(): Promise<void> {
     const name = await askText({
@@ -3506,14 +2907,6 @@ function boot(): void {
    * 科目顺序里可能留着已经删掉的 id（正常路径会清干净，但导入的库不一定），
    * 这儿遇到没了的 id 直接跳过 —— 少一个科目，总比崩掉强。
    */
-  function subjectsOf(db: DB): Subject[] {
-    const out: Subject[] = [];
-    for (const id of db.subjectOrder) {
-      const s = db.subjects[id];
-      if (s) out.push(s);
-    }
-    return out;
-  }
 
   function overviewFor(subject: Subject, raw: MapDoc, indexCache?: RefIndexCache): ResolvedOverview {
     const db = dbStore.get();
@@ -3619,59 +3012,6 @@ function boot(): void {
    * 别的学科的卡引用 / 跳转时 ref 上带 subjectId，source 上带 subjectName，
    * 挑选器按「学科 · 章」分组，用户一眼知道这张卡从哪儿来。
    */
-  function overviewSources(db: DB, subject: Subject): RefPickSource[] {
-    const map = subject.overview;
-    const out: RefPickSource[] = [];
-    // 总图里已经挂着哪些源卡：先摊成一张表
-    // ★ 以前是对每张源卡都 findRefNode 线性扫一遍总图节点（源卡 N 张 × 总图节点 M 个），
-    //   挑一次卡就是 N×M 次比较，几千张卡时肉眼可见地卡。
-    const inMapKeys = new Set<string>();
-    for (const n of map?.nodes ?? []) {
-      if (n.ref) inMapKeys.add(refKey(n.ref, subject.id));
-    }
-    const owners: Subject[] = [subject];
-    for (const sid of db.subjectOrder) {
-      const s = db.subjects[sid];
-      if (s && s.id !== subject.id) owners.push(s);
-    }
-    for (const owner of owners) {
-      const foreign = owner.id !== subject.id;
-      owner.order.forEach((cid, tone) => {
-        const ch = owner.chapters[cid];
-        if (!ch) return;
-        const docs: Array<{ fid: string | null; name: string; doc: MapDoc }> = [
-          { fid: null, name: "章主图", doc: ch.map },
-        ];
-        for (const fid of ch.subMapOrder) {
-          const sub = ch.subMaps[fid];
-          if (sub) docs.push({ fid, name: sub.name, doc: sub });
-        }
-        for (const d of docs) {
-          for (const n of d.doc.nodes) {
-            // 本学科的卡也不写 subjectId：挑选器的 sameRef/refKey 不带 selfId，
-            // 写了就会和库里存的 ref（不带）对不上 —— 见 C13
-            const ref: NodeRef = d.fid
-              ? { chapterId: cid, nodeId: n.id, subMapId: d.fid, ...(foreign ? { subjectId: owner.id } : null) }
-              : { chapterId: cid, nodeId: n.id, ...(foreign ? { subjectId: owner.id } : null) };
-            const pick: RefPickSource = {
-              ref,
-              text: n.text,
-              chapterName: ch.name,
-              fileName: d.name,
-              tone,
-              // selfId 传本学科 id：库里存的引用可能带本学科的 subjectId（规范化会留着），
-              // 挑卡器的 ref 不带 —— 不归一就认不出「已经在图上」
-              inMap: inMapKeys.has(refKey(ref, subject.id)),
-              hasSide: Boolean(n.sides?.length),
-            };
-            if (foreign) pick.subjectName = owner.name;
-            out.push(pick);
-          }
-        }
-      });
-    }
-    return out;
-  }
 
   /**
    * 从章里右键进挑选器时，默认挂到哪一段
@@ -3679,16 +3019,6 @@ function boot(): void {
    * 认的是「这一章已经有卡挂在上面」的那一段，不是时期名 —— 时期名用户可以随便改，
    * 改了之后按名字匹配就会把第二章的卡挂回第一章。找不到就交给框里的默认第一段。
    */
-  function segmentOfChapter(map: MapDoc, chapterId?: string): string | null {
-    if (!chapterId) return null;
-    const parentOf = new Map(map.links.map((l) => [l.to, l.from]));
-    for (const n of map.nodes) {
-      if (n.ref?.chapterId !== chapterId) continue;
-      const pid = parentOf.get(n.id);
-      if (pid && map.nodes.some((p) => p.id === pid && p.axis === 1)) return pid;
-    }
-    return null;
-  }
 
   /**
    * 从各章挑知识点进总图
@@ -3962,11 +3292,6 @@ function boot(): void {
 
   // ─────────────────────────── 随身记操作 ───────────────────────────
 
-  function blocksToCards(blocks: ParsedBlock[], mode: PasteMode = "blocks"): Card[] {
-    if (mode === "lines") return blocks.map((block) => lineBlockToCard(block));
-    return blocks.map((block) => cardFromText(block.text, block.isHeading));
-  }
-
   function importIntoNote(chapterId?: string | null): void {
     const subject = subjectNow();
     if (!subject) return;
@@ -3988,11 +3313,9 @@ function boot(): void {
           const book = ensureNotebook(s);
           book.cards.push(...cards);
           // 从章节视图 / 「全部」+ 当前造卡章导入的，整批直接归进这一章；
-          // 没章（章在导入弹窗开着时被删了）→ 不落未分章：撤回刚推的卡
+          // 没选章、本子还没建章或章在弹窗期间被删 → 保留在「未分章」，绝不把用户刚确认的整批卡静默删掉。
           if (chapterId && chaptersOf(book).some((ch) => ch.id === chapterId)) {
             assignToChapter(book, cards.map((card) => card.id), chapterId);
-          } else {
-            for (const card of cards) removeCard(book, card.id);
           }
           book.updatedAt = Date.now();
         });
@@ -4042,21 +3365,6 @@ function boot(): void {
       });
       row.append(more);
     }
-    return row;
-  }
-
-  function railAddRow(label: string, onPick: () => void): HTMLElement {
-    const row = document.createElement("div");
-    row.className = "mm-rail-item mm-rail-add";
-    const pick = document.createElement("button");
-    pick.type = "button";
-    pick.className = "mm-rail-pick";
-    const text = document.createElement("span");
-    text.className = "mm-rail-text";
-    text.textContent = label;
-    pick.append(icon("plus"), text);
-    pick.addEventListener("click", onPick);
-    row.append(pick);
     return row;
   }
 
@@ -4404,17 +3712,6 @@ function boot(): void {
    *   zoomLabel、fit 之后也写），缓存一份迟早跟真实态脱节，然后该写的写不进去。
    *   读 textContent / style.display / disabled 都是属性读，不触发强制布局。
    */
-  function setText(el: HTMLElement, next: string): void {
-    if (el.textContent !== next) el.textContent = next;
-  }
-
-  function setDisplay(el: HTMLElement, next: string): void {
-    if (el.style.display !== next) el.style.display = next;
-  }
-
-  function setDisabled(el: HTMLButtonElement, next: boolean): void {
-    if (el.disabled !== next) el.disabled = next;
-  }
 
   function renderNow(): void {
     const st = viewStore.get();
@@ -4532,6 +3829,19 @@ function boot(): void {
         maskModeSel.value = mask.mode;
         setText(maskAllBtn, mask.mode === "outline1" ? "只留骨架" : "全部遮住");
         setText(maskInfo, `已翻开 ${p.revealed} / ${p.total}`);
+        const bScope = branchCardScope();
+        setText(
+          branchStudyBtn,
+          bScope.rootId ? `抽背本支挂卡(${bScope.ids.length})` : `抽背全图挂卡(${bScope.ids.length})`,
+        );
+        branchStudyBtn.title = bScope.rootId
+          ? `抽背「${bScope.rootNodeText}」及整支挂的笔记卡（判分计入回炉排期，Z 可撤销；回导图不丢遮字进度）`
+          : "抽背本图全部节点挂的笔记卡；先在图上点选一个节点，这里就变成只抽它那一支";
+        setText(
+          branchEnrollBtn,
+          branchEnrollNotice || (bScope.rootId ? "本支入回炉" : "全图入回炉"),
+        );
+        branchEnrollBtn.title = "把范围内还没入回炉池的挂卡加入今日回炉（已入池的卡排期原样不动）";
         setText(
           maskHint,
           mask.mode === "outline1"
@@ -5142,6 +4452,8 @@ function boot(): void {
 
   // ── 键盘 ──
   window.addEventListener("keydown", (e) => {
+    // 子组件（如回炉背诵的 Z / Ctrl+Z 撤销判分）已消费按键时不再落到全局撤销或画布快捷键
+    if (e.defaultPrevented) return;
     if (document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek")) return;
 
     if (e.key === "Escape" && mobileRailOpen) {

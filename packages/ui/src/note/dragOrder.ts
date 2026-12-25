@@ -31,3 +31,15 @@ export function dropIndexForFilteredRow(
   return prevIdx > from ? prevIdx : prevIdx + 1;
 }
 
+/**
+ * 按缓存好的「其余可见行的垂直中点（视口坐标）」求目标插入位（0..mids.length），零 DOM 读取：
+ * 指针 Y 落在第 i 行中点之上就插到第 i 位，否则顺延，越过上末行则落到末尾。
+ * 纯数值计算，方便单测钉住边界，拖动时调用方只在 DOM 真的换位后重读一次中点。
+ */
+export function dropPosFromMids(mids: readonly number[], y: number): number {
+  for (let i = 0; i < mids.length; i++) {
+    if (y < mids[i]!) return i;
+  }
+  return mids.length;
+}
+

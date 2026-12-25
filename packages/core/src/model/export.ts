@@ -9,6 +9,11 @@
 import type { DB } from "./db.ts";
 import { collectExportCollapsed, isDBLike, isFutureVersion, normalizeDB } from "./normalize.ts";
 import { collectAliveNodeIds } from "./traverse.ts";
+import {
+  isReviewBookShape,
+  normalizeReviewBook,
+  type ReviewBook,
+} from "../notes/reviewSchedule.ts";
 
 export interface ContentCounts {
   subjects: number;
@@ -63,10 +68,16 @@ export function exportFileName(now: Date): string {
  */
 export interface ExportFile extends DB {
   collapsed?: Record<string, true>;
+  /** 可选：回炉排期簿（独立键 mindmap2-review-v1 的快照）。老版本不认识会原样忽略，不影响 normalizeDB */
+  review?: ReviewBook;
 }
 
 /** 缩进 1 空格：备份要能 diff，但 145KB 的图压成一行没法看 */
-export function serializeExport(db: DB, collapsed: Record<string, boolean>): string {
+export function serializeExport(
+  db: DB,
+  collapsed: Record<string, boolean>,
+  review?: ReviewBook,
+): string {
   const known = collectAliveNodeIds(db);
 
   const snapshot: Record<string, true> = {};
@@ -75,8 +86,19 @@ export function serializeExport(db: DB, collapsed: Record<string, boolean>): str
     if (isCollapsed && known.has(id)) snapshot[id] = true;
   }
 
-  const file: ExportFile = Object.keys(snapshot).length > 0 ? { ...db, collapsed: snapshot } : db;
+  const cleanReview = review ? normalizeReviewBook(review) : undefined;
+  const file: ExportFile = { ...db };
+  if (Object.keys(snapshot).length > 0) file.collapsed = snapshot;
+  if (cleanReview && Object.keys(cleanReview.items).length > 0) file.review = cleanReview;
   return JSON.stringify(file, null, 1);
+}
+
+/** 从备份 JSON 里读回炉排期：没有 review 键或字段形状坏了返回 undefined（调用方据此保留本地排期，绝不误清空） */
+export function collectExportReview(input: unknown): ReviewBook | undefined {
+  if (input == null || typeof input !== "object") return undefined;
+  if (!Object.prototype.hasOwnProperty.call(input, "review")) return undefined;
+  const raw = (input as { review?: unknown }).review;
+  return isReviewBookShape(raw) ? normalizeReviewBook(raw) : undefined;
 }
 
 // ─────────────────────── 导入前的留底 ───────────────────────
@@ -92,16 +114,21 @@ export interface PreImportSnapshot {
   at: number;
   db: DB;
   collapsed: Record<string, true>;
+  /** 导入前的回炉排期：撤回导入时一并退回（旧留底没这个字段则不动排期） */
+  review?: ReviewBook;
 }
 
 export function makePreImportSnapshot(
   db: DB,
   collapsed: Record<string, boolean>,
   at: number,
+  review?: ReviewBook,
 ): PreImportSnapshot {
   const folded: Record<string, true> = {};
   for (const [id, isCollapsed] of Object.entries(collapsed)) if (isCollapsed) folded[id] = true;
-  return { at, db, collapsed: folded };
+  const snap: PreImportSnapshot = { at, db, collapsed: folded };
+  if (review !== undefined) snap.review = normalizeReviewBook(review);
+  return snap;
 }
 
 /** 留底留几份：只留一份的话，第二次整库覆盖就把唯一退路顶掉了，而选错文件往往正是连着试两次 */
@@ -142,7 +169,7 @@ export function parsePreImportSnapshot(raw: unknown): PreImportSnapshot | null {
   // 更高版本的留底：normalizeDB 会剥字段，撤回它等于把新数据改坏
   if (isFutureVersion(v.db)) return null;
   const folded = v.collapsed;
-  return {
+  const snap: PreImportSnapshot = {
     at: typeof v.at === "number" ? v.at : 0,
     db: normalizeDB(v.db),
     collapsed:
@@ -150,6 +177,8 @@ export function parsePreImportSnapshot(raw: unknown): PreImportSnapshot | null {
         ? collectExportCollapsed({ collapsed: folded })
         : {},
   };
+  if (isReviewBookShape(v.review)) snap.review = normalizeReviewBook(v.review);
+  return snap;
 }
 
 /** 留底时间说人话：当天只报时分，跨天再补日期 */

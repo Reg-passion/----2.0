@@ -50,27 +50,61 @@ export function foldedIds(map: MapDoc, collapsed?: CollapseView): Set<string> {
  * @param map  原始画布（不是过滤后的视图！）
  * @returns    id -> true 的集合；没有任何折叠点收起时返回空集合
  */
-export function hiddenByCollapse(map: MapDoc, collapsed?: CollapseView): Set<string> {
-  const hide = new Set<string>();
+export interface CollapseSummary {
+  /** 被收起节点藏住的节点集合（不含折叠点自己） */
+  hidden: Set<string>;
+  /** 每个收起中折叠点对应的 [+N]（展开它能露出几张） */
+  revealCounts: Map<string, number>;
+}
 
-  // 没有任何收起中的节点 → 直接返回，避免无用功
+/**
+ * 一趟算完「折叠隐藏集合 + 各折叠点 [+N]」：共用同一份 folded、邻接表与折叠树。
+ * CanvasView 每趟重绘两个都要读，分开调 hiddenByCollapse + revealCounts 会建 2 次邻接表、2 次折叠树。
+ * 可选传入预先建好的 `adj`（节点 id 集合与 links 相同即可）时不再重复建邻接表。
+ */
+export function summarizeCollapse(
+  map: MapDoc,
+  collapsed?: CollapseView,
+  adj?: Adjacency,
+): CollapseSummary {
+  const hidden = new Set<string>();
+  const counts = new Map<string, number>();
+
   const folded = foldedIds(map, collapsed);
-  if (folded.size === 0) return hide;
+  if (folded.size === 0) return { hidden, revealCounts: counts };
 
-  const adj = buildAdjacency(map);
-  const tree = foldTree(map, adj);
+  const a = adj ?? buildAdjacency(map);
+  const tree = foldTree(map, a);
 
-  // ★ 关键：seen 的语义是「这个节点的子孙已经处理过」，
-  //   与「它要被隐藏」是两件事，必须单独判。否则嵌套折叠点会漏标。
-  // 从上往下传「祖先里有没有收着的」：自己收着只影响它下面那一片，不影响自己
-  // （点谁收谁，它得留着 —— 折叠点自己绝不能被藏掉）。
+  // 从上往下传「祖先里有没有收着的」：自己收着只影响它下面那一片，不影响自己（折叠点自己绝不能被藏掉）
   const foldedAbove = new Map<string, boolean>();
   for (const [id, parentId] of tree) {
     const parentFolded = parentId != null ? foldedAbove.get(parentId) === true : false;
     foldedAbove.set(id, parentFolded || folded.has(id));
-    if (parentFolded) hide.add(id);
+    if (parentFolded) hidden.add(id);
   }
-  return hide;
+
+  const cover = coverCounts(tree, folded);
+  const below = new Map<string, number>();
+  const order = [...tree.keys()];
+  for (let i = order.length - 1; i >= 0; i--) {
+    const id = order[i]!;
+    let sum = 0;
+    for (const kid of a.children.get(id) ?? []) {
+      // 只算折叠树上的孩子：跨枝连线、环上的绕回边不算后代
+      if (tree.get(kid) !== id) continue;
+      sum += below.get(kid) ?? 0;
+      if (cover.get(kid) === 1) sum += 1;
+    }
+    below.set(id, sum);
+  }
+  for (const id of folded) counts.set(id, below.get(id) ?? 0);
+
+  return { hidden, revealCounts: counts };
+}
+
+export function hiddenByCollapse(map: MapDoc, collapsed?: CollapseView): Set<string> {
+  return summarizeCollapse(map, collapsed).hidden;
 }
 
 /**
@@ -189,29 +223,5 @@ export function countRevealable(map: MapDoc, nodeId: string, collapsed?: Collaps
  * 不再逐张折叠卡重扫全图（旧实现是 O(折叠数 × N)）。
  */
 export function revealCounts(map: MapDoc, collapsed?: CollapseView): Map<string, number> {
-  const out = new Map<string, number>();
-  const folded = foldedIds(map, collapsed);
-  if (folded.size === 0) return out;
-
-  const adj = buildAdjacency(map);
-  const tree = foldTree(map, adj);
-  const cover = coverCounts(tree, folded);
-
-  // 从下往上：below(u) = u 的后代里 cover 恰好为 1 的个数（不含 u 自己）
-  const below = new Map<string, number>();
-  const order = [...tree.keys()];
-  for (let i = order.length - 1; i >= 0; i--) {
-    const id = order[i]!;
-    let sum = 0;
-    for (const kid of adj.children.get(id) ?? []) {
-      // 只算折叠树上的孩子：跨枝连线、环上的绕回边不算后代
-      if (tree.get(kid) !== id) continue;
-      sum += below.get(kid) ?? 0;
-      if (cover.get(kid) === 1) sum += 1;
-    }
-    below.set(id, sum);
-  }
-
-  for (const id of folded) out.set(id, below.get(id) ?? 0);
-  return out;
+  return summarizeCollapse(map, collapsed).revealCounts;
 }

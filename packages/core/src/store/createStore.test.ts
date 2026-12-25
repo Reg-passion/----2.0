@@ -248,4 +248,78 @@ describe("createStore 选择器订阅与批量通知", () => {
     patch.a.n = 99;
     expect(s.get().a.n).toBe(2);
   });
+
+  it("update 可选自定义 cloner：只复制要改的分支，只读兄弟引用保留、旧 state 快照不被改动", () => {
+    const s = createStore({
+      subjects: { s1: { note: "旧值", nested: { n: 1 } }, s2: { note: "别科不动", nested: { n: 2 } } },
+      subjectOrder: ["s1", "s2"],
+    });
+    const before = s.get();
+    const subjectBefore = before.subjects.s1;
+    let clonerCalls = 0;
+    s.update(
+      (draft) => {
+        draft.subjects.s1.note = "新值";
+      },
+      (prev) => {
+        clonerCalls++;
+        return {
+          ...prev,
+          subjects: {
+            ...prev.subjects,
+            s1: {
+              ...prev.subjects.s1,
+              nested: { ...prev.subjects.s1.nested },
+            },
+          },
+        };
+      },
+    );
+    const after = s.get();
+    expect(clonerCalls).toBe(1);
+    expect(after.subjects.s1.note).toBe("新值");
+    // 只读兄弟学科保持引用相等（WeakMap 缓存不失效）；改了的分支换了新引用
+    expect(after.subjects.s2).toBe(before.subjects.s2);
+    expect(after.subjects.s1).not.toBe(subjectBefore);
+    expect(after.subjects.s1.nested).not.toBe(subjectBefore.nested);
+    // 历史快照（before）原封不动
+    expect(before.subjects.s1.note).toBe("旧值");
+    expect(subjectBefore.note).toBe("旧值");
+  });
+
+  it("自定义 cloner 下 recipe 返回 false 仍丢弃 draft（不换引用、不通知）", () => {
+    const s = createStore({ list: [{ n: 1 }] });
+    const before = s.get();
+    let calls = 0;
+    s.subscribe(() => { calls++; });
+    const ret = s.update(
+      (draft) => {
+        draft.list[0]!.n = 99;
+        return false;
+      },
+      (prev) => ({ list: prev.list.map((x) => ({ ...x })) }),
+    );
+    void ret;
+    expect(s.get()).toBe(before);
+    expect(s.get().list[0]!.n).toBe(1);
+    expect(calls).toBe(0);
+  });
+
+  it("set 不克隆直接替换引用并通知，batch 内合并通知；旧引用不被后续 update 原地改", () => {
+    const s = createStore<{ box: { v: number } }>({ box: { v: 1 } });
+    let calls = 0;
+    s.subscribe(() => { calls++; });
+    const snapshot = s.get();
+    const incoming = { box: { v: 42 } };
+    s.batch(() => {
+      s.set({ box: { v: 10 } });
+      s.set(incoming);
+    });
+    expect(calls).toBe(1);
+    expect(s.get()).toBe(incoming); // 确实没克隆
+    // 之后再走普通 update（深克隆），不会回头改到 incoming / snapshot
+    s.update((d) => { d.box.v = 43; });
+    expect(incoming.box.v).toBe(42);
+    expect(snapshot.box.v).toBe(1);
+  });
 });

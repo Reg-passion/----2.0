@@ -8,6 +8,7 @@
  */
 
 import {
+  lineBlockToCard,
   parsePastedTextWithMode,
   summarizeBlocks,
   type ParsedBlock,
@@ -167,14 +168,18 @@ export class PasteImport {
         mark.textContent = b.isHeading ? "标题" : String(b.holeCount || "");
 
         if (mode === "lines") {
-          const isCloze = b.holeCount > 0;
+          // 预览直接走最终成卡函数：正面自动生成「请默写…」或背面待补时，预览和落库一字不差
+          const card = lineBlockToCard(b);
+          const isCloze = card.type === "cloze";
           mark.textContent = isCloze ? "挖空" : "问答";
+          const qText = card.question || "（无正面）";
+          const aText = card.answer || "（背面留空待补）";
           const q = document.createElement("span");
           q.className = "mm-paste-q";
-          q.textContent = (b.question ?? "").length > 60 ? (b.question ?? "").slice(0, 60) + "…" : b.question || "（无正面）";
+          q.textContent = qText.length > 60 ? qText.slice(0, 60) + "…" : qText;
           const a = document.createElement("span");
           a.className = "mm-paste-a";
-          a.textContent = (b.answer ?? b.text).length > 90 ? (b.answer ?? b.text).slice(0, 90) + "…" : b.answer ?? b.text;
+          a.textContent = aText.length > 90 ? aText.slice(0, 90) + "…" : aText;
           row.append(mark, q, a);
         } else {
           const text = document.createElement("span");
@@ -213,6 +218,7 @@ export class PasteImport {
     confirmBtn.type = "button";
     confirmBtn.className = "mm-btn primary";
     confirmBtn.textContent = "导入";
+    confirmBtn.title = "确认导入（Ctrl / ⌘ + Enter）";
     confirmBtn.addEventListener("click", async () => {
       const blocks = parsePastedTextWithMode(ta.value, mode);
       if (blocks.length === 0) {
@@ -232,6 +238,14 @@ export class PasteImport {
         blocks,
         mode,
       });
+    });
+
+    // 批量整理讲义时常用键盘：Ctrl/⌘+Enter 不伸手摸鼠标直接导入
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        confirmBtn.click();
+      }
     });
 
     foot.append(previewBtn, confirmBtn);
@@ -304,7 +318,7 @@ const BLOCKS_PLACEHOLDER =
   "把讲义原文粘进来。\n\n自动识别：\n· 空行分段\n· 第一/第二/1./①② 等编号\n· （）括号里的内容 = 挖空";
 
 const LINES_PLACEHOLDER =
-  "每行一张卡，用 | 分列：\n左列（语境/出处，可空） | 右列（这句话）\n\n· 一列：整行当内容（正面留空）\n· 两列以上：前面几列合成左列，最后一列是右列\n· 右列里的（）算挖空 → 生成挖空卡\n　例：井冈山道路 | 走（农村包围城市）、武装夺取政权道路";
+  "每行一张卡，用 | 分列（按 Ctrl/⌘+Enter 直接导入）：\n左列（语境/出处，可空） | 右列（这句话）\n\n· 一列问句：作正面，背面留空待补\n· 一列陈述：自动加「请默写…」正面，整句作背面\n· 两列以上：前面几列合成左列，最后一列是右列\n· 右列里的（）算挖空 → 生成挖空卡\n　例：井冈山道路 | 走（农村包围城市）、武装夺取政权道路";
 
 const SAMPLE_LINES = `1927.8.7 八七会议 | 枪杆子里面出政权
 1935.1 遵义会议 | 第一次独立自主地解决自己的路线问题

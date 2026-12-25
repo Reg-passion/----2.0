@@ -129,4 +129,15 @@ describe("searchAll", () => {
     db.subjects["s_1"]!.chapters["c_1"]!.map.nodes.push({ id: "n_5", text: "ABC 理论", x: 0, y: 0 });
     expect(searchAll(db, "abc").nodeTotal).toBe(1);
   });
+
+  it("节点检索缓存跨深拷贝换引用仍命中，内容改动即时失效", () => {
+    const db = JSON.parse(JSON.stringify(fixture())) as DB;
+    const r1 = searchAll(db, "独立自主").nodeTotal;
+    const cloned = JSON.parse(JSON.stringify(db)) as DB;
+    const r2 = searchAll(cloned, "独立自主").nodeTotal;
+    expect(r2).toBe(r1);
+    const nodes = cloned.subjects["s_1"]!.chapters["c_1"]!.map.nodes;
+    nodes[0]!.sides = ["改成别的内容"];
+    expect(searchAll(cloned, "独立自主").nodeTotal).toBe(r1 - 1);
+  });
 });

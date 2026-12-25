@@ -9,6 +9,7 @@ import type { Card } from "../../../core/src/model/db.ts";
 import { replaceChildren } from "../util/dom.ts";
 import { cardType } from "../../../core/src/notes/notes.ts";
 import { studyCardType } from "../../../core/src/notes/repair.ts";
+import { isLayeredAnswerText, parseLayeredAnswer } from "../../../core/src/notes/layeredAnswer.ts";
 import { countHoles, findHoles } from "../../../core/src/cloze/parse.ts";
 import { countHides, countMarks } from "../../../core/src/cloze/keywords.ts";
 import type { NodeCardsAnchor } from "../canvas/CanvasView.ts";
@@ -62,6 +63,8 @@ export class CardPeek {
     const holesRevealed = new Set<string>();
     // 关键词遮罩按卡记：翻到下一张卡不该继承上一张的开关
     const kwMaskedCards = new Set<string>(opts.review ? opts.cards.map((c) => c.id) : []);
+    // 分层卡的展开细节：复习抽背先只露骨架，平时看卡直接给全展开
+    const detailOpenCards = new Set<string>(opts.review ? [] : opts.cards.map((c) => c.id));
 
     const position = (): void => {
       if (phone) return;
@@ -171,8 +174,15 @@ export class CardPeek {
           card.question.trim() || card.answer.trim().split("\n")[0] || "（空白卡）";
         const meta = document.createElement("span");
         meta.className = "mm-card-peek-row-meta";
-        const n = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
-        meta.textContent = type === "basic" ? `${n} 处关键词` : `${n} 处挖空`;
+        const layered = type === "basic" && isLayeredAnswerText(card.answer)
+          ? parseLayeredAnswer(card.answer)
+          : null;
+        if (layered) {
+          meta.textContent = `${layered.points.length} 个得分点`;
+        } else {
+          const n = type === "basic" ? countMarks(card.answer) : countHoles(card.answer);
+          meta.textContent = type === "basic" ? `${n} 处得分词` : `${n} 处挖空`;
+        }
         if (card.star === 2) meta.textContent += " · ★★";
         else if (card.star) meta.textContent += " · ★";
         main.append(question, meta);
@@ -198,26 +208,33 @@ export class CardPeek {
       cardId: string,
       masked: boolean,
       which: "q" | "a",
+      parenOpen = false,
+      keyTag: string = which,
     ): void => {
       appendMarkText(parent, text, {
-        shown: (i) => !masked || kwRevealed.has(`${cardId}:${which}:${i}`),
+        shown: (i) => !masked || kwRevealed.has(`${cardId}:${keyTag}:${i}`),
         interactive: masked,
         onToggle: (i) => {
-          const key = `${cardId}:${which}:${i}`;
+          const key = `${cardId}:${keyTag}:${i}`;
           if (kwRevealed.has(key)) kwRevealed.delete(key);
           else kwRevealed.add(key);
           render();
         },
-        hideShown: (i) => !masked || kwRevealed.has(`${cardId}:${which}:h${i}`),
+        hideShown: (i) => !masked || kwRevealed.has(`${cardId}:${keyTag}:h${i}`),
         onToggleHide: (i) => {
-          const key = `${cardId}:${which}:h${i}`;
+          const key = `${cardId}:${keyTag}:h${i}`;
           if (kwRevealed.has(key)) kwRevealed.delete(key);
           else kwRevealed.add(key);
           render();
         },
         plain: (p, t, offset = 0) => {
-          // 遮住标记时，答案里的（）也一并收成 ▢（位置下标做键，跨【】分段不撞号）
-          if (!masked || which === "q") {
+          // parenOpen = true 时普通（）按纯文本露出（不套 .mm-cloze 胶囊壳，看着就是普通说明）；
+          // 自测遮词交给上面的 〖〗 hide 段处理
+          if (parenOpen || which === "q") {
+            if (t) p.append(document.createTextNode(t));
+            return;
+          }
+          if (!masked) {
             appendClozeText(p, t, { revealed: () => true, interactive: false });
             return;
           }
@@ -225,13 +242,13 @@ export class CardPeek {
           appendClozeText(p, t, {
             revealed: (i) => {
               const h = localHoles[i];
-              return holesRevealed.has(`${cardId}:${which}@${offset + (h ? h.start : i)}`);
+              return holesRevealed.has(`${cardId}:${keyTag}@${offset + (h ? h.start : i)}`);
             },
             interactive: true,
             onToggle: (i) => {
               const h = localHoles[i];
               if (!h) return;
-              const key = `${cardId}:${which}@${offset + h.start}`;
+              const key = `${cardId}:${keyTag}@${offset + h.start}`;
               if (holesRevealed.has(key)) holesRevealed.delete(key);
               else holesRevealed.add(key);
               render();
@@ -239,6 +256,76 @@ export class CardPeek {
           });
         },
       });
+    };
+
+    /** 分层问答卡在浮层里按总纲 / 要点 / 展开 / 补充结构显示，不把存储前缀当正文摊开 */
+    const renderLayeredInPeek = (
+      parent: HTMLElement,
+      card: Card,
+      masked: boolean,
+    ): void => {
+      const layers = parseLayeredAnswer(card.answer);
+      if (!layers) return;
+      // parenOpen=true 时普通（）保持露出，〖〗 与 【】 仍跟着「遮住标记」走；keyTag 按块隔离防连坐
+      const block = (el: HTMLElement, text: string, keyTag: string): void => {
+        appendMarks(el, text, card.id, masked, "a", Boolean(card.parenOpen), keyTag);
+      };
+      if (layers.summary.trim()) {
+        const box = document.createElement("div");
+        box.className = "mm-layer-summary";
+        const cap = document.createElement("span");
+        cap.className = "mm-layer-cap";
+        cap.textContent = "总纲";
+        const body = document.createElement("span");
+        block(body, layers.summary, "pkSum");
+        box.append(cap, body);
+        parent.append(box);
+      }
+      const list = document.createElement("div");
+      list.className = "mm-layer-points";
+      layers.points.forEach((p, i) => {
+        const item = document.createElement("div");
+        item.className = "mm-layer-point";
+        const headEl = document.createElement("div");
+        headEl.className = "mm-layer-point-head";
+        const no = document.createElement("span");
+        no.className = "mm-layer-point-no";
+        no.textContent = String(i + 1);
+        const main = document.createElement("div");
+        main.className = "mm-layer-point-main";
+        if (p.label.trim()) {
+          const strong = document.createElement("strong");
+          strong.className = "mm-layer-point-label";
+          strong.textContent = p.label;
+          main.append(strong);
+        }
+        const core = document.createElement("span");
+        core.className = "mm-layer-point-core";
+        block(core, p.core, `pkC${i}`);
+        main.append(core);
+        headEl.append(no, main);
+        item.append(headEl);
+        if (p.detail.trim() && detailOpenCards.has(card.id)) {
+          const det = document.createElement("div");
+          det.className = "mm-layer-point-detail";
+          block(det, p.detail, `pkD${i}`);
+          item.append(det);
+        }
+        list.append(item);
+      });
+      parent.append(list);
+      if (layers.extra.trim() && detailOpenCards.has(card.id)) {
+        const box = document.createElement("div");
+        box.className = "mm-layer-extra";
+        box.style.marginTop = "8px";
+        const cap = document.createElement("span");
+        cap.className = "mm-layer-cap";
+        cap.textContent = "补充";
+        const body = document.createElement("span");
+        block(body, layers.extra, "pkExtra");
+        box.append(cap, body);
+        parent.append(box);
+      }
     };
 
     const appendCloze = (parent: HTMLElement, text: string, cardId: string): void => {
@@ -310,7 +397,7 @@ export class CardPeek {
           countMarks(card.answer) +
             countHides(card.question) +
             countHides(card.answer) +
-            countHoles(card.answer) >
+            (card.parenOpen ? 0 : countHoles(card.answer)) >
           0;
         if (open && hasMarks) {
           tools.append(
@@ -320,20 +407,42 @@ export class CardPeek {
               for (const key of [...kwRevealed]) {
                 if (key.startsWith(`${card.id}:`)) kwRevealed.delete(key);
               }
+              for (const key of [...holesRevealed]) {
+                if (key.startsWith(`${card.id}:`)) holesRevealed.delete(key);
+              }
               render();
             }, "kwToggle"),
           );
+        }
+        const layers =
+          open && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
+        if (layers) {
+          const hasDetail =
+            layers.extra.trim().length > 0 || layers.points.some((p) => p.detail.trim().length > 0);
+          if (hasDetail) {
+            const detailsOpen = detailOpenCards.has(card.id);
+            tools.append(
+              button(detailsOpen ? "收起细节" : "展开细节", () => {
+                if (detailOpenCards.has(card.id)) detailOpenCards.delete(card.id);
+                else detailOpenCards.add(card.id);
+                render();
+              }, "detailToggle"),
+            );
+          }
         }
         body.append(tools);
 
         if (open) {
           const answer = document.createElement("div");
           answer.className = "mm-card-peek-answer";
-          if (!card.answer.trim()) {
+          if (layers) {
+            answer.classList.add("mm-card-peek-layered");
+            renderLayeredInPeek(answer, card, kwMaskedCards.has(card.id));
+          } else if (!card.answer.trim()) {
             answer.textContent = "（这张卡还没有写答案）";
             answer.classList.add("muted");
           } else {
-            appendMarks(answer, card.answer, card.id, kwMaskedCards.has(card.id), "a");
+            appendMarks(answer, card.answer, card.id, kwMaskedCards.has(card.id), "a", Boolean(card.parenOpen));
           }
           body.append(answer);
         }

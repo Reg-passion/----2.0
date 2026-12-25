@@ -2498,6 +2498,19 @@
     word-break: break-word;
   }
 
+  .mm-feed-a.mm-feed-layered {
+    white-space: normal;
+  }
+
+  .mm-feed-a.mm-feed-layered .mm-layer-summary,
+  .mm-feed-a.mm-feed-layered .mm-layer-point-main {
+    font-size: calc(var(--fs-lead) * var(--fit, 1));
+  }
+
+  .mm-feed-a.mm-feed-layered .mm-layer-point-detail {
+    font-size: calc(var(--fs-body) * var(--fit, 1));
+  }
+
   .mm-feed-a {
     font-size: calc(var(--fs-lead) * var(--fit, 1));
     line-height: var(--lh-body);
@@ -2993,4 +3006,383 @@
   font-size: var(--fs-micro);
   color: var(--faint);
   line-height: 1.5;
+}
+
+/* ─────────────────────────── 分层卡：阅读态、分区编辑与骨架背诵共用版式 ─────────────────────────── */
+
+.mm-lib-reader-body {
+  margin-top: var(--s-2);
+}
+
+.mm-lib-reader-q {
+  font-size: calc(var(--fs-body) + 1px);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.mm-lib-reader-a {
+  margin-top: var(--s-2);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.mm-lib-reader-context {
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  color: var(--dim);
+  margin-bottom: var(--s-2);
+}
+
+.mm-layer-tag {
+  margin-left: var(--s-2);
+  padding: 1px 7px;
+  border-radius: var(--r-2);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.mm-layer-summary {
+  margin-top: var(--s-3);
+  padding: var(--s-2) 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: var(--fs-body);
+  line-height: 1.6;
+}
+
+.mm-card-peek-layered .mm-layer-summary:first-child {
+  margin-top: var(--s-2);
+}
+
+.mm-card-peek-layered .mm-layer-cap {
+  margin-right: 4px;
+}
+
+.mm-layer-cap {
+  display: inline-block;
+  margin-right: var(--s-2);
+  color: var(--accent-strong);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.mm-layer-points {
+  margin-top: var(--s-2);
+}
+
+.mm-layer-point {
+  padding: var(--s-2) 0;
+  border-top: 1px solid var(--line-soft);
+}
+
+.mm-layer-point:first-child {
+  border-top: none;
+}
+
+.mm-layer-point-head {
+  display: flex;
+  align-items: flex-start;
+}
+
+.mm-layer-point-no {
+  flex: 0 0 22px;
+  height: 22px;
+  margin-right: var(--s-2);
+  border-radius: var(--r-2);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  line-height: 22px;
+  text-align: center;
+}
+
+.mm-layer-point-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  color: var(--ink);
+}
+
+.mm-layer-point-label {
+  margin-right: var(--s-2);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mm-layer-point-label:not(:empty)::after {
+  content: "：";
+  font-weight: 600;
+}
+
+.mm-layer-point-detail {
+  margin: 6px 0 0 30px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+  color: var(--ink);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+
+.mm-layer-detail-toggle {
+  margin: 4px 0 4px 30px;
+}
+
+.mm-layer-extra-wrap {
+  margin-top: var(--s-2);
+}
+
+.mm-layer-extra {
+  margin-top: var(--s-2);
+  padding: var(--s-2) 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-2);
+  color: var(--ink);
+  font-size: var(--fs-small);
+  line-height: 1.55;
+}
+
+.mm-layer-extra-wrap > .mm-layer-extra-toggle {
+  margin-top: var(--s-2);
+}
+
+/* 回炉顶栏的卡壳重考间隔下拉：用 margin 不用 flex gap，Chrome 80–83 也不丢间距 */
+.mm-review-gap {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--fs-small);
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.mm-review-gap-sel {
+  height: 30px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: var(--fs-small);
+}
+
+/* 分区制卡编辑框 */
+.mm-layer-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--s-2);
+  margin-bottom: var(--s-1);
+}
+
+.mm-layer-mode-btns {
+  display: flex;
+}
+
+.mm-layer-mode-btns .mm-btn + .mm-btn {
+  margin-left: 6px;
+}
+
+.mm-layer-mode-btns .mm-btn.on {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-solid);
+  opacity: 1;
+  cursor: default;
+}
+
+.mm-layer-field-cap {
+  margin: 6px 0 4px;
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
+.mm-layer-grow {
+  resize: none;
+  overflow: hidden;
+  min-height: 36px;
+}
+
+.mm-layer-points-edit {
+  margin-top: var(--s-2);
+}
+
+.mm-layer-point-edit {
+  margin-bottom: var(--s-2);
+  padding: var(--s-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-2);
+  background: var(--paper);
+}
+
+.mm-layer-point-edit-head {
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.mm-layer-point-edit-head .mm-card-icon-btn {
+  flex: 0 0 26px;
+  margin-left: 2px;
+}
+
+.mm-layer-label-input {
+  width: auto;
+  flex: 0 1 210px;
+  min-width: 100px;
+  font-weight: 600;
+}
+
+.mm-layer-detail-box,
+.mm-layer-extra-box {
+  margin-top: 6px;
+  font-size: var(--fs-small);
+}
+
+.mm-layer-detail-box > summary,
+.mm-layer-extra-box > summary {
+  padding: 4px 0;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mm-layer-detail-box textarea,
+.mm-layer-extra-box textarea {
+  margin-top: 4px;
+}
+
+.mm-layer-extra-box {
+  padding: 6px 8px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-2);
+}
+
+.mm-layer-draft-summary {
+  margin-bottom: var(--s-2);
+  font-size: var(--fs-small);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.mm-paren-open-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-small);
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.mm-split-card-btn {
+  margin-left: auto;
+}
+
+.mm-split-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+
+.mm-split-row {
+  padding: var(--s-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-2);
+  background: var(--paper);
+}
+
+.mm-split-row textarea + textarea {
+  margin-top: 6px;
+}
+
+.mm-split-a {
+  font-size: var(--fs-small);
+}
+
+@media (max-width: 760px) {
+  .mm-layer-label-input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 手机背诵：翻页圆钮悬浮靠边，卡面吃满整行宽；筛选钮压成一行横滑不挤占卡高 */
+  .mm-study-bar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: var(--s-2) 0;
+  }
+
+  .mm-study-filters {
+    order: 3;
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .mm-study-filters::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mm-study-filters .mm-btn {
+    flex: 0 0 auto;
+    height: 32px;
+  }
+
+  .mm-study-bar .mm-btn-sm {
+    height: 32px;
+  }
+
+  .mm-study-stage {
+    position: relative;
+    min-height: 300px;
+    padding: var(--s-2) 0;
+  }
+
+  .mm-study-card {
+    min-height: 300px;
+  }
+
+  .mm-card-nav {
+    position: absolute;
+    top: 50%;
+    z-index: 5;
+    margin-top: -16px;
+    width: 32px;
+    height: 32px;
+    flex: 0 0 32px;
+    font-size: 16px;
+    opacity: 0.88;
+  }
+
+  .mm-card-nav.prev {
+    left: 2px;
+  }
+
+  .mm-card-nav.next {
+    right: 2px;
+  }
+
+  .mm-layer-point-detail {
+    margin-left: 0;
+  }
+
+  .mm-layer-detail-toggle {
+    margin-left: 0;
+  }
 }

@@ -32,12 +32,21 @@ import { isEmptyCloze } from "./repair.ts";
 const PUNCT_AND_WS_RX =
   /[\s\u00a0\u2000-\u200f\u3000-\u303f\uff00-\uff65,.;:!?'\"()[\]{}<>\\/|@#$%^&*+=~`_\u2014\u2026\u00b7\u300c\u300d\u300e\u300f\u300a\u300b\u3010\u3011\u3016\u3017\uff08\uff09\uff0d-]/g;
 
+/** 按原文缓存归一化结果：整库克隆后 Card 对象换了引用，字符串内容没变就不必重跑一串正则 */
+const DEDUPE_TEXT_CACHE_MAX = 6000;
+const dedupeTextCache = new Map<string, string>();
+
 /** 单字段查重归一化：剥标记壳 → 去【】符号 → 小写 → 去空白标点 */
 export function normalizeForDedupe(text: string): string {
-  return stripHiddenMarks(toPlainText(text))
+  const hit = dedupeTextCache.get(text);
+  if (hit !== undefined) return hit;
+  const out = stripHiddenMarks(toPlainText(text))
     .replace(/[【】]/g, "")
     .toLowerCase()
     .replace(PUNCT_AND_WS_RX, "");
+  if (dedupeTextCache.size >= DEDUPE_TEXT_CACHE_MAX) dedupeTextCache.clear();
+  dedupeTextCache.set(text, out);
+  return out;
 }
 
 /** 一张卡的查重键；返回空串表示不参与查重（无有效答案或整卡空白） */
@@ -85,6 +94,22 @@ function recommendKeepId(members: DuplicateMemberInfo[]): string {
     }
   }
   return best.card.id;
+}
+
+/**
+ * 只数「有几组重复」（≥2 张算一组）：不遍历导图节点、不算引用次数和位置提示。
+ * 卡库每次重绘同步「查重 (N)」按钮用这个，避免为一枚按钮标签反复扫描全部图。
+ */
+export function countDuplicateGroups(note: Pick<Note, "cards">): number {
+  const counts = new Map<string, number>();
+  for (const card of note.cards) {
+    const key = duplicateKeyOf(card);
+    if (!key) continue;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let groups = 0;
+  for (const n of counts.values()) if (n >= 2) groups++;
+  return groups;
 }
 
 /** 扫一本卡库找出所有重复组（每组 ≥2 张）；按各组首张卡在卡库出现顺序排列 */

@@ -17,6 +17,22 @@ export const REVIEW_STEPS_DAYS: readonly number[] = [1, 3, 7, 15, 30];
 
 export const REVIEW_STORAGE_KEY = "mindmap2-review-v1";
 
+/** 回炉偏好（独立键，不进内容库）：retryGap < 0 = 卡壳回队尾（默认），0..10 = 隔 N 张重考 */
+export const REVIEW_PREFS_STORAGE_KEY = "mindmap2-review-prefs-v1";
+export const DEFAULT_REVIEW_RETRY_GAP = -1;
+
+export interface ReviewPrefs {
+  retryGap: number;
+}
+
+/** 容错规范化回炉偏好：坏值回默认 -1，合法值夹在 [-1, 10] 整数区间 */
+export function normalizeReviewPrefs(raw: unknown): ReviewPrefs {
+  if (!raw || typeof raw !== "object") return { retryGap: DEFAULT_REVIEW_RETRY_GAP };
+  const v = (raw as { retryGap?: unknown }).retryGap;
+  if (typeof v !== "number" || !Number.isFinite(v)) return { retryGap: DEFAULT_REVIEW_RETRY_GAP };
+  return { retryGap: Math.min(10, Math.max(-1, Math.floor(v))) };
+}
+
 /** 顽固池阈值：stuck > 0 即在顽固池（卡壳 1 次进来，后来想起来 1 次走出） */
 export const STUCK_THRESHOLD = 1;
 
@@ -80,7 +96,7 @@ export function normalizeReviewBook(raw: unknown): ReviewBook {
   if (!itemsRaw || typeof itemsRaw !== "object") return out;
   const maxLevel = REVIEW_STEPS_DAYS.length - 1;
   for (const [id, val] of Object.entries(itemsRaw)) {
-    if (!id || !val || typeof val !== "object") continue;
+    if (!id || id === "__proto__" || !val || typeof val !== "object") continue;
     const r = val as Record<string, unknown>;
     const levelNum = typeof r.level === "number" && Number.isFinite(r.level) ? Math.floor(r.level) : 0;
     const level = Math.min(Math.max(-1, levelNum), maxLevel);
@@ -117,6 +133,19 @@ export function entryAfterStuck(entry: ReviewEntry | undefined, today: string): 
     lastDay: today,
     stuck: prevStuck + 1,
   };
+}
+
+/** 撤销一次回炉判断：把某张卡的排期恢复成判断前的样子（prev 为 undefined 表示此前未入池） */
+export function restoreReviewEntry(
+  book: ReviewBook,
+  cardId: string,
+  prev: ReviewEntry | undefined,
+): ReviewBook {
+  if (!cardId || cardId === "__proto__") return book;
+  const items: Record<string, ReviewEntry> = { ...book.items };
+  if (prev) items[cardId] = { ...prev };
+  else delete items[cardId];
+  return { schema: 1, items };
 }
 
 /** 应用一次回炉结果，返回新的 ReviewBook（旧对象不动） */
@@ -198,6 +227,70 @@ export function selectStuckCardIds(
   return withIdx.map((x) => x.id);
 }
 
+/** 一次遍历同时算出今日到期 / 顽固卡 / 未入池张数：给页头概览用，不排序、不建 3 份中间数组 */
+export function summarizeReviewScope(
+  book: ReviewBook,
+  cards: readonly Card[],
+  today: string,
+): { due: number; stuck: number; unenrolled: number } {
+  let due = 0;
+  let stuck = 0;
+  let unenrolled = 0;
+  for (let i = 0; i < cards.length; i++) {
+    const id = cards[i]!.id;
+    const e = Object.prototype.hasOwnProperty.call(book.items, id) ? book.items[id] : undefined;
+    if (!e) {
+      unenrolled++;
+      continue;
+    }
+    if (isDueToday(e, today)) due++;
+    if (e.stuck >= STUCK_THRESHOLD) stuck++;
+  }
+  return { due, stuck, unenrolled };
+}
+
+/** 默认每次推荐入池的新卡张数（不强制；界面给“先加这批”与“全部一次加完”两个选择） */
+export const DEFAULT_DAILY_NEW_CARDS = 30;
+
+/**
+ * 挑选本次要新入池的卡 id：星标优先（★★ → ★ → 无星），同档保持卡库原顺序；
+ * limit 不传或非法表示不限制（全部未入池卡）。只挑还没在 book.items 里的卡。
+ */
+export function selectNewCardIdsToEnroll(
+  book: ReviewBook,
+  cards: readonly Card[],
+  limit?: number,
+): string[] {
+  const pool: Array<{ id: string; star: number; idx: number }> = [];
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i]!;
+    if (!c.id || Object.prototype.hasOwnProperty.call(book.items, c.id)) continue;
+    const star = c.star === 2 ? 2 : c.star === 1 ? 1 : 0;
+    pool.push({ id: c.id, star, idx: i });
+  }
+  pool.sort((a, b) => (a.star !== b.star ? b.star - a.star : a.idx - b.idx));
+  const capped =
+    limit !== undefined && Number.isFinite(limit) && limit >= 0
+      ? pool.slice(0, Math.floor(limit))
+      : pool;
+  return capped.map((p) => p.id);
+}
+
+/** 截止某日（含当天）到期日 ≤ day 的卡张数：给「明天预计回炉多少张」做估算，不读 lastDay */
+export function countCardsDueByDay(
+  book: ReviewBook,
+  cards: readonly Card[],
+  day: string,
+): number {
+  let n = 0;
+  for (let i = 0; i < cards.length; i++) {
+    const id = cards[i]!.id;
+    const e = Object.prototype.hasOwnProperty.call(book.items, id) ? book.items[id] : undefined;
+    if (e && e.due <= day) n++;
+  }
+  return n;
+}
+
 /** 范围内未入池的卡 id（给「一键加入今日回炉」用） */
 export function unenrolledCardIds(
   book: ReviewBook,
@@ -227,6 +320,32 @@ function mergeTwoEntries(a: ReviewEntry, b: ReviewEntry): ReviewEntry {
     lastDay: base.lastDay > other.lastDay ? base.lastDay : other.lastDay,
     stuck: Math.max(a.stuck, b.stuck),
   };
+}
+
+/**
+ * 两份回炉簿合并（备份合并导入 / 跨设备汇总用）：可交换、幂等、不修改入参。
+ *
+ * 逐条走 mergeTwoEntries（与查重同一口径）：due 取更早（绝不推迟复习）、stuck 取最大（不丢卡壳历史）、
+ * level 取更早到期那条（卡壳回退的那条更保守）、lastDay 取更晚（今天已背过的别因合并再冒出来）。
+ */
+export function mergeReviewBooks(a: ReviewBook, b: ReviewBook): ReviewBook {
+  const items: Record<string, ReviewEntry> = {};
+  const ids = new Set<string>([...Object.keys(a.items), ...Object.keys(b.items)]);
+  for (const id of ids) {
+    if (!id || id === "__proto__") continue;
+    const ea = Object.prototype.hasOwnProperty.call(a.items, id) ? a.items[id] : undefined;
+    const eb = Object.prototype.hasOwnProperty.call(b.items, id) ? b.items[id] : undefined;
+    if (ea && eb) items[id] = mergeTwoEntries(ea, eb);
+    else if (ea || eb) items[id] = { ...(ea ?? eb)! };
+  }
+  return { schema: 1, items };
+}
+
+/** 合法回炉簿的最小形状；用来区分「备份里没有 review 字段」和「review 字段被写坏了」，防止坏字段把本地排期清光 */
+export function isReviewBookShape(raw: unknown): raw is { items: Record<string, unknown> } {
+  if (!raw || typeof raw !== "object") return false;
+  const items = (raw as { items?: unknown }).items;
+  return Boolean(items && typeof items === "object" && !Array.isArray(items));
 }
 
 /**

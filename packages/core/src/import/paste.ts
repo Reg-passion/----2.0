@@ -22,7 +22,7 @@
 /** 挖空判据和渲染共用同一套（超长的（……）不算挖空），别在这儿另写一份正则 */
 import { countHoles } from "../cloze/parse.ts";
 import type { Card } from "../model/db.ts";
-import { createCard } from "../notes/notes.ts";
+import { createCard, looksLikeQuestionText } from "../notes/notes.ts";
 
 /** 一段原文切出来的一个块 */
 export interface ParsedBlock {
@@ -43,15 +43,26 @@ export interface ParsedBlock {
 export type PasteMode = "blocks" | "lines";
 
 /**
- * 把一行切成列：按 |、全角 ｜、制表符切，去首尾空白、丢空列
+ * 把一行切成列：按 |、全角 ｜、制表符切，去首尾空白
  *
- * 兼容「| 正面 | 背面 |」这种带前导/尾随竖线的 Markdown 表格行。
+ * 兼容「| 正面 | 背面 |」这种带前导/尾随竖线的 Markdown 表格行；
+ * 只剥最外侧的边框竖线，中间的空列必须保留（否则「| | 答案 |」或「问题 || 答案」会串列）。
  */
 export function splitColumns(line: string): string[] {
-  return line
-    .split(/[|\t｜]/)
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
+  if (!/[|｜]/.test(line)) {
+    const cols = line.split("\t").map((c) => c.trim());
+    return cols.some(Boolean) ? cols : [];
+  }
+  let body = line.trim();
+  if (body.startsWith("|") || body.startsWith("｜")) body = body.slice(1);
+  if (body.endsWith("|") || body.endsWith("｜")) body = body.slice(0, -1);
+  const cols = body.split(/[|｜]/).map((c) => c.trim());
+  return cols.some(Boolean) ? cols : [];
+}
+
+/** Markdown 表格分隔行（如 |---|:---:|）不是知识点，导入时应跳过 */
+function isMarkdownSeparatorRow(cols: readonly string[]): boolean {
+  return cols.length > 0 && cols.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
 /** 「一行一卡」：每行一张卡 */
@@ -59,10 +70,16 @@ export function parseLineBlocks(raw: string): ParsedBlock[] {
   if (!raw || !raw.trim()) return [];
   const text = raw.replace(/\r\n?/g, "\n");
   const out: ParsedBlock[] = [];
-  for (const rawLine of text.split("\n")) {
+  const rawLines = text.split("\n");
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i]!;
     if (!rawLine.trim()) continue;
     const cols = splitColumns(rawLine);
-    if (cols.length === 0) continue;
+    if (cols.length === 0 || isMarkdownSeparatorRow(cols)) continue;
+    // Markdown 表头（「| 列名 | 列名 |」紧跟分隔行）：表头是字段名不是考点，跳过不生成卡片
+    let j = i + 1;
+    while (j < rawLines.length && !rawLines[j]!.trim()) j++;
+    if (j < rawLines.length && isMarkdownSeparatorRow(splitColumns(rawLines[j]!))) continue;
     if (cols.length >= 2) {
       const question = cols.slice(0, -1).join(" · ");
       const answer = cols[cols.length - 1]!;
@@ -94,17 +111,29 @@ export function parsePastedTextWithMode(raw: string, mode: PasteMode): ParsedBlo
   return mode === "lines" ? parseLineBlocks(raw) : parsePastedText(raw);
 }
 
+/** 陈述句没有现成问题时给一个能直接抽背的正面试题（背面始终是完整原文，绝不落空） */
+function promptForStatement(text: string): string {
+  const firstLine = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const chars = [...firstLine];
+  const short = chars.length > 18 ? chars.slice(0, 18).join("") + "…" : firstLine;
+  return short ? `请默写：${short}` : "请回忆并默写本卡内容";
+}
+
 /**
  * 「一行一卡」的块 → 卡片
  *
- *   背面含（…）挖空      → 挖空卡，正面列只作语境提示（可空）
- *   否则                  → 问答卡；单列时把整行当题干、背面留空
+ *   背面含（…）挖空           → 挖空卡，正面列只作语境提示（可空）
+ *   两列以上且正面非空        → 问答卡（正面问题、背面答案）
+ *   单列且像问句              → 问答卡（正面问题、背面留空待补）
+ *   单列陈述句 / 正面为空     → 自动生成「请默写：…」正面 + 原文背面，避免翻面看到空答案
  */
 export function lineBlockToCard(block: ParsedBlock): Card {
   const question = (block.question ?? "").trim();
   const answer = (block.answer ?? block.text).trim();
   if (countHoles(answer) > 0) return createCard(question, answer, "cloze");
-  if (!question) return createCard(answer, "", "basic");
+  if (!answer) return createCard(question, "", "basic");
+  if (!question && looksLikeQuestionText(answer)) return createCard(answer, "", "basic");
+  if (!question) return createCard(promptForStatement(answer), answer, "basic");
   return createCard(question, answer, "basic");
 }
 

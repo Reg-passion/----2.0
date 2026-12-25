@@ -34,6 +34,17 @@ import {
 } from "../../../core/src/notes/notes.ts";
 import { countHoles, findHoles, toPlainText } from "../../../core/src/cloze/parse.ts";
 import {
+  isLayeredAnswerText,
+  layeredSummaryText,
+  parseLayeredAnswer,
+  selfTestCountOf,
+  serializeLayeredAnswer,
+  suggestLayeredDraft,
+  type LayeredAnswer,
+} from "../../../core/src/notes/layeredAnswer.ts";
+import { detectMultiQuestions, suggestCardSplit, type SplitChildSpec } from "../../../core/src/notes/splitCard.ts";
+import { DEFAULT_DAILY_NEW_CARDS } from "../../../core/src/notes/reviewSchedule.ts";
+import {
   buildEmptyClozeFixOps,
   countEmptyClozes,
   studyCardType,
@@ -42,13 +53,15 @@ import {
   type CardRepairOp,
 } from "../../../core/src/notes/repair.ts";
 import {
+  countDuplicateGroups,
   findDuplicateGroups,
   type DedupeMergeChoice,
 } from "../../../core/src/notes/dedupe.ts";
 import {
   createReviewQueue,
+  currentReviewCardId,
   isQueueFinished,
-  reviewQueueProgress,
+  pruneReviewQueue,
   stepReviewQueue,
   type ReviewQueueState,
 } from "../../../core/src/notes/studySession.ts";
@@ -60,10 +73,11 @@ import {
   confirmDialog,
   panelDialog,
 } from "../ui/dialogs.ts";
-import { dropIndexForFilteredRow } from "./dragOrder.ts";
+import { dropIndexForFilteredRow, dropPosFromMids } from "./dragOrder.ts";
+import { nearestPageIndex, shrinkScaleToFit } from "./feedFit.ts";
 import { isPhone, phoneMedia } from "../ui/media.ts";
 import { pushLayer, removeLayer } from "../ui/layerStack.ts";
-import { appendClozeText, appendMarkText } from "./cardMarkup.ts";
+import { appendClozeText, appendKeywordText, appendMarkText } from "./cardMarkup.ts";
 import { KwGeometryEpoch, KwLayer, insetPx, measureThenApply, staleAreas } from "./kwHighlight.ts";
 import { ListenerBag } from "../util/listeners.ts";
 import { subjectsSig } from "./subjectsSig.ts";
@@ -132,6 +146,10 @@ export interface NoteViewCallbacks {
     subjectId: string,
   ) => void;
   onSetCardType?: (cardId: string, type: CardType, subjectId: string) => void;
+  /** 开启后普通中文括号（）在问答卡背面不自动当洞遮；自测遮词用〖〗 */
+  onSetParenOpen?: (cardId: string, parenOpen: boolean, subjectId: string) => void;
+  /** 一次可撤销地把一张卡拆成多张子卡（第 1 张沿用原卡 id，节点挂接随迁），返回新卡 id 列表 */
+  onSplitCard?: (cardId: string, children: SplitChildSpec[], subjectId: string) => string[];
   onToggleStar?: (cardId: string, subjectId: string) => void;
   /** 按星标数整理卡库（「一键整理」）：双星标 → 星标 → 没星，同档保持原顺序 */
   onSortCardsByStar?: (subjectId: string) => void;
@@ -146,10 +164,17 @@ export interface NoteViewCallbacks {
   onReviewSummary?: (
     subjectId: string,
     chapterId: string | null,
-  ) => { due: number; stuck: number; unenrolled: number };
+  ) => { due: number; stuck: number; unenrolled: number; tomorrow?: number };
   onGetReviewIds?: (subjectId: string, chapterId: string | null, mode: "due" | "stuck") => string[];
-  onRecordReview?: (cardId: string, result: "known" | "stuck", subjectId: string) => void;
-  onEnrollReview?: (subjectId: string, chapterId: string | null, when: "today" | "tomorrow") => number;
+  onRecordReview?: (cardId: string, result: "known" | "stuck", subjectId: string) => void | boolean;
+  /** 撤销一次回炉判分：main 负责恢复排期簿并返回是否成功（cardId 需与栈顶一致防跨会话错配） */
+  onUndoReview?: (cardId: string, subjectId: string) => boolean;
+  /** 新开一轮回炉 / 退出回炉时清空排期撤销栈 */
+  onResetReviewUndo?: () => void;
+  /** 卡壳重考间隔（-1 回队尾；0..10 隔 N 张重考），持久化在 main */
+  onGetReviewRetryGap?: () => number;
+  onSetReviewRetryGap?: (gap: number) => void;
+  onEnrollReview?: (subjectId: string, chapterId: string | null, when: "today" | "tomorrow", limit?: number) => number;
   onMoveCard?: (cardId: string, direction: -1 | 1, subjectId: string) => void;
   /** 拖拽排序落点：toIndex 是「抽出来之后」的目标下标 */
   onReorderCard?: (cardId: string, toIndex: number, subjectId: string) => void;
@@ -244,12 +269,32 @@ interface StudySession {
   chapterId: string | null;
   /** 回炉队列状态机（null = 普通自由背诵，不排期、不显示想起来了/卡壳了按钮） */
   reviewQ: ReviewQueueState | null;
-  reviewKind: "due" | "stuck" | null;
+  reviewKind: "due" | "stuck" | "branch" | null;
+  /** branch 抽背的自定义标题（如「本支·群众路线」）；空则按 kind 显示默认名 */
+  reviewLabel?: string;
+  /** 本轮卡壳重考间隔：-1 回队尾（默认），0..N 隔 N 张重考 */
+  reviewRetryGap?: number;
+  /** 分层问答卡揭示档位：0 正面题干，1 骨架层（总纲+标签与核心句），2 完整展开；非分层卡恒为 0 */
+  layerStage: number;
+  /** 开启 parenOpen 的卡片背面：一键全揭/收起〖自测遮词〗 */
+  backHidesAll: boolean;
 }
 
 /** 星标档位：0 无星、1 星标、2 双星标（比星标更重要，排最顶上） */
 function starLevel(card: { star?: 1 | 2 }): 0 | 1 | 2 {
   return card.star ?? 0;
+}
+
+function reviewKindTitle(kind: "due" | "stuck" | "branch" | null, label?: string): string {
+  if (kind === "stuck") return "顽固卡加练";
+  if (kind === "branch") return label?.trim() || "挂卡抽背";
+  return "今日回炉";
+}
+
+function retryGapText(gap: number): string {
+  if (gap < 0) return "回队尾重考";
+  if (gap === 0) return "下一张重考";
+  return `隔 ${gap} 张重考`;
 }
 
 /** 点一下星标按钮后的下一档：无星 → 星标 → 双星标 → 无星 */
@@ -291,6 +336,13 @@ interface CardDrag {
   /** 每帧滚动的像素数，0 = 不在边缘 */
   edge: number;
   frame: number;
+  /** pointermove 合帧用的 rAF：一帧最多算一次落点，高刷屏连发 pointermove 不反复量 DOM */
+  moveRaf: number;
+  /** 缓存的其余可见行中点 Y（视口坐标）与行引用：不换位就不读布局 */
+  mids: number[];
+  rowRefs: HTMLElement[];
+  /** 拖动期间内容滚动区的上下边界（贴边自动滚动判定用，拖动开始量一次） */
+  contentBox: { top: number; bottom: number } | null;
   /** 摘掉挂在 window 与 document 上的监听、取消逐帧滚动：正常松手和被列表打断都走这一段 */
   cleanup: () => void;
 }
@@ -344,6 +396,16 @@ export class NoteView {
   #structEmpty = false;
   #structValid = false;
   #study: StudySession | null = null;
+  /** 桌面卡库当前处于编辑态的卡 id（其余卡只读展示，库不再是一排表单） */
+  #editingCards = new Set<string>();
+  /** 编辑态下每张卡「分层编辑 / 原文编辑」的手动覆盖选择；不设则按当前文本是否规范分层自动决定 */
+  #structuredEditCards = new Map<string, boolean>();
+  /** 分层编辑器实例的外部同步回调（WeakMap 以行元素为键，行被换掉自动回收） */
+  #layerSyncers = new WeakMap<HTMLElement, (answerText: string) => void>();
+  /** 回炉判分前的队列快照（O(1) 引用，上限 50 步）：配合 main 的排期快照做双向撤销 */
+  #reviewUndo: Array<{ cardId: string; queue: ReviewQueueState }> = [];
+  /** 「查重 (N)」轻量计数缓存：卡内容没变（按 updatedAt + 卡数认）不重复全库分组 */
+  #dupCountMemo: { updatedAt: number; length: number; count: number } | null = null;
   #pending = new Map<string, PendingEdit>();
   /** 上一次已经同步进输入框的文本：只有变过的卡才去查 DOM */
   #syncedFields = new Map<string, { question: string; answer: string }>();
@@ -397,6 +459,13 @@ export class NoteView {
   #feedHost: HTMLElement | null = null;
   #feedScroller: HTMLElement | null = null;
   #feedIds: string[] = [];
+  #feedEntries: Array<{ card: Card; index: number }> = [];
+  /** 大库非编辑态走虚拟窗口：DOM 只挂当前页 ±4 页，上下用等高占位块保持精确 scrollTop */
+  #feedVirtual = false;
+  #feedPageMap = new Map<number, HTMLElement>();
+  #feedTopSpacer: HTMLElement | null = null;
+  #feedBottomSpacer: HTMLElement | null = null;
+  #feedPageH = 0;
   #feedScrollRaf = 0;
   // 进度条那条线（短视频那一条）：--feed-p = 当前第几张 / 共几张
   #feedProgressEl: HTMLElement | null = null;
@@ -752,6 +821,7 @@ export class NoteView {
     if (changed) {
       this.#flushAll();
       this.#study = null;
+      this.#resetReviewUndo();
       if (this.#deckTimer !== null) window.clearTimeout(this.#deckTimer);
       this.#deckTimer = null;
       this.#deckBusy = false;
@@ -773,6 +843,8 @@ export class NoteView {
       this.#feedIndex = 0;
       this.#feedIds = [];
       this.#feedEditing.clear();
+      this.#editingCards.clear();
+      this.#structuredEditCards.clear();
     }
 
     if (flags.home !== this.#home) {
@@ -855,6 +927,16 @@ export class NoteView {
     if (this.#libInput) this.#libInput.value = "";
     this.#libChapter = null;
     this.#renderContent(true);
+    if (this.#feedVirtual && this.#feedScroller) {
+      // 虚拟窗口只挂了 ±3 页，目标卡可能不在当前窗口里：先按逻辑下标把窗口移过去再定位
+      const idx = this.#feedEntries.findIndex((e) => e.card.id === cardId);
+      if (idx >= 0) {
+        this.#feedIndex = idx;
+        this.#mountFeedWindow(this.#feedEntries, idx);
+        const targetPage = this.#feedPageMap.get(idx);
+        if (targetPage) this.#jumpFeedScrollTo(targetPage.offsetTop, idx);
+      }
+    }
     // 手机卡库：屏上真正在翻的是 .mm-lib-feed 那一层，它的行才是「看得见的那张」
     const feeding = this.pane.classList.contains("feeding");
     const searchRoot = feeding && this.#feedScroller ? this.#feedScroller : this.#libList;
@@ -1661,6 +1743,11 @@ export class NoteView {
     this.#feedProgressEl = null;
     this.#feedHintEl = null;
     this.#feedIds = [];
+    this.#feedEntries = [];
+    this.#feedVirtual = false;
+    this.#feedPageMap.clear();
+    this.#feedTopSpacer = null;
+    this.#feedBottomSpacer = null;
     if (this.#feedScrollRaf) cancelAnimationFrame(this.#feedScrollRaf);
     this.#feedScrollRaf = 0;
     this.#feedRO?.disconnect();
@@ -1792,7 +1879,7 @@ export class NoteView {
         // 混查会让它把桌面输入行覆盖掉，结果改了库里、桌面框里的字却没写回
         const scope = this.#libList ?? this.#content;
         for (const row of scope.querySelectorAll<HTMLElement>(".mm-note-card")) {
-          if (row.classList.contains("mm-feed-reader")) continue;
+          if (row.classList.contains("mm-feed-reader") || row.classList.contains("mm-lib-reader")) continue;
           if (row.dataset.cardId) rows.set(row.dataset.cardId, row);
         }
       }
@@ -1800,6 +1887,10 @@ export class NoteView {
       this.#syncedFields.set(card.id, { question: card.question, answer: card.answer });
       if (!row) continue;
       for (const field of ["question", "answer"] as const) {
+        if (field === "answer" && row.dataset.answerMode === "layered") {
+          this.#layerSyncers.get(row)?.(card.answer);
+          continue;
+        }
         const el = row.querySelector(`[data-field="${field}"]`);
         if (!(el instanceof HTMLTextAreaElement) && !(el instanceof HTMLInputElement)) continue;
         if (el.value === card[field]) continue;
@@ -1913,12 +2004,13 @@ export class NoteView {
 
     const chapter = book ? this.#activeChapter(book) : null;
 
-    const chaptersHere = book ? chaptersOf(book) : [];
     const importBtn = document.createElement("button");
     importBtn.className = "mm-btn";
     importBtn.textContent = "⇪ 粘贴导入";
-    importBtn.title = "把讲义原文切成卡片";
-    importBtn.disabled = !chapter && !this.#deckChapterId() && chaptersHere.length > 0;
+    importBtn.title = chapter
+      ? `把讲义原文切成卡片，归进「${chapter.name}」`
+      : "把讲义原文切成卡片（有选中的造卡章则归该章，否则放未分章，不会丢卡）";
+    importBtn.disabled = !book;
     importBtn.addEventListener("click", () => {
       this.flush();
       // 章节视图里导入的卡直接归这一章；「全部」时归当前选中的章
@@ -2012,8 +2104,8 @@ export class NoteView {
     dedupeTool.type = "button";
     dedupeTool.className = "mm-card-icon-btn mm-feed-tool mm-dedupe-feed-btn";
     dedupeTool.textContent = "查";
-    const initDupGroups = book && this.#currentSubject() ? findDuplicateGroups(book, this.#currentSubject()!) : [];
-    dedupeTool.style.display = initDupGroups.length > 0 ? "" : "none";
+    const initDupCount = this.#duplicateGroupCount(book ?? null);
+    dedupeTool.style.display = initDupCount > 0 ? "" : "none";
     dedupeTool.title = "查重合并重复卡（保留导图挂接）";
     dedupeTool.setAttribute("aria-label", dedupeTool.title);
     dedupeTool.addEventListener("click", () => void this.#openDedupeMergeDialog());
@@ -2110,6 +2202,7 @@ export class NoteView {
     due: number;
     stuck: number;
     unenrolled: number;
+    tomorrow?: number;
   } {
     return this.#cb.onReviewSummary?.(this.#owningSid(), chapterId) ?? { due: 0, stuck: 0, unenrolled: 0 };
   }
@@ -2129,16 +2222,62 @@ export class NoteView {
       const scopeText = chapterId
         ? `本章（${chaptersOf(note).find((ch) => ch.id === chapterId)?.name ?? ""}）`
         : "本科全部";
-      const ok = await confirmDialog({
-        title: "开始回炉计划",
-        message:
-          `${scopeText}还有 ${summary.unenrolled} 张卡没加入回炉计划。现在把它们加入「今日回炉」开始第 1 轮？\n\n` +
-          "背的时候只需在「想起来了 / 卡壳了」里二选一：想起来了按 1天→3天→7天→15天 排下次日期；卡壳了当轮末尾重考一次、明天再来。",
-        okText: "加入并开背",
-        cancelText: "再看看",
-      });
-      if (!ok) return;
-      this.#cb.onEnrollReview?.(this.#owningSid(), chapterId, "today");
+      const batch = Math.min(DEFAULT_DAILY_NEW_CARDS, summary.unenrolled);
+      const tomorrowBase = summary.tomorrow ?? 0;
+      let limit: number | undefined = undefined;
+      if (summary.unenrolled > batch) {
+        // 未入池超过每日建议批量：默认给星标优先的小批入池，也允许取消勾选一次全加（不强制限额）
+        const body = document.createElement("div");
+        const p = document.createElement("p");
+        p.style.margin = "0 0 10px";
+        p.style.lineHeight = "1.6";
+        p.textContent =
+          `${scopeText}还有 ${summary.unenrolled} 张卡没入池。首轮间隔是 1 天，全部今天入池意味着明天至少 ${tomorrowBase + summary.unenrolled} 张到期。`;
+        const label = document.createElement("label");
+        label.style.display = "flex";
+        label.style.alignItems = "flex-start";
+        label.style.gap = "8px";
+        label.style.cursor = "pointer";
+        label.style.lineHeight = "1.5";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = true;
+        const labelText = document.createElement("span");
+        labelText.textContent = `本次先加 ${batch} 张（按 ★★ / ★ 星标优先挑选；取消勾选则全部 ${summary.unenrolled} 张一次加入）`;
+        label.append(cb, labelText);
+        const tip = document.createElement("p");
+        tip.style.margin = "10px 0 0";
+        tip.style.color = "var(--dim)";
+        tip.style.fontSize = "13px";
+        const syncTip = (): void => {
+          limit = cb.checked ? batch : undefined;
+          const batchNow = cb.checked ? batch : summary.unenrolled;
+          tip.textContent =
+            `预计明天到期约 ${tomorrowBase + batchNow} 张（已排 ${tomorrowBase} 张 + 本批 ${batchNow} 张；本批今天无论想起还是卡壳，下次都排在明天）。`;
+        };
+        cb.addEventListener("change", syncTip);
+        syncTip();
+        body.append(p, label, tip);
+        const ok = await panelDialog({
+          title: "开始回炉计划",
+          body,
+          okText: "加入并开背",
+          cancelText: "再看看",
+          focus: "ok",
+        });
+        if (!ok) return;
+      } else {
+        const ok = await confirmDialog({
+          title: "开始回炉计划",
+          message:
+            `${scopeText}还有 ${summary.unenrolled} 张卡没加入回炉计划。现在把它们加入「今日回炉」开始第 1 轮？\n\n` +
+            "背的时候只需在「想起来了 / 卡壳了」里二选一：想起来了按 1天→3天→7天→15天 排下次日期；卡壳了当轮末尾重考一次、明天再来。",
+          okText: "加入并开背",
+          cancelText: "再看看",
+        });
+        if (!ok) return;
+      }
+      this.#cb.onEnrollReview?.(this.#owningSid(), chapterId, "today", limit);
       this.#startReviewQueueSession(note, "due");
       return;
     }
@@ -2157,9 +2296,42 @@ export class NoteView {
 
   #startReviewQueueSession(note: Note, mode: "due" | "stuck"): void {
     const ids = this.#cb.onGetReviewIds?.(this.#owningSid(), this.#libChapter, mode) ?? [];
+    this.#openReviewQueueSession(note, ids, mode, undefined, this.#libChapter);
+  }
+
+  /**
+   * 导图复习 / 右键菜单联动入口：直接抽背指定的一批挂卡（仅收本科仍存在的卡并去重）。
+   * 判分与「今日回炉」一样写入回炉排期，支持 Z 撤销；不沿用卡库页的旧章节筛选。
+   */
+  startBranchCardReview(cardIds: readonly string[], label = "本支挂卡"): boolean {
+    this.flush();
+    const note = this.#notebook();
+    if (!note) return false;
+    return this.#openReviewQueueSession(note, cardIds, "branch", label, null);
+  }
+
+  #openReviewQueueSession(
+    note: Note,
+    rawIds: readonly string[],
+    kind: "due" | "stuck" | "branch",
+    label: string | undefined,
+    chapterId: string | null,
+  ): boolean {
+    this.#resetReviewUndo();
+    const alive = new Set(note.cards.map((c) => c.id));
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const id of rawIds) {
+      if (!alive.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
     if (ids.length === 0) {
-      void alertDialog("这个范围暂时没有符合条件的卡。", "没得背");
-      return;
+      void alertDialog(
+        kind === "branch" ? "这批挂卡已不在当前科目的卡库里，没法开背。" : "这个范围暂时没有符合条件的卡。",
+        "没得背",
+      );
+      return false;
     }
     const reviewQ = createReviewQueue(ids);
     this.#study = {
@@ -2177,24 +2349,35 @@ export class NoteView {
       starOnly: false,
       doubleStarOnly: false,
       shuffle: false,
-      chapterId: this.#libChapter,
+      chapterId,
       reviewQ,
-      reviewKind: mode,
+      reviewKind: kind,
+      reviewLabel: label,
+      reviewRetryGap: this.#cb.onGetReviewRetryGap?.() ?? -1,
+      layerStage: 0,
+      backHidesAll: false,
     };
     this.#renderContent();
+    return true;
   }
 
-  /** 回炉模式判分：写排期 + 推进纯函数队列（卡壳自动进本轮末尾重考） */
+  /** 回炉模式判分：写排期 + 推进纯函数队列（卡壳按本轮重考间隔设置重考）；判前快照供一键撤销 */
   #answerCurrentReview(result: "known" | "stuck"): void {
     const s = this.#study;
     if (!s || !s.reviewQ || isQueueFinished(s.reviewQ)) return;
     const card = this.#studyCard();
     if (!card) return;
-    this.#cb.onRecordReview?.(card.id, result, this.#owningSid());
-    const nextQ = stepReviewQueue(s.reviewQ, card.id, result);
+    const recorded = this.#cb.onRecordReview?.(card.id, result, this.#owningSid());
+    if (recorded !== false) {
+      this.#reviewUndo.push({ cardId: card.id, queue: s.reviewQ });
+      if (this.#reviewUndo.length > 50) this.#reviewUndo.shift();
+    }
+    const nextQ = stepReviewQueue(s.reviewQ, card.id, result, s.reviewRetryGap ?? -1);
     s.reviewQ = nextQ;
-    s.ids = nextQ.ids;
+    s.ids = [...nextQ.ids];
     s.index = nextQ.index;
+    s.flipped = false;
+    this.#resetReveal();
     const note = this.#notebook();
     if (!note) {
       this.#exitStudy();
@@ -2204,9 +2387,33 @@ export class NoteView {
       this.#renderReviewRoundDone(note);
       return;
     }
+    this.#renderStudy(note);
+  }
+
+  #resetReviewUndo(): void {
+    this.#reviewUndo = [];
+    this.#cb.onResetReviewUndo?.();
+  }
+
+  /** 撤销上一次回炉判分（Z / Ctrl+Z / 撤销按钮）：同时回滚排期簿和本轮队列位置 */
+  undoReviewJudgment(): boolean {
+    const s = this.#study;
+    if (!s || !s.reviewQ || this.#reviewUndo.length === 0) return false;
+    const last = this.#reviewUndo[this.#reviewUndo.length - 1]!;
+    const ok = this.#cb.onUndoReview
+      ? this.#cb.onUndoReview(last.cardId, this.#owningSid())
+      : true;
+    if (!ok) return false;
+    this.#reviewUndo.pop();
+    s.reviewQ = last.queue;
+    s.ids = [...last.queue.ids];
+    s.index = last.queue.index;
     s.flipped = false;
     this.#resetReveal();
-    this.#renderStudy(note);
+    const note = this.#notebook();
+    if (note) this.#renderStudy(note);
+    else this.#renderContent();
+    return true;
   }
 
   #renderReviewRoundDone(note: Note): void {
@@ -2224,7 +2431,7 @@ export class NoteView {
     exitBtn.addEventListener("click", () => this.#exitStudy());
     const title = document.createElement("div");
     title.className = "mm-study-title";
-    title.textContent = s.reviewKind === "stuck" ? "顽固卡加练" : "今日回炉";
+    title.textContent = reviewKindTitle(s.reviewKind, s.reviewLabel);
     bar.append(exitBtn, title);
 
     const stage = document.createElement("div");
@@ -2243,6 +2450,16 @@ export class NoteView {
 
     const actions = document.createElement("div");
     actions.className = "mm-review-done-actions";
+    if (this.#reviewUndo.length > 0) {
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "mm-btn mm-review-undo";
+      undoBtn.dataset.role = "review-undo";
+      undoBtn.textContent = "↩ 撤销上次判断 (Z)";
+      undoBtn.title = "回到上一题并恢复它原来的排期（也可按 Z 或 Ctrl+Z）";
+      undoBtn.addEventListener("click", () => this.undoReviewJudgment());
+      actions.append(undoBtn);
+    }
     const backBtn = document.createElement("button");
     backBtn.className = "mm-btn primary";
     backBtn.textContent = "返回卡库";
@@ -2314,9 +2531,7 @@ export class NoteView {
     const dedupeBtn = document.createElement("button");
     dedupeBtn.type = "button";
     dedupeBtn.className = "mm-btn mm-dedupe-btn";
-    const initialSubject = this.#currentSubject();
-    const initialDupCount =
-      initialSubject ? findDuplicateGroups(book, initialSubject).length : 0;
+    const initialDupCount = this.#duplicateGroupCount(book);
     dedupeBtn.textContent = initialDupCount > 0 ? `查重 (${initialDupCount})` : "查重";
     dedupeBtn.style.display = initialDupCount > 0 ? "" : "none";
     dedupeBtn.title =
@@ -2857,6 +3072,10 @@ export class NoteView {
   #renderList(book: Note): void {
     const list = this.#libList;
     if (!list) return;
+    if (this.#editingCards.size > 0) {
+      const aliveCardIds = new Set(book.cards.map((c) => c.id));
+      for (const id of [...this.#editingCards]) if (!aliveCardIds.has(id)) this.#editingCards.delete(id);
+    }
     // 正要重建这一批行，手上那场拖拽就已经是孤儿了：先把监听和自动滚动收掉
     this.#abortDrag();
     this.#hideMarkFloat();
@@ -2934,11 +3153,9 @@ export class NoteView {
       return;
     }
 
-    // 序号用「库里第几张」的真下标：筛着的行号不是行号
+    // 序号用「库里第几张」的真下标：筛着的行号不是行号。
+    // 行签名刻意不含 index / 可见位置：否则敲一个筛选词、挪一张卡，后面所有行签名全变、整表重建输入框。
     const visibleIds = shown.map((entry) => entry.card.id);
-    const visiblePos = new Map(visibleIds.map((id, i) => [id, i]));
-    // 敲搜索词时每次按键都整表重建会把正在看的行全部重新挂一遍：
-    // 同 id 的行且签名没变就复用旧节点，只换排序 / 增删
     const oldRows = new Map<string, { el: HTMLElement; sig: string }>();
     for (const el of list.querySelectorAll<HTMLElement>(":scope > .mm-note-card")) {
       const id = el.dataset.cardId;
@@ -2947,26 +3164,34 @@ export class NoteView {
     }
     const nextRows: HTMLElement[] = [];
     for (const entry of shown) {
+      const editing = !this.#selecting && this.#editingCards.has(entry.card.id);
+      const modeOverride = this.#structuredEditCards.get(entry.card.id);
       const sig = `${entry.card.question}\u0001${entry.card.answer}\u0001${entry.card.type}\u0001${
         entry.card.star ?? 0
-      }\u0001${entry.index}\u0001${total}\u0001${this.#selecting ? 1 : 0}\u0001${visiblePos.get(
-        entry.card.id,
-      )}`;
+      }\u0001${this.#selecting ? 1 : 0}\u0001${editing ? 1 : 0}\u0001${entry.card.parenOpen ? 1 : 0}\u0001${
+        modeOverride === undefined ? "auto" : modeOverride ? "L" : "P"
+      }`;
       const cached = oldRows.get(entry.card.id);
       if (cached && cached.sig === sig) {
         nextRows.push(cached.el);
         continue;
       }
-      const row = this.#renderCardRow(entry.card, entry.index, total, visibleIds);
+      const row = editing
+        ? this.#renderCardRow(entry.card, entry.index, total, visibleIds, "list")
+        : this.#renderLibraryReader(entry.card, entry.index, total, visibleIds);
       row.dataset.cardId = entry.card.id;
       row.dataset.rowSig = sig;
       nextRows.push(row);
     }
-    // 按新顺序摆：先放回同 id 的行，多余的从 DOM 摘掉
-    for (const el of nextRows) list.append(el);
-    const keep = new Set(nextRows);
-    for (const { el } of oldRows.values()) {
-      if (!keep.has(el)) el.remove();
+    // 按新顺序原位调和：只有位置真的不对的子节点才 insertBefore（不做全量 append 搬动 DOM）。
+    for (let i = 0; i < nextRows.length; i++) {
+      const el = nextRows[i]!;
+      if (list.children[i] !== el) list.insertBefore(el, list.children[i] ?? null);
+    }
+    while (list.children.length > nextRows.length) list.lastElementChild?.remove();
+    // 序号与上下按钮可用态按新顺序原地刷，不重拆行
+    for (let i = 0; i < nextRows.length; i++) {
+      this.#syncRowPosition(nextRows[i]!, shown[i]!.index, nextRows.length);
     }
     // 手机端的「一屏一张」翻页容器跟同一份 shown 走；桌面用 CSS 藏翻页层，不再白建整套隐藏 DOM
     if (isPhone()) this.#renderFeed(shown);
@@ -3034,6 +3259,126 @@ export class NoteView {
    * 每张卡包在一页定格高的 .mm-lib-feed-page 里；默认是只读的阅读卡，
    * 点「编辑」的那张（或正在勾选归章时）才是同一套编辑行。
    */
+  /**
+   * 立即跳滚到指定逻辑页：先同步把目标窗口挂进 DOM，并临时关掉 CSS smooth 与 mandatory snap
+   * （否则跳到未挂载区域时，浏览器会立刻吸附回当前窗口边缘那一页，窗口永远过不去），落位对齐后再恢复 snap。
+   */
+  #jumpFeedScrollTo(top: number, centerIndex?: number): void {
+    const scroller = this.#feedScroller;
+    if (!scroller) return;
+    const prevBehavior = scroller.style.scrollBehavior;
+    const prevSnap = scroller.style.scrollSnapType;
+    scroller.style.scrollBehavior = "auto";
+    scroller.style.scrollSnapType = "none";
+    if (centerIndex !== undefined) this.#mountFeedWindow(this.#feedEntries, centerIndex);
+    scroller.scrollTop = top;
+    void scroller.scrollHeight; // 强制一次同步布局：让刚挂载的目标页先成为有效 snap 点
+    scroller.style.scrollSnapType = prevSnap;
+    scroller.style.scrollBehavior = prevBehavior;
+  }
+
+  #makeFeedPage(
+    entry: { card: Card; index: number },
+    total: number,
+    ids: string[],
+  ): HTMLElement {
+    const page = document.createElement("div");
+    page.className = "mm-lib-feed-page";
+    page.dataset.cardId = entry.card.id;
+    // 多选（勾卡归章）时还是那一排勾选行；平时默认只读，点「编辑」才换回编辑行
+    const editing = this.#selecting || this.#feedEditing.has(entry.card.id);
+    if (editing) page.classList.add("editing");
+    const row = editing
+      ? this.#renderCardRow(entry.card, entry.index, total, ids, "feed")
+      : this.#renderFeedReader(entry.card, entry.index);
+    if (editing && !this.#selecting) {
+      const head = row.querySelector(".mm-note-card-head");
+      const del = head?.querySelector(".mm-card-icon-btn.danger") ?? null;
+      head?.insertBefore(this.#feedDoneButton(entry.card), del);
+    }
+    page.append(row);
+    return page;
+  }
+
+  /**
+   * 虚拟窗口挂载：只保留当前逻辑页 center ±4 页在 DOM 里，上方/下方用占位块补足高度。
+   * 窗口边缘变化时满足「顶部占位增加多少 px 就删多少 px 的旧页」，中间仍在屏幕上的页流式坐标不变。
+   */
+  #mountFeedWindow(shown: Array<{ card: Card; index: number }>, center: number): boolean {
+    const scroller = this.#feedScroller;
+    if (!scroller || !this.#feedVirtual || shown.length === 0) return false;
+    const measuredH = scroller.clientHeight;
+    const pageH = measuredH > 0 ? measuredH : this.#feedPageH || 480;
+    const heightChanged = this.#feedPageH !== pageH;
+    this.#feedPageH = pageH;
+
+    let topSp = this.#feedTopSpacer;
+    let bottomSp = this.#feedBottomSpacer;
+    if (!topSp || !bottomSp || topSp.parentNode !== scroller || bottomSp.parentNode !== scroller) {
+      topSp = document.createElement("div");
+      bottomSp = document.createElement("div");
+      for (const sp of [topSp, bottomSp]) {
+        sp.className = "mm-lib-feed-spacer";
+        sp.style.padding = "0";
+        sp.style.margin = "0";
+        sp.style.boxSizing = "border-box";
+        sp.style.scrollSnapAlign = "none";
+      }
+      this.#feedPageMap.clear();
+      this.#feedTopSpacer = topSp;
+      this.#feedBottomSpacer = bottomSp;
+      replaceChildren(scroller, topSp, bottomSp);
+    }
+
+    const from = Math.max(0, center - 4);
+    const to = Math.min(shown.length - 1, center + 4);
+    let changed = heightChanged;
+    for (const [i, el] of [...this.#feedPageMap]) {
+      if (i < from || i > to) {
+        el.remove();
+        this.#feedPageMap.delete(i);
+        changed = true;
+      }
+    }
+    const topH = `${Math.round(from * pageH)}px`;
+    const botH = `${Math.round((shown.length - 1 - to) * pageH)}px`;
+    if (topSp.style.height !== topH) {
+      topSp.style.height = topH;
+      changed = true;
+    }
+    if (bottomSp.style.height !== botH) {
+      bottomSp.style.height = botH;
+      changed = true;
+    }
+
+    const total = this.#notebook()?.cards.length ?? shown.length;
+    const ids = this.#feedIds;
+    for (let i = from; i <= to; i++) {
+      if (this.#feedPageMap.has(i)) continue;
+      const entry = shown[i];
+      if (!entry) continue;
+      const el = this.#makeFeedPage(entry, total, ids);
+      el.style.boxSizing = "border-box";
+      el.style.height = `${Math.round(pageH)}px`;
+      el.dataset.feedIndex = String(i);
+      this.#feedPageMap.set(i, el);
+      let ref: HTMLElement = bottomSp;
+      for (let j = i + 1; j <= to; j++) {
+        const nextEl = this.#feedPageMap.get(j);
+        if (nextEl && nextEl !== el) {
+          ref = nextEl;
+          break;
+        }
+      }
+      scroller.insertBefore(el, ref);
+      changed = true;
+    }
+    if (heightChanged) {
+      for (const el of this.#feedPageMap.values()) el.style.height = `${Math.round(pageH)}px`;
+    }
+    return changed;
+  }
+
   #renderFeed(shown: Array<{ card: Card; index: number }>): void {
     const scroller = this.#feedScroller;
     if (!scroller) return;
@@ -3045,45 +3390,37 @@ export class NoteView {
     if (next < 0) next = Math.min(Math.max(this.#feedIndex, 0), Math.max(ids.length - 1, 0));
     this.#feedIds = ids;
     this.#feedIndex = next;
+    this.#feedEntries = shown;
     // 被筛掉 / 删掉的卡，编辑态跟着一起收
     const alive = new Set(ids);
     for (const id of this.#feedEditing) {
       if (!alive.has(id)) this.#feedEditing.delete(id);
     }
 
-    const pages: HTMLElement[] = [];
-    for (const entry of shown) {
-      const page = document.createElement("div");
-      page.className = "mm-lib-feed-page";
-      page.dataset.cardId = entry.card.id;
-      // 多选（勾卡归章）时还是那一排勾选行；平时默认只读，点「编辑」才换回编辑行
-      const editing = this.#selecting || this.#feedEditing.has(entry.card.id);
-      // 编辑行随内容长高：这一页不受「一屏高」约束，整页滚（只读阅读卡仍是一屏一张）
-      if (editing) page.classList.add("editing");
-      const row = editing
-        ? this.#renderCardRow(entry.card, entry.index, total, ids)
-        : this.#renderFeedReader(entry.card, entry.index);
-      if (editing && !this.#selecting) {
-        const head = row.querySelector(".mm-note-card-head");
-        const del = head?.querySelector(".mm-card-icon-btn.danger") ?? null;
-        head?.insertBefore(this.#feedDoneButton(entry.card), del);
-      }
-      page.append(row);
-      pages.push(page);
+    // 只在「大库 + 纯只读翻页」启用虚拟 DOM：编辑行高度不固定、多选行要勾全，回退全量渲染最稳
+    this.#feedVirtual =
+      isPhone() && !this.#selecting && this.#feedEditing.size === 0 && shown.length > 24;
+    if (this.#feedVirtual) {
+      this.#mountFeedWindow(shown, this.#feedIndex);
+    } else {
+      this.#feedPageMap.clear();
+      this.#feedTopSpacer = null;
+      this.#feedBottomSpacer = null;
+      const pages: HTMLElement[] = [];
+      for (const entry of shown) pages.push(this.#makeFeedPage(entry, total, ids));
+      replaceChildren(scroller, ...pages);
     }
-    replaceChildren(scroller, ...pages);
     this.#syncFeedCount();
     this.#feedHintEl?.classList.toggle("gone", this.#feedHintDone || this.#feedIndex > 0);
     this.#scheduleFeedFit();
 
-    // 恢复滚到当前这张：直接 set scrollTop 最准（snap 对齐的就是它）
+    // 恢复滚到当前这张：虚拟模式直接按精确页高定位（不走 CSS 平滑滚动穿过中间未挂载页）
     requestAnimationFrame(() => {
-      if (!scroller.isConnected) return;
-      const page = scroller.children[this.#feedIndex] as HTMLElement | undefined;
-      if (page) scroller.scrollTop = page.offsetTop;
+      if (!scroller.isConnected || !this.#feedVirtual) return;
+      this.#jumpFeedScrollTo(this.#feedIndex * (this.#feedPageH || scroller.clientHeight), this.#feedIndex);
     });
     // 编辑态的行是「随内容长高」的，插入文档后先把高度量一遍
-    this.#growEditingCards();
+    if (!this.#feedVirtual) this.#growEditingCards();
   }
 
   #syncFeedCount(): void {
@@ -3112,9 +3449,27 @@ export class NoteView {
     // 造卡台在后台也画着这份卡库：那时整块 display:none，量出来全是 0
     if (!scroller || !scroller.isConnected || scroller.clientHeight === 0) return;
 
-    // 先只读量一遍（一次布局）；只有真放不下的才动样式
-    const pages = Array.from(scroller.children) as HTMLElement[];
-    // 先把上一次定的字号全撤掉，再统一量：读之前不夹写，免得逐页强制布局
+    // 只量当前页前后 4 页（一屏一张本来也只看得见当前页）：
+    // 原来每次重画都撤掉全量 N 页字号再逐页量，500 张卡就是 1000 次几何读取 + 大量线性试字号回流。
+    let pages: HTMLElement[];
+    if (this.#feedVirtual) {
+      const resized = this.#feedPageH > 0 && Math.abs(scroller.clientHeight - this.#feedPageH) > 1;
+      this.#mountFeedWindow(this.#feedEntries, this.#feedIndex);
+      if (resized && this.#feedPageH > 0) {
+        this.#jumpFeedScrollTo(this.#feedIndex * this.#feedPageH, this.#feedIndex);
+      }
+      pages = [];
+      for (let i = Math.max(0, this.#feedIndex - 1); i <= Math.min(this.#feedIds.length - 1, this.#feedIndex + 2); i++) {
+        const p = this.#feedPageMap.get(i);
+        if (p) pages.push(p);
+      }
+    } else {
+      const allPages = Array.from(scroller.children) as HTMLElement[];
+      const from = Math.max(0, this.#feedIndex - 1);
+      const to = Math.min(allPages.length - 1, this.#feedIndex + 2);
+      pages = allPages.slice(from, to + 1);
+    }
+    // 先把这几页上一次定的字号全撤掉，再统一量：读之前不夹写，免得逐页强制布局
     for (const page of pages) {
       page.querySelector<HTMLElement>(".mm-feed-inner")?.style.removeProperty("--fit");
       delete page.dataset.fit;
@@ -3130,13 +3485,12 @@ export class NoteView {
     }
 
     for (const job of over) {
-      // 换行文字的高度大致跟着字号的平方走：先按平方根估一个，再往下试
-      let s = Math.max(FEED_FIT_MIN, Math.sqrt(job.room / job.full) - 0.02);
+      // 二分缩字号（最多 8 次测量）替代每次 -0.04 线性硬试（常要 10+ 次强制回流）
+      const s = shrinkScaleToFit(job.room, job.full, FEED_FIT_MIN, (scale) => {
+        job.inner.style.setProperty("--fit", scale.toFixed(3));
+        return job.inner.scrollHeight;
+      });
       job.inner.style.setProperty("--fit", s.toFixed(3));
-      while (s > FEED_FIT_MIN && job.inner.scrollHeight > job.room) {
-        s = Math.max(FEED_FIT_MIN, s - 0.04);
-        job.inner.style.setProperty("--fit", s.toFixed(3));
-      }
       job.page.dataset.fit = s.toFixed(2);
     }
   }
@@ -3218,8 +3572,16 @@ export class NoteView {
       }
       const a = document.createElement("div");
       a.className = "mm-feed-a";
-      if (card.answer.trim()) {
-        this.#appendMarks(a, card, "answer", { maskKw: false, maskHide: false, holes: true });
+      const layers =
+        card.answer.trim() && isLayeredAnswerText(card.answer)
+          ? parseLayeredAnswer(card.answer)
+          : null;
+      if (layers) {
+        a.classList.add("mm-feed-layered");
+        this.#appendLayeredView(a, card, layers, false, false);
+      } else if (card.answer.trim()) {
+        // 阅读态按原文显示（含普通（）），不走 #study 的背诵遮洞（否则未进背诵时 s 为空会永远点不开）
+        this.#appendMarks(a, card, "answer", { maskKw: false, maskHide: false, holes: false });
       } else {
         a.textContent = "（这张卡还没有写答案）";
         a.classList.add("mm-feed-empty");
@@ -3251,23 +3613,36 @@ export class NoteView {
   /** 滚动停下后按滚动位置反推现在是第几张（scroll-snap 保证落点对准一张的顶边） */
   #syncFeedFromScroll(): void {
     const scroller = this.#feedScroller;
-    if (!scroller || scroller.children.length === 0) return;
+    if (!scroller) return;
     const y = scroller.scrollTop;
-    let best = 0;
-    let bestD = Infinity;
-    for (let i = 0; i < scroller.children.length; i++) {
-      const page = scroller.children[i] as HTMLElement;
-      const d = Math.abs(page.offsetTop - y);
-      if (d < bestD) {
-        bestD = d;
-        best = i;
+    if (this.#feedVirtual) {
+      if (this.#feedIds.length === 0 || this.#feedPageH <= 0) return;
+      // 等高一屏虚拟页：纯数学定位当前页，0 次 DOM 几何读取；窗口滑动靠等高占位块不换行、不跳顶
+      const best = Math.max(0, Math.min(this.#feedIds.length - 1, Math.round(y / this.#feedPageH)));
+      const idxChanged = best !== this.#feedIndex;
+      if (idxChanged) {
+        this.#feedIndex = best;
+        this.#feedHintDone = true;
+        this.#feedHintEl?.classList.add("gone");
+        this.#syncFeedCount();
       }
+      const winChanged = this.#mountFeedWindow(this.#feedEntries, best);
+      if (idxChanged || winChanged) this.#scheduleFeedFit();
+      return;
     }
+    if (scroller.children.length === 0) return;
+    // 二分找最近页（O(log N) 次 offsetTop 读取）：原来每次滚动帧都对全部页读一遍 offsetTop
+    const best = nearestPageIndex(
+      (i) => (scroller.children[i] as HTMLElement).offsetTop,
+      scroller.children.length,
+      y,
+    );
     if (best !== this.#feedIndex) {
       this.#feedIndex = best;
       this.#feedHintDone = true;
       this.#feedHintEl?.classList.add("gone");
       this.#syncFeedCount();
+      this.#scheduleFeedFit();
     }
   }
 
@@ -3275,6 +3650,24 @@ export class NoteView {
   #pageFeed(delta: number): void {
     const scroller = this.#feedScroller;
     if (!scroller) return;
+    if (this.#feedVirtual) {
+      const last = this.#feedIds.length - 1;
+      if (last < 0) return;
+      const next = Math.min(Math.max(this.#feedIndex + delta, 0), last);
+      if (next === this.#feedIndex) return;
+      this.#feedIndex = next;
+      this.#feedHintDone = true;
+      this.#feedHintEl?.classList.add("gone");
+      this.#syncFeedCount();
+      this.#mountFeedWindow(this.#feedEntries, next);
+      this.#scheduleFeedFit();
+      const target = this.#feedPageMap.get(next);
+      scroller.scrollTo({
+        top: target ? target.offsetTop : next * this.#feedPageH,
+        behavior: "smooth",
+      });
+      return;
+    }
     const last = scroller.children.length - 1;
     if (last < 0) return;
     const next = Math.min(Math.max(this.#feedIndex + delta, 0), last);
@@ -3285,6 +3678,7 @@ export class NoteView {
     this.#feedHintDone = true;
     this.#feedHintEl?.classList.add("gone");
     this.#syncFeedCount();
+    this.#scheduleFeedFit();
     scroller.scrollTo({ top: page.offsetTop, behavior: "smooth" });
   }
 
@@ -3311,12 +3705,20 @@ export class NoteView {
     }
     this.#selecting = false;
     this.#selected.clear();
+    const beforeIds = new Set((this.#notebook()?.cards ?? []).map((c) => c.id));
     this.#cb.onAddCard?.(type, chapterId);
-    // 等主应用同步、重渲染后，把光标放到新卡第一个输入框
+    // 新卡建好后直接处于编辑态，不用先点一次「编辑」才能写字
     setTimeout(() => {
-      const rows = this.#content.querySelectorAll<HTMLElement>(".mm-note-card");
-      const last = rows[rows.length - 1];
-      last?.querySelector<HTMLElement>("textarea, input")?.focus();
+      const latest = this.#notebook();
+      if (!latest) return;
+      const fresh = latest.cards.filter((c) => !beforeIds.has(c.id));
+      const target = fresh[fresh.length - 1];
+      if (target) {
+        this.#editingCards.add(target.id);
+        this.#renderLibraryListNow();
+        const row = this.#libList?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${target.id}"]`);
+        row?.querySelector<HTMLElement>("textarea.mm-kw-input, textarea.mm-layer-grow, input.mm-field-input")?.focus();
+      }
     }, 0);
   }
 
@@ -3348,6 +3750,15 @@ export class NoteView {
   }
 
   /** 「一键整理 / 修复空挖空卡 / 查重」：库里有对应目标才显示或可点（列表不重建时手动同步） */
+  #duplicateGroupCount(note: Note | null): number {
+    if (!note) return 0;
+    const memo = this.#dupCountMemo;
+    if (memo && memo.updatedAt === note.updatedAt && memo.length === note.cards.length) return memo.count;
+    const count = countDuplicateGroups(note);
+    this.#dupCountMemo = { updatedAt: note.updatedAt, length: note.cards.length, count };
+    return count;
+  }
+
   #syncSortTools(): void {
     const note = this.#notebook();
     const hasStar = !!note && note.cards.some((c) => c.star);
@@ -3359,15 +3770,14 @@ export class NoteView {
       el.textContent = emptyCount > 0 ? `修复空挖空 (${emptyCount})` : "修复空挖空";
       el.style.display = emptyCount > 0 ? "" : "none";
     }
-    const subject = this.#currentSubject();
-    const dupGroups = note && subject ? findDuplicateGroups(note, subject) : [];
+    const dupCount = this.#duplicateGroupCount(note);
     for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-dedupe-btn")) {
-      el.textContent = dupGroups.length > 0 ? `查重 (${dupGroups.length})` : "查重";
-      el.style.display = dupGroups.length > 0 ? "" : "none";
+      el.textContent = dupCount > 0 ? `查重 (${dupCount})` : "查重";
+      el.style.display = dupCount > 0 ? "" : "none";
     }
     for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-dedupe-feed-btn")) {
-      el.style.display = dupGroups.length > 0 ? "" : "none";
-      el.title = dupGroups.length > 0 ? `查重合并重复卡（发现 ${dupGroups.length} 组重复）` : "查重合并重复卡（保留导图挂接）";
+      el.style.display = dupCount > 0 ? "" : "none";
+      el.title = dupCount > 0 ? `查重合并重复卡（发现 ${dupCount} 组重复）` : "查重合并重复卡（保留导图挂接）";
     }
   }
 
@@ -3623,15 +4033,33 @@ export class NoteView {
     );
   }
 
-  #renderCardRow(card: Card, index: number, total: number, visibleIds?: string[]): HTMLElement {
+  #syncRowPosition(row: HTMLElement, index: number, visibleCount: number): void {
+    const num = row.querySelector<HTMLElement>(".mm-note-card-num");
+    if (num && num.textContent !== String(index + 1)) num.textContent = String(index + 1);
+    const btns = row.querySelectorAll<HTMLButtonElement>("button.updown");
+    const upDisabled = index === 0;
+    if (btns[0] && btns[0].disabled !== upDisabled) btns[0].disabled = upDisabled;
+    const downDisabled = index >= visibleCount - 1;
+    if (btns[1] && btns[1].disabled !== downDisabled) btns[1].disabled = downDisabled;
+  }
+
+  /** 点击上下移那一刻才现算可见邻居（行 DOM 复用后闭包里的旧邻居不会过期） */
+  #visibleNeighbors(cardId: string): { prev?: string; next?: string } {
+    const book = this.#notebook();
+    if (!book) return {};
+    const ids = this.#shownEntries(book).map((e) => e.card.id);
+    const pos = ids.indexOf(cardId);
+    if (pos < 0) return {};
+    return {
+      prev: pos > 0 ? ids[pos - 1] : undefined,
+      next: pos < ids.length - 1 ? ids[pos + 1] : undefined,
+    };
+  }
+
+  #renderCardRow(card: Card, index: number, total: number, visibleIds?: string[], source: "list" | "feed" = "list"): HTMLElement {
     if (this.#selecting) return this.#renderPickRow(card, index);
-    // 上移 / 下移按屏上可见的邻居走：筛着的时候只认屏上这一串，
-    // 目标下标再换算回全库位置
-    const visible = visibleIds ?? [];
-    const visiblePos = visible.indexOf(card.id);
-    const prevVisibleId = visiblePos > 0 ? visible[visiblePos - 1] : undefined;
-    const nextVisibleId =
-      visiblePos >= 0 && visiblePos < visible.length - 1 ? visible[visiblePos + 1] : undefined;
+    const initialPos = visibleIds ? visibleIds.indexOf(card.id) : index;
+    const initialLen = visibleIds ? visibleIds.length : total;
 
     const row = document.createElement("article");
     row.className = "mm-note-card";
@@ -3683,11 +4111,12 @@ export class NoteView {
     upBtn.textContent = "↑";
     upBtn.title = "上移";
     upBtn.setAttribute("aria-label", "上移");
-    upBtn.disabled = visibleIds ? prevVisibleId === undefined : index === 0;
+    upBtn.disabled = initialPos <= 0;
     upBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      if (prevVisibleId) {
-        const target = this.#realIndexOf(prevVisibleId);
+      const prevId = this.#visibleNeighbors(card.id).prev;
+      if (prevId) {
+        const target = this.#realIndexOf(prevId);
         if (target >= 0) this.#cb.onReorderCard?.(card.id, target, this.#owningSid());
       } else {
         this.#cb.onMoveCard?.(card.id, -1, this.#owningSid());
@@ -3700,11 +4129,12 @@ export class NoteView {
     downBtn.textContent = "↓";
     downBtn.title = "下移";
     downBtn.setAttribute("aria-label", "下移");
-    downBtn.disabled = visibleIds ? nextVisibleId === undefined : index === total - 1;
+    downBtn.disabled = initialPos < 0 || initialPos >= initialLen - 1;
     downBtn.addEventListener("click", () => {
       this.#flushCard(card.id);
-      if (nextVisibleId) {
-        const nextIndex = this.#realIndexOf(nextVisibleId);
+      const nextId = this.#visibleNeighbors(card.id).next;
+      if (nextId) {
+        const nextIndex = this.#realIndexOf(nextId);
         // moveCardTo 的下标是「摘掉自己之后」的插入位：插到下一张可见卡后面 = 它的原下标
         if (nextIndex >= 0) this.#cb.onReorderCard?.(card.id, nextIndex, this.#owningSid());
       } else {
@@ -3718,25 +4148,33 @@ export class NoteView {
     delBtn.textContent = "✕";
     delBtn.title = "删除这张卡";
     delBtn.setAttribute("aria-label", "删除这张卡");
-    delBtn.addEventListener("click", async () => {
-      const preview = plainPreview(card.question || card.answer).slice(0, 24);
-      const ok = await confirmDialog({
-        title: "删除卡片",
-        message: preview ? `删除「${preview}」这张卡？` : "删除这张卡？",
-        okText: "删除",
-        danger: true,
-      });
-      if (!ok) return;
-      this.#dropPending(card.id);
-      this.#cb.onRemoveCard?.(card.id, this.#owningSid());
-    });
+    delBtn.addEventListener("click", () => void this.#confirmRemoveCard(card));
 
     head.append(grip, num, typeSel, spacer, starBtn, upBtn, downBtn, delBtn);
+    if (source === "list" && this.#editingCards.has(card.id)) {
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "mm-btn mm-btn-sm mm-lib-edit-done";
+      doneBtn.textContent = "完成";
+      doneBtn.title = "已自动保存；收起编辑，回到整洁的阅读卡";
+      doneBtn.addEventListener("click", () => {
+        this.#flushCard(card.id);
+        this.#editingCards.delete(card.id);
+        this.#renderLibraryListNow();
+      });
+      head.insertBefore(doneBtn, delBtn);
+    }
 
     const fields = document.createElement("div");
     fields.className = "mm-note-card-fields";
 
     if (type === "basic") {
+      const layerOverride = this.#structuredEditCards.get(card.id);
+      const useLayered = layerOverride !== undefined ? layerOverride : isLayeredAnswerText(card.answer);
+      if (useLayered) {
+        this.#buildLayeredAnswerEditor(card, row, fields);
+      } else {
+      row.dataset.answerMode = "plain";
       // 输入框先建，计数文案要引用它们；refreshCount 用一层闭包绕开先后顺序
       let refreshCount = (): void => {};
       const qArea = this.#keywordArea(
@@ -3775,6 +4213,56 @@ export class NoteView {
       const tools = document.createElement("div");
       tools.className = "mm-cloze-tools";
 
+      let parenOpenNow = Boolean(card.parenOpen);
+      const selfTestLabel = (raw: string): number => {
+        const h = countHides(raw);
+        return parenOpenNow ? h : countHoles(raw);
+      };
+      const selfToggleLabel = document.createElement("label");
+      selfToggleLabel.className = "mm-paren-open-toggle";
+      selfToggleLabel.title = "开启后，背面普通中文括号（如（效率））保持原文露出，不再自动遮成洞；自测遮词由下方「遮住考一考」按钮添加";
+      const selfToggleCb = document.createElement("input");
+      selfToggleCb.type = "checkbox";
+      selfToggleCb.dataset.role = "paren-open-cb";
+      selfToggleCb.checked = parenOpenNow;
+      selfToggleCb.addEventListener("change", () => {
+        parenOpenNow = selfToggleCb.checked;
+        this.#flushCard(card.id);
+        this.#cb.onSetParenOpen?.(card.id, parenOpenNow, this.#owningSid());
+        refreshCount();
+      });
+      selfToggleLabel.append(selfToggleCb, document.createTextNode("普通（）不自动遮"));
+
+      const selfTestBtn = document.createElement("button");
+      selfTestBtn.type = "button";
+      selfTestBtn.className = "mm-btn mm-btn-sm mm-self-test-btn";
+      selfTestBtn.textContent = "遮住考一考";
+      selfTestBtn.title = "把选中的词标成自测遮词（默认遮住、点一下揭晓）";
+      selfTestBtn.addEventListener("mousedown", (e) => e.preventDefault());
+      selfTestBtn.addEventListener("click", () => {
+        const ta = target;
+        const start = ta.selectionStart ?? ta.value.length;
+        const end = ta.selectionEnd ?? start;
+        const selected = ta.value.slice(start, end);
+        const [open, close] = parenOpenNow ? ["〖", "〗"] : ["（", "）"];
+        const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
+        ta.setRangeText(inserted, start, end, "end");
+        ta.focus();
+        ta.setSelectionRange(selected ? start + inserted.length - 1 : start + open.length, selected ? start + inserted.length - 1 : start + open.length);
+        this.#queueUpdate(card.id, { [ta === qTa ? "question" : "answer"]: ta.value });
+        refreshCount();
+        if (ta === qTa) qArea.sync();
+        else aArea.sync();
+      });
+
+      const splitBtn = document.createElement("button");
+      splitBtn.type = "button";
+      splitBtn.className = "mm-btn mm-btn-sm mm-split-card-btn";
+      splitBtn.dataset.role = "split-card";
+      splitBtn.textContent = "拆成多卡";
+      splitBtn.title = "把一题多问拆成几张单考点小卡（先出预览，可改再确认；一步撤销）";
+      splitBtn.addEventListener("click", () => void this.#openCardSplitDialog(card.id, qTa.value));
+
       // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留。
       // 下拉选标成哪一类：关键词【】（盯住的词）或 隐藏〖〗（遮罩时才收成 ▢、点一下揭晓）。
       const markKind = document.createElement("select");
@@ -3782,23 +4270,21 @@ export class NoteView {
       markKind.title = "先选中文字，再选包成哪类标记";
       const optKw = document.createElement("option");
       optKw.value = "kw";
-      optKw.textContent = "标成关键词【】";
+      optKw.textContent = "标为得分词（翻面高亮）";
       const optHide = document.createElement("option");
       optHide.value = "hide";
-      optHide.textContent = "标成隐藏〖〗";
+      optHide.textContent = "隐藏短口诀（点按揭晓）";
       markKind.append(optKw, optHide);
 
       const kwCount = document.createElement("span");
       kwCount.className = "mm-cloze-count";
       refreshCount = (): void => {
         const n = countMarks(qTa.value) + countMarks(aTa.value);
-        const h = countHides(qTa.value) + countHides(aTa.value);
-        const p = countHoles(aTa.value);
+        const st = selfTestLabel(aTa.value);
         const parts: string[] = [];
-        if (n > 0) parts.push(`${n} 处关键词`);
-        if (h > 0) parts.push(`${h} 处隐藏`);
-        if (p > 0) parts.push(`${p} 处（）背面遮洞`);
-        kwCount.textContent = parts.length > 0 ? parts.join(" · ") : "未标标记（可手打（洞）或〖隐藏〗）";
+        if (n > 0) parts.push(`${n} 处得分词`);
+        if (st > 0) parts.push(`${st} 个自测点`);
+        kwCount.textContent = parts.length > 0 ? parts.join(" · ") : "未加自测点（选中文字点「遮住考一考」）";
       };
 
       const insertMark = (kind: "kw" | "hide"): void => {
@@ -3833,15 +4319,35 @@ export class NoteView {
       markKind.addEventListener("change", applyKind);
       markKind.addEventListener("click", applyKind);
 
-      tools.append(markKind, kwCount);
+      const draftLayerBtn = document.createElement("button");
+      draftLayerBtn.type = "button";
+      draftLayerBtn.className = "mm-btn mm-btn-sm mm-layer-draft-btn";
+      draftLayerBtn.textContent = "整理分层草稿";
+      draftLayerBtn.title = "把「一句话 / ①编号 / 补充」整理成总纲、得分点与补充三层，预览确认后才写入";
+      draftLayerBtn.addEventListener("click", () => void this.#openLayerDraftPreview(card.id));
+      const toLayerBtn = document.createElement("button");
+      toLayerBtn.type = "button";
+      toLayerBtn.className = "mm-btn mm-btn-sm";
+      toLayerBtn.textContent = "切到分层框";
+      toLayerBtn.title = "切到「总纲 + 得分点」分区输入框；不改已有文字格式";
+      // mousedown 先拦住默认抢焦点：否则先触发 row focusout 保存并重建行，本按钮在 click 前被换掉导致第一次点不动
+      toLayerBtn.addEventListener("mousedown", (e) => e.preventDefault());
+      toLayerBtn.addEventListener("click", () => {
+        this.#flushCard(card.id);
+        this.#structuredEditCards.set(card.id, true);
+        this.#renderLibraryListNow();
+      });
+
+      tools.append(draftLayerBtn, toLayerBtn, selfTestBtn, selfToggleLabel, markKind, kwCount, splitBtn);
       fields.append(tools);
       qTa.addEventListener("input", refreshCount);
       aTa.addEventListener("input", refreshCount);
       refreshCount();
+      }
     } else {
       const qInput = this.#textInput(card, "question", "这张卡在问什么？不填也行");
       fields.append(
-        this.#fieldLabel("提示（可空）"),
+        this.#fieldLabel("出处 / 语境提示（可空）"),
         qInput,
         this.#fieldLabel("挖空原文"),
         this.#textArea(
@@ -4042,6 +4548,10 @@ export class NoteView {
       lastY: e.clientY,
       edge: 0,
       frame: 0,
+      moveRaf: 0,
+      mids: [],
+      rowRefs: [],
+      contentBox: null,
       cleanup: () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
@@ -4049,7 +4559,9 @@ export class NoteView {
         window.removeEventListener("blur", onBlur);
         document.removeEventListener("keydown", onKey, true);
         if (drag.frame) cancelAnimationFrame(drag.frame);
+        if (drag.moveRaf) cancelAnimationFrame(drag.moveRaf);
         drag.frame = 0;
+        drag.moveRaf = 0;
         row.classList.remove("dragging");
         list.classList.remove("drag-active");
       },
@@ -4057,6 +4569,7 @@ export class NoteView {
     this.#cardDrag = drag;
     row.classList.add("dragging");
     list.classList.add("drag-active");
+    this.#refreshDragCache(drag);
 
     const onKey = (ev: KeyboardEvent): void => {
       if (ev.key !== "Escape") return;
@@ -4068,10 +4581,27 @@ export class NoteView {
       if (ev.pointerId !== drag.pointerId) return;
       drag.lastY = ev.clientY;
       this.#updateDragEdge();
-      this.#placeDraggedCard();
+      // 合到下一帧算一次落点：120Hz 鼠标一帧发 2 个事件也只量/换位最多一次
+      if (!drag.moveRaf) {
+        drag.moveRaf = requestAnimationFrame(() => {
+          drag.moveRaf = 0;
+          if (this.#cardDrag !== drag) return;
+          if (!drag.row.isConnected) {
+            this.#abortDrag();
+            return;
+          }
+          this.#placeDraggedCard();
+        });
+      }
     };
     const onUp = (ev: PointerEvent): void => {
       if (ev.pointerId !== drag.pointerId) return;
+      // 松手前若还有没跑的合帧 rAF，先按最后的 lastY 同步结算落点，防快速甩手落在上一帧的位置
+      if (drag.moveRaf) {
+        cancelAnimationFrame(drag.moveRaf);
+        drag.moveRaf = 0;
+        this.#placeDraggedCard();
+      }
       finish(true);
     };
     // 系统把手势抢走（来电、通知）等价于松手前被打断：当作取消
@@ -4120,11 +4650,24 @@ export class NoteView {
     this.#cardDrag = null;
   }
 
+  /** 批量重读一次各行的中点与滚动区边界（只在拖动开始、或 DOM 真换位之后调用） */
+  #refreshDragCache(drag: CardDrag): void {
+    const box = this.#content.getBoundingClientRect();
+    drag.contentBox = { top: box.top, bottom: box.bottom };
+    const rows = this.#cardRows(drag.list).filter((r) => r !== drag.row);
+    drag.rowRefs = rows;
+    drag.mids = rows.map((r) => {
+      const b = r.getBoundingClientRect();
+      return b.top + b.height / 2;
+    });
+  }
+
   /** 指针贴近内容区上下边缘时每帧滚动列表：长列表要能把卡拖到屏幕外去的位置 */
   #updateDragEdge(): void {
     const drag = this.#cardDrag;
     if (!drag) return;
-    const box = this.#content.getBoundingClientRect();
+    const box = drag.contentBox;
+    if (!box) return;
     const zone = 48;
     drag.edge =
       drag.lastY < box.top + zone
@@ -4146,35 +4689,791 @@ export class NoteView {
       }
       const before = this.#content.scrollTop;
       this.#content.scrollTop += d.edge;
+      const delta = this.#content.scrollTop - before;
       // 已经滚到顶 / 底：停掉这一轮。指针再挪一下会重新起帧；
       // 万一 up 彻底丢了，也不会留下一个永远空转的逐帧循环
-      if (this.#content.scrollTop === before) {
+      if (delta === 0) {
         d.frame = 0;
         return;
       }
-      // 滚完各卡的屏幕位置都变了，落点要重算
+      // 纯滚动没有重排：缓存中点整体上移 delta 像素即可，不用重读 N 个 rect
+      for (let i = 0; i < d.mids.length; i++) d.mids[i]! -= delta;
       this.#placeDraggedCard();
       d.frame = requestAnimationFrame(step);
     };
     drag.frame = requestAnimationFrame(step);
   }
 
-  /** 按指针 Y 找落点：跨过半张卡就换位，DOM 顺序就是最终顺序 */
+  /** 按缓存的指针落点换位：只在真正跨过半张卡换 DOM 顺序后重读一次中点，其余时刻零 getBoundingClientRect */
   #placeDraggedCard(): void {
     const drag = this.#cardDrag;
-    if (!drag) return;
-    const rows = this.#cardRows(drag.list).filter((r) => r !== drag.row);
-    let target = rows.length;
-    for (let i = 0; i < rows.length; i++) {
-      const box = rows[i]!.getBoundingClientRect();
-      if (drag.lastY < box.top + box.height / 2) {
-        target = i;
-        break;
+    if (!drag || !drag.row.isConnected || drag.row.parentElement !== drag.list) return;
+    const target = dropPosFromMids(drag.mids, drag.lastY);
+    // 「抽出来之后」的第 target 位 == 自己现在占的位，就不用动 DOM
+    const cardsNow = this.#cardRows(drag.list);
+    if (target === cardsNow.indexOf(drag.row)) return;
+    // 兜底：如果中途 DOM 被外部插删过导致缓存行数对不上，先重刷一次缓存再算，防插错元素
+    if (drag.mids.length !== cardsNow.length - 1) {
+      this.#refreshDragCache(drag);
+      return;
+    }
+    const ref = target < drag.rowRefs.length ? drag.rowRefs[target]! : null;
+    drag.list.insertBefore(drag.row, ref);
+    this.#refreshDragCache(drag);
+  }
+
+  #renderLibraryListNow(): void {
+    const book = this.#notebook();
+    if (!book) return;
+    this.#renderList(book);
+    this.#growEditingCards();
+    this.#syncKeywordGeometry();
+  }
+
+  async #confirmRemoveCard(card: Card): Promise<void> {
+    const preview = plainPreview(card.question || card.answer).slice(0, 24);
+    const ok = await confirmDialog({
+      title: "删除卡片",
+      message: preview ? `删除「${preview}」这张卡？` : "删除这张卡？",
+      okText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
+    this.#dropPending(card.id);
+    this.#cb.onRemoveCard?.(card.id, this.#owningSid());
+  }
+
+  #openCardEditor(cardId: string): void {
+    this.#editingCards.add(cardId);
+    this.#renderLibraryListNow();
+    const row = this.#libList?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${cardId}"]`);
+    const first = row?.querySelector<HTMLElement>("textarea.mm-kw-input, .mm-layer-label-input, textarea.mm-layer-grow, input.mm-field-input");
+    first?.focus();
+  }
+
+  /** 桌面卡库默认阅读卡：层级排版直接看全内容；只常驻星标、编辑与轻量上下/删除，双击也能进编辑 */
+  #renderLibraryReader(card: Card, index: number, total: number, visibleIds?: string[]): HTMLElement {
+    const type = cardType(card);
+    const row = document.createElement("article");
+    row.className = "mm-note-card mm-lib-reader";
+    row.dataset.cardId = card.id;
+    row.dataset.rowMode = "reader";
+
+    const head = document.createElement("div");
+    head.className = "mm-note-card-head";
+
+    const grip = document.createElement("button");
+    grip.type = "button";
+    grip.className = "mm-card-icon-btn mm-card-grip";
+    grip.textContent = "⠿";
+    grip.title = "按住拖动，调整这张卡的顺序";
+    grip.setAttribute("aria-label", "拖动排序");
+    grip.addEventListener("pointerdown", (e) => this.#startCardDrag(e, card.id, row));
+
+    const num = document.createElement("span");
+    num.className = "mm-note-card-num";
+    num.textContent = String(index + 1);
+
+    const badge = document.createElement("span");
+    badge.className = "mm-type-badge " + type;
+    badge.textContent = type === "cloze" ? "挖空卡" : "问答卡";
+    head.append(grip, num, badge);
+
+    const layers = type === "basic" && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
+    if (layers) {
+      const tag = document.createElement("span");
+      tag.className = "mm-layer-tag";
+      tag.textContent = `${layers.points.length} 点分层`;
+      head.append(tag);
+    }
+
+    const spacer = document.createElement("span");
+    spacer.className = "mm-spacer";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "mm-btn mm-btn-sm mm-lib-edit-btn";
+    editBtn.dataset.role = "lib-edit";
+    editBtn.textContent = "编辑";
+    editBtn.title = "改这张卡（双击卡片空白处也可以）";
+    editBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.#openCardEditor(card.id);
+    });
+
+    const initialPos = visibleIds ? visibleIds.indexOf(card.id) : index;
+    const initialLen = visibleIds ? visibleIds.length : total;
+    const makeMove = (dir: -1 | 1): HTMLButtonElement => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mm-card-icon-btn updown";
+      b.textContent = dir < 0 ? "↑" : "↓";
+      b.title = dir < 0 ? "上移" : "下移";
+      b.setAttribute("aria-label", b.title);
+      b.disabled = dir < 0 ? initialPos <= 0 : initialPos < 0 || initialPos >= initialLen - 1;
+      b.addEventListener("click", () => {
+        const nb = this.#visibleNeighbors(card.id);
+        const neighbor = dir < 0 ? nb.prev : nb.next;
+        if (neighbor) {
+          const target = this.#realIndexOf(neighbor);
+          if (target >= 0) this.#cb.onReorderCard?.(card.id, target, this.#owningSid());
+        } else {
+          this.#cb.onMoveCard?.(card.id, dir, this.#owningSid());
+        }
+      });
+      return b;
+    };
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "mm-card-icon-btn danger";
+    delBtn.textContent = "✕";
+    delBtn.title = "删除这张卡";
+    delBtn.setAttribute("aria-label", "删除这张卡");
+    delBtn.addEventListener("click", () => void this.#confirmRemoveCard(card));
+
+    head.append(spacer, editBtn, this.#starButton(card), makeMove(-1), makeMove(1), delBtn);
+
+    const body = document.createElement("div");
+    body.className = "mm-lib-reader-body";
+    if (card.question.trim()) {
+      const q = document.createElement("div");
+      q.className = type === "basic" ? "mm-lib-reader-q" : "mm-lib-reader-context";
+      if (type === "basic") this.#appendMarks(q, card, "question", { maskKw: false, maskHide: false, holes: false, keyPrefix: "rq" });
+      else q.textContent = card.question;
+      body.append(q);
+    }
+
+    if (type === "basic") {
+      if (layers) {
+        this.#appendLayeredView(body, card, layers, false, false);
+      } else {
+        const a = document.createElement("div");
+        a.className = "mm-lib-reader-a";
+        // 阅读卡把【】和〖〗的外壳收掉，正文原样显示，不把答案藏成洞
+        appendKeywordText(a, stripHiddenMarks(card.answer));
+        body.append(a);
+      }
+    } else {
+      const text = document.createElement("div");
+      text.className = "mm-lib-reader-a mm-lib-cloze-text";
+      this.#appendCloze(text, card, { revealAll: true, interactive: false });
+      body.append(text);
+    }
+
+    row.append(head, body);
+    row.addEventListener("dblclick", (e) => {
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim()) return;
+      const target = e.target as HTMLElement;
+      if (target.closest("button, select, input, textarea")) return;
+      this.#openCardEditor(card.id);
+    });
+    return row;
+  }
+
+  /** 分层结构视图（阅读卡全展开、背诵骨架/全展共用一套版式类名） */
+  #appendLayeredView(container: HTMLElement, card: Card, layers: LayeredAnswer, study: boolean, skeleton: boolean): void {
+    const maskKw = study ? Boolean(this.#study?.kwHidden) : false;
+    const maskHide = study ? Boolean(this.#study?.hideMasked) : false;
+    const appendBlockText = (parent: HTMLElement, text: string, holes: boolean, keyPrefix: string): void => {
+      this.#appendMarks(parent, { ...card, answer: text }, "answer", { maskKw, maskHide, holes, keyPrefix });
+    };
+
+    if (layers.summary.trim()) {
+      const box = document.createElement("div");
+      box.className = "mm-layer-summary";
+      const cap = document.createElement("span");
+      cap.className = "mm-layer-cap";
+      cap.textContent = "一句话总纲";
+      const body = document.createElement("span");
+      body.className = "mm-layer-body";
+      appendBlockText(body, layers.summary, study && !card.parenOpen, "sum");
+      box.append(cap, body);
+      container.append(box);
+    }
+
+    const list = document.createElement("div");
+    list.className = "mm-layer-points";
+    layers.points.forEach((point, i) => {
+      const item = document.createElement("div");
+      item.className = "mm-layer-point";
+      item.dataset.pointIdx = String(i);
+      const head = document.createElement("div");
+      head.className = "mm-layer-point-head";
+      const no = document.createElement("span");
+      no.className = "mm-layer-point-no";
+      no.textContent = String(i + 1);
+      const main = document.createElement("div");
+      main.className = "mm-layer-point-main";
+      if (point.label.trim()) {
+        const label = document.createElement("strong");
+        label.className = "mm-layer-point-label";
+        label.textContent = point.label;
+        main.append(label);
+      }
+      const core = document.createElement("span");
+      core.className = "mm-layer-point-core";
+      appendBlockText(core, point.core, study && !card.parenOpen, `p${i}core`);
+      main.append(core);
+      head.append(no, main);
+      item.append(head);
+
+      if (point.detail.trim()) {
+        const detailBox = document.createElement("div");
+        detailBox.className = "mm-layer-point-detail";
+        appendBlockText(detailBox, point.detail, study && !card.parenOpen, `p${i}detail`);
+        if (skeleton) {
+          detailBox.style.display = "none";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "mm-btn mm-btn-sm mm-layer-detail-toggle";
+          btn.dataset.role = "layer-detail-toggle";
+          btn.textContent = "展开本点";
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const willShow = detailBox.style.display === "none";
+            detailBox.style.display = willShow ? "block" : "none";
+            btn.textContent = willShow ? "收起本点" : "展开本点";
+          });
+          item.append(btn);
+        }
+        item.append(detailBox);
+      }
+      list.append(item);
+    });
+    container.append(list);
+
+    if (layers.extra.trim()) {
+      const wrap = document.createElement("div");
+      wrap.className = "mm-layer-extra-wrap";
+      const box = document.createElement("div");
+      box.className = "mm-layer-extra";
+      const cap = document.createElement("span");
+      cap.className = "mm-layer-cap";
+      cap.textContent = "补充";
+      const body = document.createElement("span");
+      body.className = "mm-layer-body";
+      appendBlockText(body, layers.extra, study && !card.parenOpen, "extra");
+      box.append(cap, body);
+      if (skeleton) {
+        box.style.display = "none";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mm-btn mm-btn-sm mm-layer-extra-toggle";
+        btn.dataset.role = "layer-extra-toggle";
+        btn.textContent = "查看补充（不计必踩点）";
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const willShow = box.style.display === "none";
+          box.style.display = willShow ? "block" : "none";
+          btn.textContent = willShow ? "收起补充" : "查看补充（不计必踩点）";
+        });
+        wrap.append(btn);
+      }
+      wrap.append(box);
+      container.append(wrap);
+    }
+  }
+
+  #buildLayeredAnswerEditor(card: Card, row: HTMLElement, fields: HTMLElement): void {
+    row.dataset.answerMode = "layered";
+    const initial = parseLayeredAnswer(card.answer) ?? suggestLayeredDraft(card.answer).draft;
+    let working: LayeredAnswer = {
+      summary: initial.summary,
+      points: initial.points.map((p) => ({ ...p })),
+      extra: initial.extra,
+    };
+
+    // 题干继续用带【得分词】高亮的输入框
+    const qArea = this.#keywordArea(card, "question", 2, "输入一个核心考点问题（题型用右上角下拉选，不用手打【填空】）", () => {});
+    fields.append(this.#fieldLabel("正面 · 题干"), qArea.wrap);
+
+    const bar = document.createElement("div");
+    bar.className = "mm-layer-editor-bar";
+    const cap = document.createElement("span");
+    cap.className = "mm-field-label";
+    cap.textContent = "背面 · 分层要点";
+    const modeBtns = document.createElement("div");
+    modeBtns.className = "mm-layer-mode-btns";
+    const layeredOn = document.createElement("button");
+    layeredOn.type = "button";
+    layeredOn.className = "mm-btn mm-btn-sm on";
+    layeredOn.textContent = "分层框";
+    // 不用 disabled 标当前态：通用 :disabled 会把透明度压到 0.4，看着像「不可用/坏了」
+    layeredOn.setAttribute("aria-pressed", "true");
+    layeredOn.title = "当前正在使用分层框（总纲 + 得分点分区编辑）";
+    const plainBtn = document.createElement("button");
+    plainBtn.type = "button";
+    plainBtn.className = "mm-btn mm-btn-sm";
+    plainBtn.setAttribute("aria-pressed", "false");
+    plainBtn.dataset.role = "to-plain-editor";
+    plainBtn.textContent = "原文框";
+    plainBtn.title = "回到一个大文本框编辑（已写入的分层文字原样保留）";
+    // 同上：阻止 mousedown 抢焦点触发 focusout 重绘把按钮换掉
+    plainBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    plainBtn.addEventListener("click", () => {
+      this.#flushCard(card.id);
+      this.#structuredEditCards.set(card.id, false);
+      this.#renderLibraryListNow();
+    });
+    modeBtns.append(layeredOn, plainBtn);
+    bar.append(cap, modeBtns);
+    fields.append(bar);
+
+    const host = document.createElement("div");
+    host.className = "mm-layer-editor";
+    host.dataset.layerEditorHost = "1";
+
+    const summaryCap = document.createElement("div");
+    summaryCap.className = "mm-layer-field-cap";
+    summaryCap.textContent = "一句话总纲（可选，骨架层最先露出）";
+    const summaryTa = document.createElement("textarea");
+    summaryTa.className = "mm-field-input mm-grow-ta mm-layer-grow";
+    summaryTa.dataset.layerField = "summary";
+    summaryTa.rows = 1;
+    summaryTa.value = working.summary;
+    summaryTa.placeholder = "一句话定性，例如：人民是阅卷人，党的工作只能由人民评判";
+
+    const pointsHost = document.createElement("div");
+    pointsHost.className = "mm-layer-points-edit";
+
+    const addPointBtn = document.createElement("button");
+    addPointBtn.type = "button";
+    addPointBtn.className = "mm-btn mm-btn-sm mm-layer-add-point";
+    addPointBtn.dataset.role = "add-layer-point";
+    addPointBtn.textContent = "＋ 加一个得分点（核心句里按 Enter 也能加下一点）";
+
+    const extraBox = document.createElement("details");
+    extraBox.className = "mm-layer-extra-box";
+    extraBox.open = Boolean(working.extra.trim());
+    const extraSummary = document.createElement("summary");
+    const extraTa = document.createElement("textarea");
+    extraTa.className = "mm-field-input mm-grow-ta mm-layer-grow";
+    extraTa.dataset.layerField = "extra";
+    extraTa.rows = 2;
+    extraTa.value = working.extra;
+    extraTa.placeholder = "补充例子、易混提示或答题模板（完整展开时最后显示，忘了不判卡壳）";
+    const syncExtraCap = (): void => {
+      extraSummary.textContent = working.extra.trim() ? "补充 / 易混旁注（已填 · 不计必踩点）" : "补充 / 易混旁注（可选，不计必踩点）";
+    };
+    extraTa.addEventListener("input", () => {
+      working.extra = extraTa.value;
+      emit();
+      syncExtraCap();
+      this.#scheduleGrow(extraTa);
+    });
+    syncExtraCap();
+    extraBox.append(extraSummary, extraTa);
+
+    host.append(summaryCap, summaryTa, pointsHost, addPointBtn, extraBox);
+
+    const tools = document.createElement("div");
+    tools.className = "mm-cloze-tools mm-layer-tools";
+    let parenOpenNow = Boolean(card.parenOpen);
+    const holeBtn = document.createElement("button");
+    holeBtn.type = "button";
+    holeBtn.className = "mm-btn mm-btn-sm mm-self-test-btn";
+    holeBtn.textContent = "遮住考一考";
+    holeBtn.title = "把选中的词标成自测遮词（背诵时默认遮住、点一下揭晓）";
+    const parenLabel = document.createElement("label");
+    parenLabel.className = "mm-paren-open-toggle";
+    parenLabel.title = "开启后普通中文括号（）保持原文露出；开启时点「遮住考一考」会自动用自测遮词标记而不是普通括号";
+    const parenCb = document.createElement("input");
+    parenCb.type = "checkbox";
+    parenCb.checked = parenOpenNow;
+    parenCb.dataset.role = "paren-open-cb";
+    parenCb.addEventListener("change", () => {
+      parenOpenNow = parenCb.checked;
+      this.#cb.onSetParenOpen?.(card.id, parenOpenNow, this.#owningSid());
+      updateStatus();
+    });
+    parenLabel.append(parenCb, document.createTextNode("普通（）不自动遮"));
+
+    const kwBtn = document.createElement("button");
+    kwBtn.type = "button";
+    kwBtn.className = "mm-btn mm-btn-sm";
+    kwBtn.textContent = "标为得分词";
+    kwBtn.title = "选中要盯住的词标成【得分词】，翻面后高亮显示，方便核对踩分点";
+    const splitBtn = document.createElement("button");
+    splitBtn.type = "button";
+    splitBtn.className = "mm-btn mm-btn-sm mm-split-card-btn";
+    splitBtn.dataset.role = "split-card";
+    splitBtn.textContent = "拆成多卡";
+    splitBtn.title = "把一题多问拆成几张单考点小卡（先出预览，可改再确认；一步撤销）";
+    splitBtn.addEventListener("click", () => void this.#openCardSplitDialog(card.id, qArea.ta.value));
+
+    const statusEl = document.createElement("span");
+    statusEl.className = "mm-cloze-count";
+    tools.append(holeBtn, parenLabel, kwBtn, statusEl, splitBtn);
+
+    fields.append(host, tools);
+
+    let lastTa: HTMLInputElement | HTMLTextAreaElement = qArea.ta;
+    qArea.ta.addEventListener("focus", () => {
+      lastTa = qArea.ta;
+    });
+    summaryTa.addEventListener("focus", () => {
+      lastTa = summaryTa;
+    });
+    extraTa.addEventListener("focus", () => {
+      lastTa = extraTa;
+    });
+
+    const updateStatus = (): void => {
+      const text = serializeLayeredAnswer(working);
+      statusEl.textContent = layeredSummaryText(working, selfTestCountOf(text, parenOpenNow));
+    };
+    const emit = (): void => {
+      const text = serializeLayeredAnswer(working);
+      this.#queueUpdate(card.id, { answer: text });
+      updateStatus();
+    };
+
+    const syncWorkingFromControl = (el: HTMLInputElement | HTMLTextAreaElement): void => {
+      const field = el.dataset.layerField;
+      const idx = Number(el.dataset.idx ?? -1);
+      if (field === "summary") working.summary = el.value;
+      else if (field === "extra") working.extra = el.value;
+      else if (field === "label" && working.points[idx]) working.points[idx]!.label = el.value;
+      else if (field === "core" && working.points[idx]) working.points[idx]!.core = el.value;
+      else if (field === "detail" && working.points[idx]) working.points[idx]!.detail = el.value;
+    };
+
+    const renderPointsDom = (focusTarget?: { kind: "label" | "core"; idx: number }): void => {
+      const nodes = working.points.map((point, i) => {
+        const box = document.createElement("div");
+        box.className = "mm-layer-point-edit";
+        box.dataset.pointEdit = String(i);
+
+        const head = document.createElement("div");
+        head.className = "mm-layer-point-edit-head";
+        const no = document.createElement("span");
+        no.className = "mm-layer-point-no";
+        no.textContent = String(i + 1);
+        const labelInput = document.createElement("input");
+        labelInput.type = "text";
+        labelInput.className = "mm-field-input mm-layer-label-input";
+        labelInput.dataset.layerField = "label";
+        labelInput.dataset.idx = String(i);
+        labelInput.value = point.label;
+        labelInput.placeholder = "要点标签（如：根本标准）";
+        labelInput.setAttribute("aria-label", `第 ${i + 1} 点标签`);
+        labelInput.addEventListener("focus", () => {
+          lastTa = labelInput;
+        });
+        labelInput.addEventListener("input", () => {
+          syncWorkingFromControl(labelInput);
+          emit();
+        });
+
+        const spacer = document.createElement("span");
+        spacer.className = "mm-spacer";
+        const smallBtn = (txt: string, title: string, fn: () => void): HTMLButtonElement => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "mm-card-icon-btn";
+          b.textContent = txt;
+          b.title = title;
+          b.setAttribute("aria-label", title);
+          b.addEventListener("click", fn);
+          return b;
+        };
+        const upB = smallBtn("↑", `上移第 ${i + 1} 个要点`, () => {
+          if (i === 0) return;
+          this.#flushCard(card.id);
+          const arr = working.points;
+          const [p] = arr.splice(i, 1);
+          arr.splice(i - 1, 0, p!);
+          emit();
+          renderPointsDom({ kind: "label", idx: i - 1 });
+        });
+        const downB = smallBtn("↓", `下移第 ${i + 1} 个要点`, () => {
+          if (i >= working.points.length - 1) return;
+          this.#flushCard(card.id);
+          const arr = working.points;
+          const [p] = arr.splice(i, 1);
+          arr.splice(i + 1, 0, p!);
+          emit();
+          renderPointsDom({ kind: "label", idx: i + 1 });
+        });
+        const delB = smallBtn("✕", `删除第 ${i + 1} 个要点（可 Ctrl+Z 撤销）`, () => {
+          this.#flushCard(card.id);
+          working.points.splice(i, 1);
+          emit();
+          renderPointsDom();
+        });
+        head.append(no, labelInput, spacer, upB, downB, delB);
+
+        const coreTa = document.createElement("textarea");
+        coreTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-layer-core";
+        coreTa.dataset.layerField = "core";
+        coreTa.dataset.idx = String(i);
+        coreTa.rows = 1;
+        coreTa.value = point.core;
+        coreTa.placeholder = "核心得分句（骨架层露出的内容；选词点下方「遮选中为洞」）";
+        coreTa.setAttribute("aria-label", `第 ${i + 1} 点核心句`);
+        coreTa.addEventListener("focus", () => {
+          lastTa = coreTa;
+        });
+        coreTa.addEventListener("input", () => {
+          syncWorkingFromControl(coreTa);
+          emit();
+          this.#scheduleGrow(coreTa);
+        });
+        coreTa.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+          e.preventDefault();
+          working.points.splice(i + 1, 0, { label: "", core: "", detail: "" });
+          emit();
+          renderPointsDom({ kind: "label", idx: i + 1 });
+        });
+
+        const detBox = document.createElement("details");
+        detBox.className = "mm-layer-detail-box";
+        detBox.open = Boolean(point.detail.trim());
+        const detSum = document.createElement("summary");
+        detSum.textContent = point.detail.trim() ? "展开说明（已填，全展开时显示）" : "展开说明（可选，骨架层收起）";
+        const detTa = document.createElement("textarea");
+        detTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-layer-detail";
+        detTa.dataset.layerField = "detail";
+        detTa.dataset.idx = String(i);
+        detTa.rows = 2;
+        detTa.value = point.detail;
+        detTa.placeholder = "这一点的长论证、原文依据或解释写在这里（不用包 〖〗）";
+        detTa.addEventListener("focus", () => {
+          lastTa = detTa;
+        });
+        detTa.addEventListener("input", () => {
+          syncWorkingFromControl(detTa);
+          detSum.textContent = detTa.value.trim() ? "展开说明（已填，全展开时显示）" : "展开说明（可选，骨架层收起）";
+          emit();
+          this.#scheduleGrow(detTa);
+        });
+        detBox.append(detSum, detTa);
+        box.append(head, coreTa, detBox);
+        return box;
+      });
+      replaceChildren(pointsHost, ...nodes);
+      for (const ta of pointsHost.querySelectorAll<HTMLTextAreaElement>("textarea.mm-grow-ta")) this.#scheduleGrow(ta);
+
+      if (focusTarget) {
+        const sel =
+          focusTarget.kind === "label"
+            ? `input.mm-layer-label-input[data-idx="${focusTarget.idx}"]`
+            : `textarea.mm-layer-core[data-idx="${focusTarget.idx}"]`;
+        pointsHost.querySelector<HTMLElement>(sel)?.focus();
+      }
+    };
+
+    summaryTa.addEventListener("input", () => {
+      working.summary = summaryTa.value;
+      emit();
+      this.#scheduleGrow(summaryTa);
+    });
+
+    addPointBtn.addEventListener("click", () => {
+      working.points.push({ label: "", core: "", detail: "" });
+      emit();
+      renderPointsDom({ kind: "label", idx: working.points.length - 1 });
+    });
+
+    for (const btn of [holeBtn, kwBtn]) btn.addEventListener("mousedown", (e) => e.preventDefault());
+    const wrapLayerSelection = (open: string, close: string): void => {
+      const ta = lastTa.isConnected ? lastTa : summaryTa;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? start;
+      const selected = ta.value.slice(start, end);
+      const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
+      ta.setRangeText(inserted, start, end, "end");
+      ta.focus();
+      ta.setSelectionRange(selected ? start + inserted.length - 1 : start + open.length, selected ? start + inserted.length - 1 : start + open.length);
+      syncWorkingFromControl(ta);
+      emit();
+      if (ta instanceof HTMLTextAreaElement) this.#scheduleGrow(ta);
+    };
+    holeBtn.addEventListener("click", () =>
+      parenOpenNow ? wrapLayerSelection("〖", "〗") : wrapLayerSelection("（", "）"),
+    );
+    kwBtn.addEventListener("click", () => wrapLayerSelection("【", "】"));
+
+    // 外部撤销 / 导入改动时把最新 answer 同步回各分区框。
+    // ★ 220ms 自动保存回写 store 时也会触发 setSubjects → #syncFields；若内容与本地一致必须原样不动，
+    //   否则每停笔 220ms 就重建一遍要点 DOM，正在打字的输入框焦点会被抽走。
+    this.#layerSyncers.set(row, (answerText: string) => {
+      if (answerText === serializeLayeredAnswer(working)) {
+        updateStatus();
+        return;
+      }
+      const parsed = parseLayeredAnswer(answerText) ?? suggestLayeredDraft(answerText).draft;
+      working = { summary: parsed.summary, points: parsed.points.map((p) => ({ ...p })), extra: parsed.extra };
+      summaryTa.value = working.summary;
+      extraTa.value = working.extra;
+      extraBox.open = Boolean(working.extra.trim());
+      syncExtraCap();
+      renderPointsDom();
+      this.#scheduleGrow(summaryTa);
+      this.#scheduleGrow(extraTa);
+      updateStatus();
+    });
+
+    renderPointsDom();
+    this.#scheduleGrow(summaryTa);
+    updateStatus();
+  }
+
+  /** 「整理分层草稿」弹窗：展示结构化预览 + 可微调的规范文本框，确认后才写进卡 */
+  async #openLayerDraftPreview(cardId: string): Promise<void> {
+    this.#flushCard(cardId);
+    const fresh = this.#notebook()?.cards.find((c) => c.id === cardId);
+    if (!fresh) return;
+    const suggestion = suggestLayeredDraft(fresh.answer);
+    const initialText = serializeLayeredAnswer(suggestion.draft);
+    if (!initialText) {
+      await alertDialog("这张卡还是空的，先在正面或背面写点内容再整理分层。", "没内容可整理");
+      return;
+    }
+
+    const body = document.createElement("div");
+    body.className = "mm-layer-draft-preview";
+    const p = document.createElement("p");
+    p.style.lineHeight = "1.6";
+    p.style.margin = "0 0 8px";
+    p.textContent = suggestion.fromPlain
+      ? "已按原文里的编号和「一句话 / 展开 / 补充」习惯整理成三层。原文的实质句子都保留；你可以在下面框里直接改标签、挪动句子，确认后才会写入这张卡（可用 Ctrl+Z 撤销）。"
+      : "这张卡已经是规范分层文本了。你可以在下方微调后确认；打开「分层框」按钮还能按小框编辑。";
+    body.append(p);
+
+    const summaryBox = document.createElement("div");
+    summaryBox.className = "mm-layer-draft-summary";
+    const ta = document.createElement("textarea");
+    ta.className = "mm-field-input mm-prompt-textarea";
+    ta.value = initialText;
+    ta.rows = 10;
+    ta.setAttribute("aria-label", "分层整理预览文本（可直接修改）");
+
+    const refreshSummaryBox = (): void => {
+      const parsed = parseLayeredAnswer(ta.value) ?? suggestLayeredDraft(ta.value).draft;
+      summaryBox.textContent = `将保存为：${parsed.summary.trim() ? "有总纲 · " : "无总纲 · "}${layeredSummaryText(parsed, countHoles(ta.value))}`;
+    };
+    ta.addEventListener("input", refreshSummaryBox);
+    refreshSummaryBox();
+    body.append(summaryBox, ta);
+
+    const ok = await panelDialog({
+      title: "分层整理预览",
+      body,
+      okText: "采用这份分层",
+      cancelText: "取消",
+      focus: "ok",
+      panelClass: "mm-modal-dedupe",
+    });
+    if (!ok) return;
+    const parsed = parseLayeredAnswer(ta.value) ?? suggestLayeredDraft(ta.value).draft;
+    const finalText = serializeLayeredAnswer(parsed);
+    if (!finalText) return;
+    this.#cb.onUpdateCard?.(cardId, { answer: finalText }, this.#owningSid());
+    this.#structuredEditCards.set(cardId, true);
+    this.#editingCards.add(cardId);
+    this.#renderLibraryListNow();
+  }
+
+  /** 「拆成多卡」预览：每张子卡都能改题干和答案，确认后一次写库（Ctrl+Z 一步退回） */
+  async #openCardSplitDialog(cardId: string, currentQuestion?: string): Promise<void> {
+    this.#flushCard(cardId);
+    const fresh = this.#notebook()?.cards.find((c) => c.id === cardId);
+    if (!fresh) return;
+    const qText = currentQuestion !== undefined ? currentQuestion : fresh.question;
+    const many = detectMultiQuestions(qText);
+    if (many.length < 2) {
+      await alertDialog("这张卡的题干里只有一个问句（或未用「？」分开多问题），不需要拆卡。若确认要拆，先把各问句之间用问号「？」隔开。", "没有检测到多问");
+      return;
+    }
+    const withLatestQ: Card = { ...fresh, question: qText };
+    const specs: SplitChildSpec[] = suggestCardSplit(withLatestQ);
+
+    const body = document.createElement("div");
+    body.className = "mm-split-preview";
+    const intro = document.createElement("p");
+    intro.style.margin = "0 0 10px";
+    intro.style.lineHeight = "1.6";
+    intro.textContent =
+      `检测到题干里有 ${specs.length} 个问题，建议拆成单考点小卡。可在下面直接改每张的题干与对应答案；对不上的地方改好再点确认。`;
+    body.append(intro);
+
+    const listHost = document.createElement("div");
+    listHost.className = "mm-split-rows";
+    const rowRefs: Array<{ q: HTMLTextAreaElement; a: HTMLTextAreaElement }> = [];
+    specs.forEach((spec, i) => {
+      const row = document.createElement("div");
+      row.className = "mm-split-row";
+      const cap = document.createElement("div");
+      cap.className = "mm-layer-field-cap";
+      cap.textContent =
+        i === 0
+          ? `子卡 ${i + 1}（保留原卡编号与原有回炉排期；星标与章节照旧）`
+          : `子卡 ${i + 1}（新卡，继承星标、章节与遮词设置）`;
+      const qTa = document.createElement("textarea");
+      qTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-split-q";
+      qTa.rows = 2;
+      qTa.value = spec.question;
+      qTa.placeholder = `子卡 ${i + 1} 的问题`;
+      qTa.dataset.role = "split-q";
+      const aTa = document.createElement("textarea");
+      aTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-split-a";
+      aTa.rows = 4;
+      aTa.value = spec.answer;
+      aTa.placeholder = "这张子卡背哪些要点（直接粘贴或删减）";
+      aTa.dataset.role = "split-a";
+      row.append(cap, qTa, aTa);
+      listHost.append(row);
+      rowRefs.push({ q: qTa, a: aTa });
+      this.#scheduleGrow(qTa);
+      this.#scheduleGrow(aTa);
+    });
+    body.append(listHost);
+
+    const tip = document.createElement("div");
+    tip.className = "mm-layer-draft-summary";
+    tip.style.fontWeight = "400";
+    tip.style.color = "var(--dim)";
+    tip.textContent = "提示：导图上原本挂着这张卡的位置会自动把这几张子卡都挂上。拆错了按 Ctrl+Z 或点「撤销」一步退回原来的整卡。";
+    body.append(tip);
+
+    const ok = await panelDialog({
+      title: "拆成一题一卡（预览确认）",
+      body,
+      okText: `拆成 ${specs.length} 张卡`,
+      cancelText: "不拆了",
+      focus: "cancel",
+      panelClass: "mm-modal-dedupe",
+    });
+    if (!ok) return;
+
+    const children: SplitChildSpec[] = rowRefs
+      .map(({ q, a }) => ({
+        question: q.value.trim(),
+        answer: a.value,
+        type: cardType(fresh),
+      }))
+      .filter((c) => c.question || c.answer.trim());
+    if (children.length < 2) {
+      await alertDialog("至少要保留 2 张有内容的子卡才会执行拆分。", "没拆成");
+      return;
+    }
+
+    const newIds = this.#cb.onSplitCard?.(cardId, children, this.#owningSid()) ?? [];
+    this.#editingCards.delete(cardId);
+    this.#renderLibraryListNow();
+    if (newIds.length > 0) {
+      const firstRow = this.#libList?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${newIds[0]}"]`);
+      firstRow?.scrollIntoView({ block: "center", behavior: "auto" });
+      for (const id of newIds) {
+        const el = this.#libList?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${id}"]`);
+        if (!el) continue;
+        el.classList.add("flash");
+        setTimeout(() => el.classList.remove("flash"), 1200);
       }
     }
-    // 「抽出来之后」的第 target 位 == 自己现在占的位，就不用动 DOM
-    if (target === this.#cardRows(drag.list).indexOf(drag.row)) return;
-    drag.list.insertBefore(drag.row, target < rows.length ? rows[target]! : null);
   }
 
   #fieldLabel(text: string): HTMLElement {
@@ -4553,6 +5852,8 @@ export class NoteView {
       chapterId,
       reviewQ: null,
       reviewKind: null,
+      layerStage: 0,
+      backHidesAll: false,
     };
     this.#renderContent();
   }
@@ -4567,33 +5868,38 @@ export class NoteView {
     // 背诵中数据变化不重绘（setSubjects 早退），闭包里的 note 可能过期；一律以最新库为准
     note = this.#notebook() ?? note;
 
+    const byId = new Map(note.cards.map((c) => [c.id, c]));
+    let cards: Card[];
     if (s.reviewQ) {
+      // 回炉队列若含中途被删/撤销掉的卡，先从队列里剔除（连同已答前缀里的），
+      // 保证 s.index 指向的原 id 与画面这张卡一致，绝不出现「看 C 判 B」。
+      const alive = new Set(byId.keys());
+      s.reviewQ = pruneReviewQueue(s.reviewQ, alive);
+      s.ids = [...s.reviewQ.ids];
+      s.index = s.reviewQ.index;
       if (isQueueFinished(s.reviewQ)) {
         this.#renderReviewRoundDone(note);
         return;
       }
-      s.ids = [...s.reviewQ.ids];
-      s.index = s.reviewQ.index;
+      cards = s.ids.map((id) => byId.get(id) as Card);
+    } else {
+      // 每翻一页都会整屏重画，按 id 线性找会把大卡库翻成 O(m·n)
+      cards = s.ids.map((id) => byId.get(id)).filter((c): c is Card => Boolean(c));
+      const aliveIds = cards.map((c) => c.id);
+      if (aliveIds.length !== s.ids.length) {
+        const curId = s.ids[s.index];
+        const nextIndex = curId ? aliveIds.indexOf(curId) : -1;
+        s.ids = aliveIds;
+        s.index = nextIndex >= 0 ? nextIndex : Math.min(s.index, Math.max(0, cards.length - 1));
+      }
+      if (cards.length === 0) {
+        this.#study = null;
+        this.#resetReviewUndo();
+        this.#renderContent();
+        return;
+      }
+      if (s.index >= cards.length) s.index = cards.length - 1;
     }
-
-    // 每翻一页都会整屏重画，按 id 线性找会把大卡库翻成 O(m·n)
-    const byId = new Map(note.cards.map((c) => [c.id, c]));
-    // 删除的卡会让索引错位：顺手把 s.ids 同步成现存卡，保证 index/进度/翻页都按同一份列表算
-    const cards = s.ids.map((id) => byId.get(id)).filter((c): c is Card => Boolean(c));
-    const aliveIds = cards.map((c) => c.id);
-    if (!s.reviewQ && aliveIds.length !== s.ids.length) {
-      const curId = s.ids[s.index];
-      const nextIndex = curId ? aliveIds.indexOf(curId) : -1;
-      s.ids = aliveIds;
-      s.index = nextIndex >= 0 ? nextIndex : Math.min(s.index, Math.max(0, cards.length - 1));
-    }
-
-    if (cards.length === 0) {
-      this.#study = null;
-      this.#renderContent();
-      return;
-    }
-    if (!s.reviewQ && s.index >= cards.length) s.index = cards.length - 1;
 
     const card = cards[s.index] ?? cards[cards.length - 1]!;
     const subject = this.#currentSubject();
@@ -4614,7 +5920,7 @@ export class NoteView {
     title.className = "mm-study-title";
     title.textContent = subject ? subject.name : "卡库";
     if (s.reviewQ) {
-      title.textContent = `${s.reviewKind === "stuck" ? "顽固卡加练" : "今日回炉"} · ${title.textContent}`;
+      title.textContent = `${reviewKindTitle(s.reviewKind, s.reviewLabel)} · ${title.textContent}`;
     }
     if (s.chapterId) {
       const chapterName = chaptersOf(note).find((ch) => ch.id === s.chapterId)?.name;
@@ -4660,16 +5966,55 @@ export class NoteView {
 
     const progress = document.createElement("div");
     progress.className = "mm-study-progress";
+    let gapWrap: HTMLElement | null = null;
+    const retryGap = s.reviewRetryGap ?? -1;
     if (s.reviewQ) {
       progress.textContent = `剩余 ${Math.max(0, s.reviewQ.ids.length - s.reviewQ.index)} 张`;
-      progress.title = "剩余数含本轮末尾要重考的卡；想起来了才减，卡壳了会回队尾";
+      progress.title = `剩余数含本轮要重考的卡；想起来了才减，卡壳了会${retryGapText(retryGap)}`;
+
+      const label = document.createElement("label");
+      label.className = "mm-review-gap";
+      label.title = "卡壳后在这轮什么时候重考（自动记忆，不影响跨天排期阶梯）";
+      const cap = document.createElement("span");
+      cap.textContent = "卡壳重考";
+      const sel = document.createElement("select");
+      sel.className = "mm-review-gap-sel";
+      sel.dataset.role = "review-retry-gap";
+      sel.setAttribute("aria-label", "卡壳重考间隔");
+      for (const [val, text] of [
+        [-1, "回队尾"],
+        [0, "下一张"],
+        [1, "隔 1 张"],
+        [2, "隔 2 张"],
+        [3, "隔 3 张"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = String(val);
+        opt.textContent = text;
+        sel.append(opt);
+      }
+      sel.value = String(retryGap);
+      sel.addEventListener("change", () => {
+        const v = Number(sel.value);
+        const nextGap = Number.isFinite(v) ? v : -1;
+        s.reviewRetryGap = nextGap;
+        this.#cb.onSetReviewRetryGap?.(nextGap);
+        progress.title = `剩余数含本轮要重考的卡；想起来了才减，卡壳了会${retryGapText(nextGap)}`;
+        const hintEl = wrap.querySelector<HTMLElement>('[data-role="study-hint"]');
+        if (hintEl) hintEl.textContent = `空格翻面 · 1 想起 · 2 卡壳（${retryGapText(nextGap)}） · Z 撤销判断`;
+        const stuckBtnEl = wrap.querySelector<HTMLButtonElement>('[data-role="review-stuck"]');
+        if (stuckBtnEl) stuckBtnEl.title = `没想起来或漏要点：明天再来，并在本轮${retryGapText(nextGap)}`;
+      });
+      label.append(cap, sel);
+      gapWrap = label;
     } else {
       progress.textContent = `${s.index + 1} / ${cards.length}`;
     }
     filters.style.display = s.reviewQ ? "none" : "";
 
     filters.append(shuffleBtn, starOnlyBtn, doubleStarBtn, restartBtn);
-    bar.append(exitBtn, title, filters, progress);
+    if (gapWrap) bar.append(exitBtn, title, filters, gapWrap, progress);
+    else bar.append(exitBtn, title, filters, progress);
 
     // 舞台
     const stage = document.createElement("div");
@@ -4726,15 +6071,18 @@ export class NoteView {
     const eyeBtn = document.createElement("button");
     eyeBtn.className = "mm-btn mm-btn-sm";
     eyeBtn.dataset.role = "eye";
+    const selfTestCount = card.parenOpen ? countHides(card.answer) : holes;
     eyeBtn.textContent =
       type === "cloze"
         ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
-        : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
+        : card.parenOpen
+          ? s.backHidesAll ? "👁 收起自测" : "👁 揭示自测"
+          : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
     eyeBtn.style.display =
-      type === "cloze" ? (holes > 0 ? "" : "none") : s.flipped && holes > 0 ? "" : "none";
+      type === "cloze" ? (holes > 0 ? "" : "none") : s.flipped && selfTestCount > 0 ? "" : "none";
     eyeBtn.addEventListener("click", () => {
       if (studyCardType(card) === "cloze") this.#toggleRevealAll();
-      else this.#toggleBackHolesAll();
+      else this.#toggleBasicEyeAll(card);
     });
 
     const flipBtn = document.createElement("button");
@@ -4757,6 +6105,7 @@ export class NoteView {
 
     const hint = document.createElement("span");
     hint.className = "mm-study-hint";
+    hint.dataset.role = "study-hint";
     if (s.reviewQ) {
       const knownBtn = document.createElement("button");
       knownBtn.type = "button";
@@ -4771,24 +6120,37 @@ export class NoteView {
       stuckBtn.className = "mm-btn mm-btn-sm mm-review-stuck";
       stuckBtn.dataset.role = "review-stuck";
       stuckBtn.textContent = "✗ 卡壳了 (2)";
-      stuckBtn.title = "没想起来或漏要点：明天再来，并自动排进本轮末尾再考一次";
+      const curGap = s.reviewRetryGap ?? -1;
+      stuckBtn.title = `没想起来或漏要点：明天再来，并在本轮${retryGapText(curGap)}`;
       stuckBtn.addEventListener("click", () => this.#answerCurrentReview("stuck"));
 
-      hint.textContent = "空格翻面 · 1 想起来了 · 2 卡壳（自动排到本轮末尾）";
-      foot.append(knownBtn, stuckBtn, flipBtn, eyeBtn, kwBtn, starBtn, hint);
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "mm-btn mm-btn-sm mm-review-undo";
+      undoBtn.dataset.role = "review-undo";
+      undoBtn.textContent = "↩ 撤销 (Z)";
+      undoBtn.title = "误点判分时回退上一题并恢复排期（Z 或 Ctrl+Z）";
+      undoBtn.disabled = this.#reviewUndo.length === 0;
+      undoBtn.addEventListener("click", () => this.undoReviewJudgment());
+
+      hint.textContent = `空格翻面 · 1 想起 · 2 卡壳（${curGap < 0 ? "自动回队尾" : retryGapText(curGap)}） · Z 撤销判断`;
+      foot.append(knownBtn, stuckBtn, undoBtn, flipBtn, eyeBtn, kwBtn, starBtn, hint);
     } else {
       hint.textContent =
         type === "cloze"
           ? "点 ▢ 逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
-          : holes > 0
-            ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
-            : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
+          : card.parenOpen
+            ? "空格 / 点卡片翻面 · 自测遮词点一下单揭 · ← → 换卡"
+            : holes > 0
+              ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
+              : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
       foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
     }
 
     wrap.append(bar, stage, foot);
     replaceChildren(this.#content, wrap);
     this.#content.scrollTop = 0;
+    this.#syncStudyControls();
   }
 
   #renderStudyCard(card: Card): HTMLElement {
@@ -4917,10 +6279,29 @@ export class NoteView {
   /** 背面只服务问答卡 —— 挖空卡是单面的 */
   #fillBackBody(body: HTMLElement, card: Card): void {
     const s = this.#study;
+    const layeredBack = cardType(card) === "basic" && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
     replaceChildren(body);
 
     const badge = document.createElement("span");
     badge.className = "mm-type-badge basic";
+    if (layeredBack && s && s.layerStage > 0) {
+      badge.textContent = s.layerStage === 1 ? "骨架层 · 得分点" : "问答卡 · 完整答案";
+      body.append(badge);
+      if (card.question.trim()) {
+        const context = document.createElement("div");
+        context.className = "mm-study-context";
+        this.#appendMarks(context, card, "question", {
+          maskKw: false,
+          maskHide: Boolean(s.hideMasked),
+          holes: false,
+          keyPrefix: "ctx",
+        });
+        body.append(context);
+      }
+      this.#appendLayeredView(body, card, layeredBack, true, s.layerStage === 1);
+      return;
+    }
+
     badge.textContent = cardType(card) === "cloze" ? "问答卡 · 答案（本卡未标挖空）" : "问答卡 · 答案";
     body.append(badge);
 
@@ -4944,7 +6325,8 @@ export class NoteView {
       this.#appendMarks(answer, card, "answer", {
         maskKw: Boolean(s?.kwHidden),
         maskHide: Boolean(s?.hideMasked),
-        holes: true,
+        holes: !card.parenOpen,
+        keyPrefix: "legacyBack",
       });
     }
     body.append(answer);
@@ -4977,7 +6359,7 @@ export class NoteView {
     parent: HTMLElement,
     card: Card,
     field: "question" | "answer",
-    opts: { maskKw: boolean; maskHide: boolean; holes: boolean },
+    opts: { maskKw: boolean; maskHide: boolean; holes: boolean; keyPrefix?: string },
   ): void {
     // 点开/收起之后重建的是「当前渲染的这面」：正面（问答卡问题）or 背面
     const refresh =
@@ -4986,7 +6368,9 @@ export class NoteView {
         : () => this.#refreshBackBody();
     // 序号的「已揭示」键必须带上字段（问题/答案）：cardMarkup 的序号是每段文本各自从 0 数的，
     // 不带字段时问题第 1 个标记和答案第 1 个标记共用一个键，点开一个会连带揭晓另一个
-    const prefix = `${card.id}:${field === "question" ? "q" : "a"}`;
+    const prefix = opts.keyPrefix
+      ? `${card.id}:${opts.keyPrefix}`
+      : `${card.id}:${field === "question" ? "q" : "a"}`;
     appendMarkText(parent, card[field], {
       shown: (i) => !opts.maskKw || Boolean(this.#study?.kwRevealed.has(`${prefix}:${i}`)),
       interactive: opts.maskKw,
@@ -4998,7 +6382,8 @@ export class NoteView {
         else st.kwRevealed.add(key);
         refresh();
       },
-      hideShown: (i) => !opts.maskHide || Boolean(this.#study?.hideRevealed.has(`${prefix}:h${i}`)),
+      hideShown: (i) =>
+        !opts.maskHide || Boolean(this.#study?.backHidesAll || this.#study?.hideRevealed.has(`${prefix}:h${i}`)),
       hideInteractive: opts.maskHide,
       onToggleHide: (i) => {
         const st = this.#study;
@@ -5009,7 +6394,7 @@ export class NoteView {
         refresh();
       },
       plain: (p, t, offset) =>
-        this.#appendPlain(p, t, opts.holes, card, field, offset ?? 0),
+        this.#appendPlain(p, t, opts.holes, card, field, offset ?? 0, opts.keyPrefix),
     });
   }
 
@@ -5024,7 +6409,9 @@ export class NoteView {
     card: Card,
     field: "question" | "answer",
     offset: number,
+    keyTag?: string,
   ): void {
+    const tag = keyTag ?? field;
     if (!maskHoles) {
       parent.append(document.createTextNode(text));
       return;
@@ -5036,7 +6423,7 @@ export class NoteView {
     }
     const keyOf = (i: number): string => {
       const h = holes[i];
-      return `${card.id}:${field}@${offset + (h ? h.start : i)}`;
+      return `${card.id}:${tag}@${offset + (h ? h.start : i)}`;
     };
     appendClozeText(parent, text, {
       revealed: (i) => {
@@ -5090,13 +6477,17 @@ export class NoteView {
     s.hideMasked = true;
     s.kwRevealed.clear();
     s.hideRevealed.clear();
+    s.layerStage = 0;
+    s.backHidesAll = false;
   }
 
-  /** 当前正在背的那张卡 */
+  /** 当前正在背的那张卡：回炉模式严格按队列游标取 id，与 #renderStudy 的显示口径一致 */
   #studyCard(): Card | null {
     const s = this.#study;
     if (!s) return null;
-    return this.#notebook()?.cards.find((c) => c.id === s.ids[s.index]) ?? null;
+    const id = s.reviewQ ? currentReviewCardId(s.reviewQ) : s.ids[s.index];
+    if (!id) return null;
+    return this.#notebook()?.cards.find((c) => c.id === id) ?? null;
   }
 
   /** 挖空卡用这个代替翻面：一次揭示所有洞 / 全部收回 */
@@ -5131,7 +6522,43 @@ export class NoteView {
       ".mm-study-card .mm-flip-back .mm-flip-body",
     );
     if (!body) return;
+    // 骨架态下单点展开过的细节 / 补充：重渲背面（例如点开一个洞）时保留它们的展开状态与滚动位置
+    const scrollHosts = [
+      body,
+      body.closest<HTMLElement>(".mm-flip-back"),
+      body.closest<HTMLElement>(".mm-study-card"),
+    ].filter((el): el is HTMLElement => Boolean(el));
+    const tops = scrollHosts.map((el) => el.scrollTop);
+    const openDetails = new Set<number>();
+    let extraOpen = false;
+    for (const item of body.querySelectorAll<HTMLElement>(".mm-layer-point[data-point-idx]")) {
+      const detail = item.querySelector<HTMLElement>(".mm-layer-point-detail");
+      if (detail && detail.style.display !== "none" && item.querySelector(".mm-layer-detail-toggle")) {
+        openDetails.add(Number(item.dataset.pointIdx));
+      }
+    }
+    const extraDetail = body.querySelector<HTMLElement>(".mm-layer-extra");
+    if (extraDetail && extraDetail.style.display !== "none" && body.querySelector(".mm-layer-extra-toggle")) extraOpen = true;
+
     this.#fillBackBody(body, card);
+    for (const idx of openDetails) {
+      const item = body.querySelector<HTMLElement>(`.mm-layer-point[data-point-idx="${idx}"]`);
+      const detail = item?.querySelector<HTMLElement>(".mm-layer-point-detail");
+      const btn = item?.querySelector<HTMLElement>(".mm-layer-detail-toggle");
+      if (detail && btn) {
+        detail.style.display = "block";
+        btn.textContent = "收起本点";
+      }
+    }
+    if (extraOpen) {
+      const box = body.querySelector<HTMLElement>(".mm-layer-extra");
+      const btn = body.querySelector<HTMLElement>(".mm-layer-extra-toggle");
+      if (box && btn) {
+        box.style.display = "block";
+        btn.textContent = "收起补充";
+      }
+    }
+    for (let i = 0; i < scrollHosts.length; i++) scrollHosts[i]!.scrollTop = tops[i]!;
   }
 
   /** 只重建正面（挖空卡唯一的那一面）的文本区 */
@@ -5143,6 +6570,20 @@ export class NoteView {
     );
     if (!body) return;
     this.#fillFrontBody(body, card, studyCardType(card));
+  }
+
+  /** 问答卡背面一键揭示自测内容：parenOpen 卡揭〖自测遮词〗，普通卡揭（）洞 */
+  #toggleBasicEyeAll(card: Card): void {
+    if (card.parenOpen) {
+      const s = this.#study;
+      if (!s) return;
+      s.backHidesAll = !s.backHidesAll;
+      s.hideRevealed.clear();
+      this.#refreshBackBody();
+      this.#syncStudyControls();
+      return;
+    }
+    this.#toggleBackHolesAll();
   }
 
   /** 问答卡背面（）洞一键全揭 / 全收 */
@@ -5165,16 +6606,31 @@ export class NoteView {
     const eyeBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="eye"]');
     if (eyeBtn) {
       const holes = card ? countHoles(card.answer) : 0;
-      eyeBtn.style.display = isCloze ? (holes > 0 ? "" : "none") : s.flipped && holes > 0 ? "" : "none";
+      const selfTestCount = card && card.parenOpen ? countHides(card.answer) : holes;
+      eyeBtn.style.display = isCloze ? (holes > 0 ? "" : "none") : s.flipped && selfTestCount > 0 ? "" : "none";
       eyeBtn.textContent = isCloze
         ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
-        : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
+        : card && card.parenOpen
+          ? s.backHidesAll ? "👁 收起自测" : "👁 揭示自测"
+          : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
     }
 
+    const isLayeredBasic = Boolean(card && studyCardType(card) === "basic" && isLayeredAnswerText(card.answer));
     const flipBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="flip"]');
     if (flipBtn) {
       flipBtn.style.display = isCloze ? "none" : "";
-      flipBtn.textContent = s.flipped ? "翻回正面" : "翻面";
+      flipBtn.textContent =
+        isLayeredBasic && s.layerStage === 1 ? "展开细节" : s.flipped ? "翻回正面" : "翻面";
+    }
+    const hint = this.#content.querySelector<HTMLElement>('[data-role="study-hint"]');
+    if (hint && isLayeredBasic) {
+      hint.textContent = s.reviewQ
+        ? "空格：骨架→全展 · 1 想起 · 2 卡壳 · Z 撤销"
+        : s.layerStage === 0
+          ? "空格看骨架得分点 · 点卡片也可"
+          : s.layerStage === 1
+            ? "空格展开全部 · 点「展开本点」单揭 · 点 ▢ 看洞"
+            : "已全展开 · 空格翻回正面 · ← → 换卡 · Esc 退出";
     }
 
     const kwBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="kw"]');
@@ -5235,6 +6691,8 @@ export class NoteView {
       chapterId,
       reviewQ: null,
       reviewKind: null,
+      layerStage: 0,
+      backHidesAll: false,
     };
     this.#renderStudy(note);
   }
@@ -5242,6 +6700,28 @@ export class NoteView {
   #toggleFlip(): void {
     const s = this.#study;
     if (!s) return;
+    const card = this.#studyCard();
+    if (card && studyCardType(card) === "basic" && isLayeredAnswerText(card.answer)) {
+      if (s.layerStage === 0) {
+        this.#resetReveal();
+        s.layerStage = 1;
+        s.flipped = true;
+        this.#refreshBackBody();
+        this.#syncStudyControls();
+        return;
+      }
+      if (s.layerStage === 1) {
+        s.layerStage = 2;
+        s.flipped = true;
+        this.#refreshBackBody();
+        this.#syncStudyControls();
+        return;
+      }
+      s.flipped = false;
+      this.#resetReveal();
+      this.#syncStudyControls();
+      return;
+    }
     s.flipped = !s.flipped;
     if (!s.flipped) {
       this.#resetReveal();
@@ -5265,7 +6745,13 @@ export class NoteView {
 
   #exitStudy(): void {
     this.#study = null;
+    this.#resetReviewUndo();
     this.#renderContent();
+  }
+
+  /** 是否正处于回炉队列模式（回炉中 Ctrl+Z 不允许去改背后的内容库） */
+  isReviewing(): boolean {
+    return Boolean(this.#study?.reviewQ);
   }
 
   /** 返回键用：正在背诵就退回卡库页（手机上底部操作条此时是隐藏的，没别的出口） */
@@ -5342,8 +6828,19 @@ export class NoteView {
       this.#exitStudy();
       return;
     }
-    // 回炉模式：禁掉左右键跳题（进度必须靠判断得来，不能刷）；1 = 想起来了，2 = 卡壳了
+    // 回炉模式：禁掉左右键跳题（进度必须靠判断得来，不能刷）；1 = 想起来了，2 = 卡壳了，Z / Ctrl+Z 撤销判分
     if (s.reviewQ) {
+      const keyLower = e.key.toLowerCase();
+      if (
+        (e.ctrlKey || e.metaKey) && keyLower === "z" && !e.shiftKey ||
+        !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLower === "z"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.undoReviewJudgment();
+        return;
+      }
+      if (isQueueFinished(s.reviewQ)) return;
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
         return;

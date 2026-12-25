@@ -15,10 +15,19 @@ describe("一行一卡", () => {
     expect(blocks[1]!.text).toBe("1935.1 | 遵义会议 | 独立自主");
   });
 
-  it("splitColumns 支持全角竖线与制表符，并去掉 Markdown 表格前导空列", () => {
+  it("splitColumns 支持全角竖线与制表符，去边框竖线但保留中间空列", () => {
     expect(splitColumns("| 正面 | 背面 |")).toEqual(["正面", "背面"]);
     expect(splitColumns("问题｜答案")).toEqual(["问题", "答案"]);
     expect(splitColumns("问题\t答案")).toEqual(["问题", "答案"]);
+    expect(splitColumns("| | 背面答案 |")).toEqual(["", "背面答案"]);
+    expect(splitColumns("问题 || 补充答案")).toEqual(["问题", "", "补充答案"]);
+  });
+
+  it("Markdown 表格的表头、分隔行和空白列行不会被导成卡片", () => {
+    const blocks = parseLineBlocks("| 会议 | 意义 |\n| :--- | --- |\n| 遵义会议 | 独立自主 |\n| | |");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.question).toBe("遵义会议");
+    expect(blocks[0]!.answer).toBe("独立自主");
   });
 
   it("单列行：question 为空、answer 是整行", () => {
@@ -53,10 +62,20 @@ describe("一行一卡", () => {
     expect(cloze.answer).toBe("走（农村包围城市）道路");
   });
 
-  it("lineBlockToCard：单列非挖空 → 整行当题干、背面留空", () => {
-    const c = lineBlockToCard(parseLineBlocks("实践是检验真理的唯一标准")[0]!);
-    expect(c.type).toBeUndefined();
-    expect(c.question).toBe("实践是检验真理的唯一标准");
-    expect(c.answer).toBe("");
+  it("lineBlockToCard：单列陈述句生成请默写正面 + 原文背面；单列问句作题干", () => {
+    const statement = lineBlockToCard(parseLineBlocks("实践是检验真理的唯一标准")[0]!);
+    expect(statement.type).toBeUndefined();
+    expect(statement.question).toBe("请默写：实践是检验真理的唯一标准");
+    expect(statement.answer).toBe("实践是检验真理的唯一标准");
+
+    const question = lineBlockToCard(parseLineBlocks("为什么实践是检验真理的唯一标准？")[0]!);
+    expect(question.question).toBe("为什么实践是检验真理的唯一标准？");
+    expect(question.answer).toBe("");
+  });
+
+  it("lineBlockToCard：正面留空的两列行也生成可背的正面，翻面不会看到空答案", () => {
+    const c = lineBlockToCard(parseLineBlocks("| | 社会主义本质内容是解放和发展生产力 |")[0]!);
+    expect(c.answer).toBe("社会主义本质内容是解放和发展生产力");
+    expect(c.question.length > 0).toBe(true);
   });
 });

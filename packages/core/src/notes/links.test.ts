@@ -2,6 +2,7 @@ import {
   cardIdsOf,
   cardUsage,
   cardsOfNode,
+  collectBranchCardIds,
   dropCardRefs,
   linkCard,
   setNodeCards,
@@ -131,5 +132,41 @@ describe("cardsOfNode", () => {
     n.cards = [b.id];
 
     expect(cardsOfNode(subject, n).map((c) => c.question)).toEqual(["新卡"]);
+  });
+});
+
+describe("collectBranchCardIds 分支挂卡收集", () => {
+  it("选分支只收该节点及父子后代、跳过无关节点与悬空卡并去重；无有效 rootId 收全图", () => {
+    const map = {
+      nodes: [
+        node("root", "根", ["c1"]),
+        node("a", "甲", ["c2", "c3", "dead"]),
+        node("b", "乙", ["c3", "c4"]),
+        node("other", "旁支", ["c5"]),
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "b" },
+      ],
+    } as never;
+    const alive = new Set(["c1", "c2", "c3", "c4", "c5"]);
+    // 选 a：收 a 和它的后代 b，不收 root 与 other；c3 去重；dead 已不在卡库跳过
+    expect(collectBranchCardIds(map, "a", alive)).toEqual(["c2", "c3", "c4"]);
+    // 只收单节点不带后代
+    expect(collectBranchCardIds(map, "a", alive, false)).toEqual(["c2", "c3"]);
+    // 整图（rootId 为 null 或指向不存在的节点）：按 map.nodes 顺序收齐
+    expect(collectBranchCardIds(map, null, alive)).toEqual(["c1", "c2", "c3", "c4", "c5"]);
+    expect(collectBranchCardIds(map, "ghost", alive)).toEqual(["c1", "c2", "c3", "c4", "c5"]);
+  });
+
+  it("父子连成环时也能正常结束不死循环", () => {
+    const map = {
+      nodes: [node("x", "X", ["c1"]), node("y", "Y", ["c2"])],
+      links: [
+        { from: "x", to: "y" },
+        { from: "y", to: "x" },
+      ],
+    } as never;
+    expect(collectBranchCardIds(map, "x", new Set(["c1", "c2"]))).toEqual(["c1", "c2"]);
   });
 });

@@ -5,6 +5,7 @@ import {
   type DB,
 } from "./db.ts";
 import {
+  collectExportReview,
   countContent,
   countsLine,
   exportFileName,
@@ -18,6 +19,7 @@ import {
   type PreImportSnapshot,
 } from "./export.ts";
 import { collectExportCollapsed, collectLegacyCollapsed, normalizeDB } from "./normalize.ts";
+import { emptyReviewBook } from "../notes/reviewSchedule.ts";
 
 const NO_FOLDS: Record<string, boolean> = {};
 
@@ -136,6 +138,22 @@ describe("serializeExport 折叠快照", () => {
   it("快照不污染内容库：normalizeDB 只认三个键", () => {
     const text = serializeExport(sampleDB(), { n1: true });
     expect(normalizeDB(JSON.parse(text))).toEqual(sampleDB());
+  });
+
+  it("回炉排期随备份往返；不带 review 的老备份或坏 review 字段返回 undefined 不误清本机排期", () => {
+    const review = emptyReviewBook();
+    review.items.b1 = { level: 2, due: "2026-12-30", lastDay: "2026-12-23", stuck: 1 };
+    const parsed = JSON.parse(serializeExport(sampleDB(), { n1: true }, review));
+    expect(collectExportReview(parsed)).toEqual(review);
+    expect(normalizeDB(parsed)).toEqual(sampleDB()); // 内容库不受 review 字段影响
+
+    expect(collectExportReview(JSON.parse(serializeExport(sampleDB(), NO_FOLDS)))).toBeUndefined();
+    expect(collectExportReview({ ...parsed, review: "broken" })).toBeUndefined();
+    // 留底也带上 review，读回无损
+    const snap = makePreImportSnapshot(sampleDB(), { n1: true }, 123, review);
+    const roundSnap = parsePreImportSnapshot(JSON.parse(JSON.stringify(snap)));
+    expect(roundSnap?.review).toEqual(review);
+    expect(parsePreImportSnapshot({ at: 1, db: sampleDB(), collapsed: {} })?.review).toBeUndefined();
   });
 
   it("collectExportCollapsed 不吃脏形状", () => {

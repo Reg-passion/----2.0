@@ -82,19 +82,29 @@ export function isCardType(v: unknown): v is CardType {
  * 一张卡在两次按键之间根本没变，重算纯属白烧。缓存键取原文，所以卡被就地改过也会自动失效；
  * 卡对象换了新引用（store 的写时复制）就自然丢掉旧缓存，不用手动清。
  */
-const haystackCache = new WeakMap<
-  Card,
-  { q: string; a: string; hay: string; qPlain: string; aPlain: string }
->();
+/**
+ * 缓存按「正反面原文」而不是 Card 对象身份做键：
+ * store 每次写库都会深拷贝整库、换一批新的 Card 对象；若只按对象缓存，220ms 打字防抖一落库，
+ * 全库几千张卡的检索缓存就集体失效，下一次搜索又得把每张卡重跑一遍正则。
+ * 设上限防止无限增长（键带 q 的长度前缀，不会因为原文里含分隔符而撞键）。
+ */
+const SEARCH_CACHE_MAX = 2500;
+const haystackCache = new Map<string, { hay: string; qPlain: string; aPlain: string }>();
 
-export function cardHaystack(card: Card): string {
-  const hit = haystackCache.get(card);
-  if (hit && hit.q === card.question && hit.a === card.answer) return hit.hay;
+function searchEntryOf(card: Card): { hay: string; qPlain: string; aPlain: string } {
+  const key = `${card.question.length}\n${card.question}\n${card.answer}`;
+  const hit = haystackCache.get(key);
+  if (hit) return hit;
   const qPlain = plainForSearch(card.question);
   const aPlain = plainForSearch(card.answer);
-  const hay = `${qPlain}\n${aPlain}`;
-  haystackCache.set(card, { q: card.question, a: card.answer, hay, qPlain, aPlain });
-  return hay;
+  const entry = { qPlain, aPlain, hay: `${qPlain}\n${aPlain}` };
+  if (haystackCache.size >= SEARCH_CACHE_MAX) haystackCache.clear();
+  haystackCache.set(key, entry);
+  return entry;
+}
+
+export function cardHaystack(card: Card): string {
+  return searchEntryOf(card).hay;
 }
 
 /**
@@ -104,9 +114,7 @@ export function cardHaystack(card: Card): string {
  * 共用同一份缓存：问题没变就不重算一遍正则。
  */
 export function cardQuestionPlain(card: Card): string {
-  const hit = haystackCache.get(card);
-  if (hit && hit.q === card.question) return hit.qPlain;
-  return plainForSearch(card.question);
+  return searchEntryOf(card).qPlain;
 }
 
 /**
@@ -115,9 +123,7 @@ export function cardQuestionPlain(card: Card): string {
  * 选卡弹层要标出「标题没中、答案里提到」的卡命中在哪，跟 cardHaystack 共用同一份缓存。
  */
 export function cardAnswerPlain(card: Card): string {
-  const hit = haystackCache.get(card);
-  if (hit && hit.a === card.answer) return hit.aPlain;
-  return plainForSearch(card.answer);
+  return searchEntryOf(card).aPlain;
 }
 
 /**
@@ -185,6 +191,7 @@ export function removeCard(note: Note, cardId: string): boolean {
 export function updateCardQuestion(note: Note, cardId: string, question: string): boolean {
   const card = note.cards.find((c) => c.id === cardId);
   if (!card) return false;
+  if (card.question === question) return true;
   card.question = question;
   note.updatedAt = Date.now();
   return true;
@@ -194,6 +201,7 @@ export function updateCardQuestion(note: Note, cardId: string, question: string)
 export function updateCardAnswer(note: Note, cardId: string, answer: string): boolean {
   const card = note.cards.find((c) => c.id === cardId);
   if (!card) return false;
+  if (card.answer === answer) return true;
   card.answer = answer;
   note.updatedAt = Date.now();
   return true;
@@ -203,6 +211,7 @@ export function updateCardAnswer(note: Note, cardId: string, answer: string): bo
 export function setCardType(note: Note, cardId: string, type: CardType): boolean {
   const card = note.cards.find((c) => c.id === cardId);
   if (!card) return false;
+  if (cardType(card) === type) return true;
   if (type === "cloze") card.type = "cloze";
   else delete card.type;
   note.updatedAt = Date.now();
@@ -376,6 +385,7 @@ function cardForTransfer(card: Card): Card {
   const out: Card = { id: card.id, question: card.question, answer: card.answer };
   if (card.type) out.type = card.type;
   if (card.star) out.star = card.star;
+  if (card.parenOpen) out.parenOpen = 1;
   return out;
 }
 

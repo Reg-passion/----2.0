@@ -2,19 +2,32 @@ import {
   REVIEW_STEPS_DAYS,
   addDaysToDayStr,
   applyReviewResult,
+  countCardsDueByDay,
   emptyReviewBook,
   enrollCards,
   formatDay,
   isDueToday,
   isValidDayStr,
+  mergeReviewBooks,
   normalizeReviewBook,
+  normalizeReviewPrefs,
+  selectNewCardIdsToEnroll,
+  restoreReviewEntry,
   selectDueCardIds,
+  summarizeReviewScope,
   selectStuckCardIds,
   todayDayStr,
   unenrolledCardIds,
 } from "./reviewSchedule.ts";
 import { createCard } from "./notes.ts";
-import { createReviewQueue, isQueueFinished, reviewQueueProgress, stepReviewQueue } from "./studySession.ts";
+import {
+  createReviewQueue,
+  currentReviewCardId,
+  isQueueFinished,
+  pruneReviewQueue,
+  reviewQueueProgress,
+  stepReviewQueue,
+} from "./studySession.ts";
 
 describe("日期工具：本地日历日串与跨月跨年", () => {
   it("formatDay 用本地年月日，不受 UTC 影响", () => {
@@ -110,6 +123,12 @@ describe("入池幂等与队列选择排序", () => {
     // 早于所有到期日（最早是 12-20，取 12-19）→ 到期为空
     expect(selectDueCardIds(book, [c1, c2, c3], "2026-12-19")).toEqual([]);
     expect(unenrolledCardIds(book, [c1, c2, { ...createCard(), id: "c4" }])).toEqual(["c4"]);
+    const c4 = { ...createCard(), id: "c4" };
+    expect(summarizeReviewScope(book, [c1, c2, c3, c4], "2026-12-25")).toEqual({
+      due: selectDueCardIds(book, [c1, c2, c3, c4], "2026-12-25").length,
+      stuck: selectStuckCardIds(book, [c1, c2, c3, c4]).length,
+      unenrolled: unenrolledCardIds(book, [c1, c2, c3, c4]).length,
+    });
   });
 
   it("normalizeReviewBook 容错坏结构、非法日期并夹取 level 范围", () => {
@@ -155,5 +174,119 @@ describe("studySession 回炉队列推进状态机", () => {
     expect(isQueueFinished(q)).toBe(true);
     expect(q.knownCount).toBe(2);
     expect(q.stuckCount).toBe(0);
+  });
+
+  it("pruneReviewQueue 剔除中途被删的卡：当前卡、当前位置与统计保持一致", () => {
+    let q = createReviewQueue(["a", "b", "c", "d"]);
+    q = stepReviewQueue(q, "a", "known"); // index 1，当前 b
+    // 删掉排在已答位置之前的 a 与后面的 d：当前仍应是 b，且 currentReviewCardId 一致
+    const p1 = pruneReviewQueue(q, new Set(["b", "c"]));
+    expect(p1.index).toBe(0);
+    expect(currentReviewCardId(p1)).toBe("b");
+    expect(p1.ids).toEqual(["b", "c"]);
+
+    // 删掉当前卡 b：直接落到原下一张 c 上，绝不串到别的卡
+    const p2 = pruneReviewQueue(q, new Set(["a", "c", "d"]));
+    expect(currentReviewCardId(p2)).toBe("c");
+    expect(p2.index).toBe(1);
+
+    // 不删任何东西返回原对象引用（不制造无意义渲染）
+    expect(pruneReviewQueue(q, new Set(["a", "b", "c", "d"]))).toBe(q);
+  });
+
+  it("restoreReviewEntry 支持撤销：恢复旧排期、未入池的删掉新增项、不改动原簿", () => {
+    let book = emptyReviewBook();
+    book = applyReviewResult(book, "newCard", "known", "2026-12-25");
+    expect(book.items.newCard).toBeDefined();
+    const undone = restoreReviewEntry(book, "newCard", undefined);
+    expect(undone.items.newCard).toBeUndefined();
+    expect(Object.keys(undone.items)).toHaveLength(0);
+    expect(book.items.newCard).toBeDefined(); // 原簿不动
+
+    const prev = { level: 2, due: "2026-12-30", lastDay: "2026-12-23", stuck: 1 };
+    book = applyReviewResult(book, "old", "stuck", "2026-12-25");
+    const back = restoreReviewEntry(book, "old", prev);
+    expect(back.items.old).toEqual(prev);
+    expect(back.items.old).not.toBe(prev); // 克隆一份，外部改不到簿里
+
+    // __proto__ 这类原型键不进 items，不污染原型
+    const polluted = normalizeReviewBook(JSON.parse('{"items":{"__proto__":{"level":1,"due":"2026-12-25"}}}'));
+    expect(Object.prototype.hasOwnProperty.call(polluted.items, "__proto__")).toBe(false);
+  });
+
+  it("mergeReviewBooks 可交换、幂等：due 取早、lastDay 取晚、卡壳回退项优先且不丢卡壳计数", () => {
+    const a = normalizeReviewBook({
+      items: {
+        onlyA: { level: 3, due: "2026-12-28", lastDay: "2026-12-13", stuck: 0 },
+        both: { level: 4, due: "2027-01-05", lastDay: "2026-12-06", stuck: 0 },
+      },
+    });
+    const b = normalizeReviewBook({
+      items: {
+        onlyB: { level: 0, due: "2026-12-24", lastDay: "2026-12-23", stuck: 1 },
+        both: { level: -1, due: "2026-12-25", lastDay: "2026-12-24", stuck: 2 },
+      },
+    });
+    const ab = mergeReviewBooks(a, b);
+    expect(ab).toEqual(mergeReviewBooks(b, a));
+    expect(mergeReviewBooks(ab, ab)).toEqual(ab);
+    expect(ab.items.both).toEqual({ level: -1, due: "2026-12-25", lastDay: "2026-12-24", stuck: 2 });
+    expect(Object.keys(ab.items).sort()).toEqual(["both", "onlyA", "onlyB"]);
+    expect(a.items.both!.due).toBe("2027-01-05"); // 原簿不被修改
+  });
+
+  it("retryGap 可选重考间隔：默认回队尾不变；隔 N 张插入位置正确、每张最多重考 1 次、不改原队列", () => {
+    const base = createReviewQueue(["a", "b", "c", "d", "e"]);
+    // 默认 / -1：回队尾
+    const endQ = stepReviewQueue(base, "a", "stuck", -1);
+    expect(endQ.ids).toEqual(["a", "b", "c", "d", "e", "a"]);
+    expect(base.ids).toEqual(["a", "b", "c", "d", "e"]); // 原对象不被修改
+
+    // 隔 2 张：a 卡壳 → 下一个出 b，再 c、d，第 4 个才重考 a（中间隔着 b/c/d 3 张? 核对位置）
+    // insertAt = index(0) + 1 + gap(2) = 3 → [a,b,c,a,d,e]，下标 1=b、2=c、3=a：中间隔 b、c 两张！
+    let gap2 = stepReviewQueue(base, "a", "stuck", 2);
+    expect(gap2.ids).toEqual(["a", "b", "c", "a", "d", "e"]);
+    expect(currentReviewCardId(gap2)).toBe("b");
+    gap2 = stepReviewQueue(gap2, "b", "known", 2);
+    expect(currentReviewCardId(gap2)).toBe("c");
+    gap2 = stepReviewQueue(gap2, "c", "known", 2);
+    expect(currentReviewCardId(gap2)).toBe("a");
+    // 重考时又卡壳不再二次追加
+    const again = stepReviewQueue(gap2, "a", "stuck", 2);
+    expect(again.ids).toEqual(["a", "b", "c", "a", "d", "e"]);
+
+    // 隔 0 张 = 紧接着下一张就重考
+    const gap0 = stepReviewQueue(base, "a", "stuck", 0);
+    expect(gap0.ids).toEqual(["a", "a", "b", "c", "d", "e"]);
+    expect(currentReviewCardId(gap0)).toBe("a");
+
+    // 剩余卡不够隔 N 张时自然落在队尾；非法 NaN 回落队尾
+    const shortQ = stepReviewQueue(createReviewQueue(["x", "y"]), "x", "stuck", 5);
+    expect(shortQ.ids).toEqual(["x", "y", "x"]);
+    const nanQ = stepReviewQueue(createReviewQueue(["x", "y"]), "x", "stuck", Number.NaN);
+    expect(nanQ.ids).toEqual(["x", "y", "x"]);
+  });
+
+  it("normalizeReviewPrefs 容错坏值并夹取整数范围", () => {
+    expect(normalizeReviewPrefs(undefined)).toEqual({ retryGap: -1 });
+    expect(normalizeReviewPrefs({ retryGap: "3" })).toEqual({ retryGap: -1 });
+    expect(normalizeReviewPrefs({ retryGap: 2.8 })).toEqual({ retryGap: 2 });
+    expect(normalizeReviewPrefs({ retryGap: -99 })).toEqual({ retryGap: -1 });
+    expect(normalizeReviewPrefs({ retryGap: 99 })).toEqual({ retryGap: 10 });
+    expect(normalizeReviewPrefs(null)).toEqual({ retryGap: -1 });
+  });
+
+  it("selectNewCardIdsToEnroll 按星标优先限量且跳过已入池；countCardsDueByDay 算明天预计到期量", () => {
+    const cs = [
+      { ...createCard(), id: "plain" },
+      { ...createCard(), id: "s1", star: 1 as const },
+      { ...createCard(), id: "s2", star: 2 as const },
+      { ...createCard(), id: "already", star: 2 as const },
+    ];
+    const book = enrollCards(emptyReviewBook(), ["already"], "2026-12-20");
+    expect(selectNewCardIdsToEnroll(book, cs, 2)).toEqual(["s2", "s1"]);
+    expect(selectNewCardIdsToEnroll(book, cs).sort()).toEqual(["plain", "s1", "s2"]);
+    const tomorrow = addDaysToDayStr("2026-12-25", 1);
+    expect(countCardsDueByDay(book, cs, tomorrow)).toBe(1); // already 的 due 是 12-20 ≤ 明天
   });
 });

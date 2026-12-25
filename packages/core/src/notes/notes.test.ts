@@ -5,6 +5,7 @@ import {
   cardAnswerSnippet,
   cardFromText,
   cardHaystack,
+  cardQuestionPlain,
   cardType,
   cardsInChapter,
   chaptersOf,
@@ -83,6 +84,25 @@ describe("卡片操作", () => {
     expect(updateCardQuestion(note, c.id, "新问题")).toBe(true);
     expect(note.cards[0]!.question).toBe("新问题");
     expect(note.cards[0]!.answer).toBe("答案");
+  });
+
+  it("同值重复提交 / 重复设同类型不改 updatedAt（防抖 flush 不制造假写库）", () => {
+    const note = createNote("t");
+    const c = addCard(note, "问题", "答案", "cloze");
+    const stamp = note.updatedAt = 12345;
+    updateCardQuestion(note, c.id, "问题");
+    updateCardAnswer(note, c.id, "答案");
+    setCardType(note, c.id, "cloze");
+    expect(note.updatedAt).toBe(stamp);
+    expect(updateCardAnswer(note, c.id, "新答案")).toBe(true);
+    expect(note.updatedAt > stamp).toBe(true);
+  });
+
+  it("检索缓存跨对象克隆（同字符串新对象）仍然命中且结果一致", () => {
+    const c1 = createCard("【新发展理念】是什么？", "创新、协调、（绿色）发展");
+    const c2 = { ...c1 };
+    expect(cardHaystack(c1)).toBe(cardHaystack(c2));
+    expect(cardQuestionPlain(c1)).toBe("新发展理念是什么？");
   });
 
   it("updateCardAnswer 改背面", () => {

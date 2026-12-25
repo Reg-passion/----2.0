@@ -125,9 +125,18 @@ export function findHoles(text: string): Hole[] {
   return holes;
 }
 
+/** countHoles 按原文缓存：查重/统计/工具栏同步会在卡库克隆后反复问同一段文字 */
+const HOLE_COUNT_CACHE_MAX = 4000;
+const holeCountCache = new Map<string, number>();
+
 /** 这段文本里有几个挖空？ */
 export function countHoles(text: string): number {
-  return findHoles(text).length;
+  const hit = holeCountCache.get(text);
+  if (hit !== undefined) return hit;
+  const n = findHoles(text).length;
+  if (holeCountCache.size >= HOLE_COUNT_CACHE_MAX) holeCountCache.clear();
+  holeCountCache.set(text, n);
+  return n;
 }
 
 /**

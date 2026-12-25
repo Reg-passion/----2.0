@@ -19,8 +19,10 @@ export type Selector<T, S> = (state: T) => S;
 /**
  * 克隆模式
  *
- * - deep（默认）：structuredClone 整份。内容库 DB 必须用它 —— 里面嵌着
- *   学科 → 章 → 图 → 节点/连线 四层对象图，只有整份克隆才能保证「改草稿不会碰到旧 state」。
+ * - deep（默认）：deepClone 整份。内容库 DB 默认用它 —— 里面嵌着
+ *   学科 → 章 → 图 → 节点/连线 多层对象图，整份克隆才能保证「改草稿不会碰到旧 state」。
+ *   调用方能严格保证 recipe 只改某棵子树时，可给 update 传自定义 cloner 只克隆那一支、
+ *   其余只读分支共享旧 state 引用（如 main.ts 按 subjectId 局部克隆卡本编辑）。
  * - shallow：只复制第一层。适合 ViewState 这种「全是原始值 + 两个一层字典」的状态，
  *   代价是要按一份规矩来用：recipe 里不能原地改 draft 里的嵌套对象（见 Store.update）。
  */
@@ -48,8 +50,18 @@ export interface Store<T> {
    * shallow 模式下 draft 与旧 state 共享嵌套对象，想改它们必须换成一个新对象
    * （`v.collapsed = { ...v.collapsed, [id]: true }`），不能 `delete v.collapsed[id]`。
    * 会变异的部分自己写个 `clone` 告诉我们怎么复制。
+   *
+   * 可选第二参 `cloner`：本次 update 专用的克隆函数（默认按 clone 模式深克隆/浅拷贝）。
+   * 契约：recipe 会改到的路径必须全部复制隔离，不能改到旧 state（含撤销栈里保存的旧 state 引用）；
+   * 不改的只读分支允许与旧 state 共享引用，省掉整库克隆。调用方须对 recipe 改动范围有严格约束。
    */
-  update(recipe: (draft: T) => void | boolean): void;
+  update(recipe: (draft: T) => void | boolean, cloner?: (state: T) => T): void;
+  /**
+   * 不克隆、直接换掉整个 state 引用并通知（尊重 batch）。
+   * 专供「撤销/重做恢复历史快照」这类马上要整份换掉的场景：省掉先深克隆现状再整个覆盖的白克隆。
+   * 调用方传入后不得再原地修改 next（后续 store.update 仍会先克隆 state 再改，历史快照安全）。
+   */
+  set(next: T): void;
 }
 
 export interface StoreOptions<T> {
@@ -132,6 +144,22 @@ export function createStore<T extends object>(initial: T, options: StoreOptions<
     };
   }) as unknown as Store<T>["subscribe"];
 
+  function commit(next: T): void {
+    state = next;
+    if (batchDepth > 0) {
+      for (const sub of listeners) pending.add(sub);
+      return;
+    }
+    for (const sub of listeners) {
+      try {
+        sub.changed(state);
+      } catch (e) {
+        // 一个订阅者抛错不能影响其它订阅者
+        console.error("[store] 订阅者抛错：", e);
+      }
+    }
+  }
+
   const api: Store<T> = {
     get: () => state,
     subscribe,
@@ -146,6 +174,10 @@ export function createStore<T extends object>(initial: T, options: StoreOptions<
       }
     },
 
+    set(next) {
+      commit(next);
+    },
+
     replace(patch) {
       // ★ patch 里的嵌套对象要按当前克隆模式再克隆一次：
       //   直接 Object.assign 等于让 patch 的对象**原样**进 state，
@@ -157,22 +189,14 @@ export function createStore<T extends object>(initial: T, options: StoreOptions<
       });
     },
 
-    update(recipe) {
-      const draft = shallow ? shallowCopy(state, cloneNested) : deepClone(state);
+    update(recipe, cloner) {
+      const draft = cloner
+        ? cloner(state)
+        : shallow
+          ? shallowCopy(state, cloneNested)
+          : deepClone(state);
       if (recipe(draft) === false) return;
-      state = draft;
-      if (batchDepth > 0) {
-        for (const sub of listeners) pending.add(sub);
-        return;
-      }
-      for (const sub of listeners) {
-        try {
-          sub.changed(state);
-        } catch (e) {
-          // 一个订阅者抛错不能影响其它订阅者
-          console.error("[store] 订阅者抛错：", e);
-        }
-      }
+      commit(draft);
     },
   } satisfies Store<T>;
   return api;

@@ -1,6 +1,6 @@
 import type { MapDoc, Node } from "../model/db.ts";
 import { buildAdjacency } from "./adjacency.ts";
-import { countRevealable, hiddenByCollapse, revealCounts } from "./collapse.ts";
+import { countRevealable, hiddenByCollapse, revealCounts, summarizeCollapse } from "./collapse.ts";
 import { findAllDescendants } from "./descendants.ts";
 import { filterByLevel, levelsOf, rootIdOf, UNREACHABLE_LEVEL } from "./levels.ts";
 
@@ -422,5 +422,25 @@ describe("revealCounts", () => {
     expect(counts.get("b")).toBe(countRevealable(map, "b"));
     const other = mk(["root", "b", "a"]);
     expect([...revealCounts(other)].sort()).toEqual([...counts].sort());
+  });
+});
+
+describe("summarizeCollapse 一趟共用折叠树与邻接表", () => {
+  it("与分别调用 hiddenByCollapse / revealCounts 结果完全一致；传预建 adj 也一致；无折叠时为空", () => {
+    const map = simpleTree();
+    // 嵌套折叠：a 收起且子折叠 a1 也收起（或让 b 单独收起）+ 视图态覆盖
+    const viewCollapsed = { a: true, b: true };
+    const one = summarizeCollapse(map, viewCollapsed);
+    expect([...one.hidden].sort()).toEqual([...hiddenByCollapse(map, viewCollapsed)].sort());
+    expect([...one.revealCounts.entries()].sort()).toEqual([...revealCounts(map, viewCollapsed)].sort());
+
+    const adj = buildAdjacency(map);
+    const two = summarizeCollapse(map, viewCollapsed, adj);
+    expect([...two.hidden].sort()).toEqual([...one.hidden].sort());
+    expect([...two.revealCounts.entries()].sort()).toEqual([...one.revealCounts.entries()].sort());
+
+    const none = summarizeCollapse(map);
+    expect(none.hidden.size).toBe(0);
+    expect(none.revealCounts.size).toBe(0);
   });
 });

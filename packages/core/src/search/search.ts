@@ -56,15 +56,33 @@ export interface SearchOutcome {
   cardTotal: number;
 }
 
+const NODE_HAY_CACHE_MAX = 5000;
+const nodeHayCache = new Map<string, { main: string; extra: string }>();
+
+function packCacheKey(parts: readonly string[]): string {
+  let out = "";
+  for (const p of parts) out += `${p.length}:${p}`;
+  return out;
+}
+
 function plainNodeHay(node: { text: string; sides?: string[]; tags?: string[] }): {
   main: string;
   extra: string;
 } {
+  const sidesRaw = node.sides ?? [];
+  const tagsRaw = node.tags ?? [];
+  // 按原文缓存：导图节点在 store 每次写库后也会换对象引用，按对象缓存同样会每键失效
+  const key = packCacheKey([node.text, ...sidesRaw, "\u0000tags", ...tagsRaw]);
+  const hit = nodeHayCache.get(key);
+  if (hit) return hit;
   const main = toPlainText(node.text).replace(/[【】]/g, "").toLowerCase();
   // 答案区里的【关键词】括号只是标记，搜「关键词」不该被括号卡住；多块答案都进检索
-  const sides = (node.sides ?? []).map((s) => s.replace(/[【】]/g, "")).join(" ");
-  const extra = `${sides} ${(node.tags ?? []).join(" ")}`.toLowerCase();
-  return { main, extra };
+  const sides = sidesRaw.map((s) => s.replace(/[【】]/g, "")).join(" ");
+  const extra = `${sides} ${tagsRaw.join(" ")}`.toLowerCase();
+  const entry = { main, extra };
+  if (nodeHayCache.size >= NODE_HAY_CACHE_MAX) nodeHayCache.clear();
+  nodeHayCache.set(key, entry);
+  return entry;
 }
 
 export function searchAll(db: DB, raw: string, limitPerGroup = 20): SearchOutcome {

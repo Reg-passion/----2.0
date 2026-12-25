@@ -1,6 +1,7 @@
 import type { Card, Chapter, MapDoc, Note, Subject } from "../model/db.ts";
 import {
   applyDuplicateMerge,
+  countDuplicateGroups,
   duplicateKeyOf,
   findDuplicateGroups,
   normalizeForDedupe,
@@ -192,5 +193,21 @@ describe("回炉排期合并迁移", () => {
     const merged2 = mergeReviewEntriesOnDedupe(b2, "k", ["r2"]);
     expect(merged2.items.r2).toBe(undefined);
     expect(merged2.items.k).toEqual({ level: 0, due: "2026-12-27", lastDay: "2026-12-26", stuck: 3 });
+  });
+});
+
+describe("countDuplicateGroups 轻量计数", () => {
+  it("计数与完整 findDuplicateGroups 一致，不需要导图节点", () => {
+    const note = {
+      cards: [
+        card("1", "问题", "答案"),
+        card("2", "问（题）", "答 案"),
+        card("3", "别的问题", "另一个答案"),
+        card("4", "只有一个", ""),
+      ],
+    } as unknown as Note;
+    const subject = { id: "s", name: "政治", notes: { n: note }, chapters: {}, order: [] } as unknown as Subject;
+    expect(countDuplicateGroups(note)).toBe(findDuplicateGroups(note, subject).length);
+    expect(countDuplicateGroups(note)).toBe(1);
   });
 });
