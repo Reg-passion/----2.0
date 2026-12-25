@@ -41,6 +41,13 @@ import {
   toBasicPatch,
   type CardRepairOp,
 } from "../../../core/src/notes/repair.ts";
+import {
+  createReviewQueue,
+  isQueueFinished,
+  reviewQueueProgress,
+  stepReviewQueue,
+  type ReviewQueueState,
+} from "../../../core/src/notes/studySession.ts";
 import { countHides, countMarks, findHides, stripHiddenMarks } from "../../../core/src/cloze/keywords.ts";
 import {
   alertDialog,
@@ -126,6 +133,14 @@ export interface NoteViewCallbacks {
   onSortCardsByStar?: (subjectId: string) => void;
   /** 批量修卡（空挖空卡转问答、清星标等）：main 在一次 mutateDB 里落库，只占一步撤销；返回实际改动张数 */
   onRepairCards?: (ops: CardRepairOp[], subjectId: string) => number;
+  /** 回炉排期概览：今日到期 due、顽固池 stuck、未入池 unenrolled（不做掌握度评分） */
+  onReviewSummary?: (
+    subjectId: string,
+    chapterId: string | null,
+  ) => { due: number; stuck: number; unenrolled: number };
+  onGetReviewIds?: (subjectId: string, chapterId: string | null, mode: "due" | "stuck") => string[];
+  onRecordReview?: (cardId: string, result: "known" | "stuck", subjectId: string) => void;
+  onEnrollReview?: (subjectId: string, chapterId: string | null, when: "today" | "tomorrow") => number;
   onMoveCard?: (cardId: string, direction: -1 | 1, subjectId: string) => void;
   /** 拖拽排序落点：toIndex 是「抽出来之后」的目标下标 */
   onReorderCard?: (cardId: string, toIndex: number, subjectId: string) => void;
@@ -218,6 +233,9 @@ interface StudySession {
   shuffle: boolean;
   /** 背哪一章；null = 整库（开始背诵那一刻定下，中途不变） */
   chapterId: string | null;
+  /** 回炉队列状态机（null = 普通自由背诵，不排期、不显示想起来了/卡壳了按钮） */
+  reviewQ: ReviewQueueState | null;
+  reviewKind: "due" | "stuck" | null;
 }
 
 /** 星标档位：0 无星、1 星标、2 双星标（比星标更重要，排最顶上） */
@@ -617,7 +635,12 @@ export class NoteView {
       // 只有「卡库真的画在屏上」才算：造卡台在手机上也会在后台重画卡库，
       // 那时候整屏给的是造卡台，不能把底栏收掉
       this.#setModeClass("feeding", e.matches && !this.#home && this.#libList !== null);
-      if (e.matches) return;
+      if (e.matches) {
+        // 桌面切到手机：桌面平时不建翻页 DOM，进断点时按需补上
+        const book = this.#notebook();
+        if (book) this.#renderFeed(this.#shownEntries(book));
+        return;
+      }
       for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
         this.#kwAreas.get(ta)?.sync();
       }
@@ -1908,13 +1931,35 @@ export class NoteView {
       if (target) void this.#pickStudyScope(target);
     });
 
+    const summary = this.#reviewSummaryForScope(this.#libChapter);
+    const dueBtn = document.createElement("button");
+    dueBtn.className = "mm-btn mm-review-due-btn";
+    dueBtn.dataset.role = "review-due";
+    dueBtn.textContent = summary.due > 0 ? `今日回炉 (${summary.due})` : "今日回炉";
+    dueBtn.title =
+      summary.due > 0
+        ? `今天到期的回炉卡 ${summary.due} 张（固定阶梯 1天→3天→7天→15天，不打分）`
+        : summary.unenrolled > 0
+          ? "当前范围还没有到期卡；点这里可把未入池的卡加入计划开始第 1 轮"
+          : "今天到期的卡已处理完；已入池的卡会在下次排期日出现";
+    dueBtn.disabled = !book || (summary.due === 0 && summary.unenrolled === 0);
+    dueBtn.addEventListener("click", () => void this.#startDueReviewFlow());
+
+    const stuckPoolBtn = document.createElement("button");
+    stuckPoolBtn.className = "mm-btn mm-review-stuck-btn";
+    stuckPoolBtn.dataset.role = "review-stuck-pool";
+    stuckPoolBtn.textContent = `顽固卡 (${summary.stuck})`;
+    stuckPoolBtn.title = `回炉时卡过壳、还没消化完的卡（当前 ${summary.stuck} 张），可主动加练；点「想起来了」会逐步走出顽固池`;
+    stuckPoolBtn.disabled = !book || summary.stuck === 0;
+    stuckPoolBtn.addEventListener("click", () => this.#startStuckReviewFlow());
+
     const newChapterBtn = document.createElement("button");
     newChapterBtn.className = "mm-btn";
     newChapterBtn.textContent = "＋ 新建章节";
     newChapterBtn.title = "新建一个章节";
     newChapterBtn.addEventListener("click", () => void this.#createChapterFlow());
 
-    actions.append(importBtn, newChapterBtn, studyBtn);
+    actions.append(importBtn, newChapterBtn, dueBtn, stuckPoolBtn, studyBtn);
 
     // 手机翻页模式的页头工具：搜索框默认收起，勾选归章也收成一颗图标，
     // 页头只留一行，把屏高让给卡片（CSS 只在 .feeding 里显示它们）
@@ -2036,6 +2081,167 @@ export class NoteView {
     const chapterId = checked.value === "" ? null : checked.value;
     const fresh = this.#notebook() ?? book;
     void this.#startStudy(fresh, chapterId);
+  }
+
+  // ─────────────────────────── 回炉背诵（固定阶梯，无掌握度评分） ───────────────────────────
+
+  #reviewSummaryForScope(chapterId: string | null): {
+    due: number;
+    stuck: number;
+    unenrolled: number;
+  } {
+    return this.#cb.onReviewSummary?.(this.#owningSid(), chapterId) ?? { due: 0, stuck: 0, unenrolled: 0 };
+  }
+
+  /** 点「今日回炉」：有到期的直接开背；没到期但有未入池卡 → 询问是否加入计划后开背 */
+  async #startDueReviewFlow(): Promise<void> {
+    const note = this.#notebook();
+    if (!note) return;
+    this.flush();
+    const chapterId = this.#libChapter;
+    const summary = this.#reviewSummaryForScope(chapterId);
+    if (summary.due > 0) {
+      this.#startReviewQueueSession(note, "due");
+      return;
+    }
+    if (summary.unenrolled > 0) {
+      const scopeText = chapterId
+        ? `本章（${chaptersOf(note).find((ch) => ch.id === chapterId)?.name ?? ""}）`
+        : "本科全部";
+      const ok = await confirmDialog({
+        title: "开始回炉计划",
+        message:
+          `${scopeText}还有 ${summary.unenrolled} 张卡没加入回炉计划。现在把它们加入「今日回炉」开始第 1 轮？\n\n` +
+          "背的时候只需在「想起来了 / 卡壳了」里二选一：想起来了按 1天→3天→7天→15天 排下次日期；卡壳了当轮末尾重考一次、明天再来。",
+        okText: "加入并开背",
+        cancelText: "再看看",
+      });
+      if (!ok) return;
+      this.#cb.onEnrollReview?.(this.#owningSid(), chapterId, "today");
+      this.#startReviewQueueSession(note, "due");
+      return;
+    }
+    await alertDialog(
+      "今天到期的回炉卡都处理完了！已入池的卡会在下次到期日自动出现。想再巩固可点「顽固卡」或用「▶ 背诵」自由练。",
+      "今日任务已清",
+    );
+  }
+
+  #startStuckReviewFlow(): void {
+    const note = this.#notebook();
+    if (!note) return;
+    this.flush();
+    this.#startReviewQueueSession(note, "stuck");
+  }
+
+  #startReviewQueueSession(note: Note, mode: "due" | "stuck"): void {
+    const ids = this.#cb.onGetReviewIds?.(this.#owningSid(), this.#libChapter, mode) ?? [];
+    if (ids.length === 0) {
+      void alertDialog("这个范围暂时没有符合条件的卡。", "没得背");
+      return;
+    }
+    const reviewQ = createReviewQueue(ids);
+    this.#study = {
+      ids: [...reviewQ.ids],
+      index: 0,
+      flipped: false,
+      revealed: new Set(),
+      allRevealed: false,
+      backHolesRevealed: new Set(),
+      backAllHoles: false,
+      kwHidden: false,
+      hideMasked: true,
+      kwRevealed: new Set(),
+      hideRevealed: new Set(),
+      starOnly: false,
+      doubleStarOnly: false,
+      shuffle: false,
+      chapterId: this.#libChapter,
+      reviewQ,
+      reviewKind: mode,
+    };
+    this.#renderContent();
+  }
+
+  /** 回炉模式判分：写排期 + 推进纯函数队列（卡壳自动进本轮末尾重考） */
+  #answerCurrentReview(result: "known" | "stuck"): void {
+    const s = this.#study;
+    if (!s || !s.reviewQ || isQueueFinished(s.reviewQ)) return;
+    const card = this.#studyCard();
+    if (!card) return;
+    this.#cb.onRecordReview?.(card.id, result, this.#owningSid());
+    const nextQ = stepReviewQueue(s.reviewQ, card.id, result);
+    s.reviewQ = nextQ;
+    s.ids = nextQ.ids;
+    s.index = nextQ.index;
+    const note = this.#notebook();
+    if (!note) {
+      this.#exitStudy();
+      return;
+    }
+    if (isQueueFinished(nextQ)) {
+      this.#renderReviewRoundDone(note);
+      return;
+    }
+    s.flipped = false;
+    this.#resetReveal();
+    this.#renderStudy(note);
+  }
+
+  #renderReviewRoundDone(note: Note): void {
+    const s = this.#study;
+    if (!s || !s.reviewQ) return;
+    const q = s.reviewQ;
+    const wrap = document.createElement("div");
+    wrap.className = "mm-study mm-review-done";
+
+    const bar = document.createElement("div");
+    bar.className = "mm-study-bar";
+    const exitBtn = document.createElement("button");
+    exitBtn.className = "mm-btn";
+    exitBtn.textContent = "‹ 返回";
+    exitBtn.addEventListener("click", () => this.#exitStudy());
+    const title = document.createElement("div");
+    title.className = "mm-study-title";
+    title.textContent = s.reviewKind === "stuck" ? "顽固卡加练" : "今日回炉";
+    bar.append(exitBtn, title);
+
+    const stage = document.createElement("div");
+    stage.className = "mm-study-stage";
+    const panel = document.createElement("div");
+    panel.className = "mm-study-done-card";
+
+    const h = document.createElement("h3");
+    h.textContent = "✓ 本轮回炉完成";
+    const statsLine = document.createElement("p");
+    statsLine.textContent = `本轮共判断 ${q.knownCount + q.stuckCount} 次：想起来了 ${q.knownCount} 次，卡壳 ${q.stuckCount} 次（队列 ${q.ids.length} 张次含重考）。`;
+    const tip = document.createElement("p");
+    tip.className = "mm-study-done-tip";
+    tip.textContent = "已排期的卡会在到期那天自动进「今日回炉」；卡过壳的卡明天还会再来。";
+    panel.append(h, statsLine, tip);
+
+    const actions = document.createElement("div");
+    actions.className = "mm-review-done-actions";
+    const backBtn = document.createElement("button");
+    backBtn.className = "mm-btn primary";
+    backBtn.textContent = "返回卡库";
+    backBtn.addEventListener("click", () => this.#exitStudy());
+    actions.append(backBtn);
+
+    const freshNote = this.#notebook() ?? note;
+    const summary = this.#reviewSummaryForScope(s.chapterId);
+    if (summary.stuck > 0) {
+      const moreStuck = document.createElement("button");
+      moreStuck.className = "mm-btn";
+      moreStuck.textContent = `接着清顽固卡 (${summary.stuck})`;
+      moreStuck.addEventListener("click", () => this.#startReviewQueueSession(freshNote, "stuck"));
+      actions.append(moreStuck);
+    }
+    panel.append(actions);
+    stage.append(panel);
+    wrap.append(bar, stage);
+    replaceChildren(this.#content, wrap);
+    this.#content.scrollTop = 0;
   }
 
   #renderEditor(subject: Subject, book: Note): void {
@@ -2729,8 +2935,9 @@ export class NoteView {
     for (const { el } of oldRows.values()) {
       if (!keep.has(el)) el.remove();
     }
-    // 手机端的「一屏一张」翻页容器跟同一份 shown 走
-    this.#renderFeed(shown);
+    // 手机端的「一屏一张」翻页容器跟同一份 shown 走；桌面用 CSS 藏翻页层，不再白建整套隐藏 DOM
+    if (isPhone()) this.#renderFeed(shown);
+    else this.#renderFeed([]);
   }
 
   // ─────────────────────── 手机卡库：一屏一张的翻页 ───────────────────────
@@ -4152,6 +4359,8 @@ export class NoteView {
       doubleStarOnly: false,
       shuffle: false,
       chapterId,
+      reviewQ: null,
+      reviewKind: null,
     };
     this.#renderContent();
   }
@@ -4166,12 +4375,21 @@ export class NoteView {
     // 背诵中数据变化不重绘（setSubjects 早退），闭包里的 note 可能过期；一律以最新库为准
     note = this.#notebook() ?? note;
 
+    if (s.reviewQ) {
+      if (isQueueFinished(s.reviewQ)) {
+        this.#renderReviewRoundDone(note);
+        return;
+      }
+      s.ids = [...s.reviewQ.ids];
+      s.index = s.reviewQ.index;
+    }
+
     // 每翻一页都会整屏重画，按 id 线性找会把大卡库翻成 O(m·n)
     const byId = new Map(note.cards.map((c) => [c.id, c]));
     // 删除的卡会让索引错位：顺手把 s.ids 同步成现存卡，保证 index/进度/翻页都按同一份列表算
     const cards = s.ids.map((id) => byId.get(id)).filter((c): c is Card => Boolean(c));
     const aliveIds = cards.map((c) => c.id);
-    if (aliveIds.length !== s.ids.length) {
+    if (!s.reviewQ && aliveIds.length !== s.ids.length) {
       const curId = s.ids[s.index];
       const nextIndex = curId ? aliveIds.indexOf(curId) : -1;
       s.ids = aliveIds;
@@ -4183,9 +4401,9 @@ export class NoteView {
       this.#renderContent();
       return;
     }
-    if (s.index >= cards.length) s.index = cards.length - 1;
+    if (!s.reviewQ && s.index >= cards.length) s.index = cards.length - 1;
 
-    const card = cards[s.index]!;
+    const card = cards[s.index] ?? cards[cards.length - 1]!;
     const subject = this.#currentSubject();
 
     const wrap = document.createElement("div");
@@ -4203,6 +4421,9 @@ export class NoteView {
     const title = document.createElement("div");
     title.className = "mm-study-title";
     title.textContent = subject ? subject.name : "卡库";
+    if (s.reviewQ) {
+      title.textContent = `${s.reviewKind === "stuck" ? "顽固卡加练" : "今日回炉"} · ${title.textContent}`;
+    }
     if (s.chapterId) {
       const chapterName = chaptersOf(note).find((ch) => ch.id === s.chapterId)?.name;
       if (chapterName) title.textContent += ` · ${chapterName}`;
@@ -4247,7 +4468,13 @@ export class NoteView {
 
     const progress = document.createElement("div");
     progress.className = "mm-study-progress";
-    progress.textContent = `${s.index + 1} / ${cards.length}`;
+    if (s.reviewQ) {
+      progress.textContent = `剩余 ${Math.max(0, s.reviewQ.ids.length - s.reviewQ.index)} 张`;
+      progress.title = "剩余数含本轮末尾要重考的卡；想起来了才减，卡壳了会回队尾";
+    } else {
+      progress.textContent = `${s.index + 1} / ${cards.length}`;
+    }
+    filters.style.display = s.reviewQ ? "none" : "";
 
     filters.append(shuffleBtn, starOnlyBtn, doubleStarBtn, restartBtn);
     bar.append(exitBtn, title, filters, progress);
@@ -4260,7 +4487,8 @@ export class NoteView {
     prev.className = "mm-card-nav prev";
     prev.textContent = "‹";
     prev.title = "上一张（←）";
-    prev.disabled = s.index === 0;
+    prev.disabled = s.index === 0 || Boolean(s.reviewQ);
+    prev.style.display = s.reviewQ ? "none" : "";
     prev.addEventListener("click", () => this.#navStudy(-1));
 
     const flipCard = this.#renderStudyCard(card);
@@ -4269,7 +4497,8 @@ export class NoteView {
     next.className = "mm-card-nav next";
     next.textContent = "›";
     next.title = "下一张（→）";
-    next.disabled = s.index >= cards.length - 1;
+    next.disabled = s.index >= cards.length - 1 || Boolean(s.reviewQ);
+    next.style.display = s.reviewQ ? "none" : "";
     next.addEventListener("click", () => this.#navStudy(1));
 
     stage.append(prev, flipCard, next);
@@ -4320,6 +4549,7 @@ export class NoteView {
     flipBtn.className = "mm-btn mm-btn-sm primary";
     flipBtn.dataset.role = "flip";
     flipBtn.textContent = s.flipped ? "翻回正面" : "翻面";
+    flipBtn.classList.toggle("primary", !s.reviewQ);
     flipBtn.style.display = type === "cloze" ? "none" : "";
     flipBtn.addEventListener("click", () => this.#toggleFlip());
 
@@ -4335,14 +4565,34 @@ export class NoteView {
 
     const hint = document.createElement("span");
     hint.className = "mm-study-hint";
-    hint.textContent =
-      type === "cloze"
-        ? "点 ▢ 逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
-        : holes > 0
-          ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
-          : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
+    if (s.reviewQ) {
+      const knownBtn = document.createElement("button");
+      knownBtn.type = "button";
+      knownBtn.className = "mm-btn mm-btn-sm primary mm-review-known";
+      knownBtn.dataset.role = "review-known";
+      knownBtn.textContent = "✓ 想起来了 (1)";
+      knownBtn.title = "不看答案能说出来：推进到下一间隔（1天→3天→7天→15天）";
+      knownBtn.addEventListener("click", () => this.#answerCurrentReview("known"));
 
-    foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
+      const stuckBtn = document.createElement("button");
+      stuckBtn.type = "button";
+      stuckBtn.className = "mm-btn mm-btn-sm mm-review-stuck";
+      stuckBtn.dataset.role = "review-stuck";
+      stuckBtn.textContent = "✗ 卡壳了 (2)";
+      stuckBtn.title = "没想起来或漏要点：明天再来，并自动排进本轮末尾再考一次";
+      stuckBtn.addEventListener("click", () => this.#answerCurrentReview("stuck"));
+
+      hint.textContent = "空格翻面 · 1 想起来了 · 2 卡壳（自动排到本轮末尾）";
+      foot.append(knownBtn, stuckBtn, flipBtn, eyeBtn, kwBtn, starBtn, hint);
+    } else {
+      hint.textContent =
+        type === "cloze"
+          ? "点 ▢ 逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
+          : holes > 0
+            ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
+            : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
+      foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
+    }
 
     wrap.append(bar, stage, foot);
     replaceChildren(this.#content, wrap);
@@ -4791,6 +5041,8 @@ export class NoteView {
       doubleStarOnly,
       shuffle,
       chapterId,
+      reviewQ: null,
+      reviewKind: null,
     };
     this.#renderStudy(note);
   }
@@ -4897,6 +5149,23 @@ export class NoteView {
       e.preventDefault();
       this.#exitStudy();
       return;
+    }
+    // 回炉模式：禁掉左右键跳题（进度必须靠判断得来，不能刷）；1 = 想起来了，2 = 卡壳了
+    if (s.reviewQ) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "1") {
+        e.preventDefault();
+        this.#answerCurrentReview("known");
+        return;
+      }
+      if (e.key === "2") {
+        e.preventDefault();
+        this.#answerCurrentReview("stuck");
+        return;
+      }
     }
     if (e.key === "ArrowLeft") {
       e.preventDefault();

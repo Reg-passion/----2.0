@@ -153,6 +153,17 @@ import {
 } from "../../../packages/core/src/notes/notes.ts";
 import { applyCardRepairs, type CardRepairOp } from "../../../packages/core/src/notes/repair.ts";
 import {
+  REVIEW_STORAGE_KEY,
+  applyReviewResult,
+  enrollCards,
+  normalizeReviewBook,
+  selectDueCardIds,
+  selectStuckCardIds,
+  todayDayStr,
+  unenrolledCardIds,
+  type ReviewBook,
+} from "../../../packages/core/src/notes/reviewSchedule.ts";
+import {
   cardIdsOf,
   cardsOfNode,
   dropCardRefs,
@@ -1269,29 +1280,50 @@ function boot(): void {
     buildBadge.title = `构建 ${buildId}`;
     buildBadge.setAttribute("aria-label", `构建 ${buildId}`);
     topbar.append(buildBadge);
-    void fetch(`./build.json?t=${Date.now()}`, { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((info: unknown) => {
-        const latest =
-          info && typeof info === "object" && typeof (info as { id?: unknown }).id === "string"
-            ? (info as { id: string }).id
-            : "";
-        if (!latest || latest === buildId || document.querySelector(".mm-build-stale")) return;
-        const bar = document.createElement("div");
-        bar.className = "mm-build-stale";
-        bar.setAttribute("role", "alert");
-        bar.textContent = `页面是旧构建 ${buildId}，最新构建是 ${latest}。`;
-        const refresh = document.createElement("button");
-        refresh.type = "button";
-        refresh.className = "mm-build-refresh";
-        refresh.textContent = "刷新页面";
-        refresh.addEventListener("click", () => location.reload());
-        bar.append(refresh);
-        document.body.append(bar);
-      })
-      .catch(() => {
-        // 本地文件或离线打开时没有 build.json，忽略即可
-      });
+    // 启动时比一次，之后页面长时间开着再切回可见时也会复查（3 分钟内节流），
+    // 点右上角构建角标可立即手动查一次。本地 file:// 或离线无 build.json 时静默忽略。
+    let lastBuildCheckAt = 0;
+    let buildCheckInflight = false;
+    const checkBuildFreshness = (force = false): void => {
+      if (document.querySelector(".mm-build-stale")) return;
+      const now = Date.now();
+      if (!force && now - lastBuildCheckAt < 3 * 60 * 1000) return;
+      if (buildCheckInflight) return;
+      lastBuildCheckAt = now;
+      buildCheckInflight = true;
+      fetch(`./build.json?t=${now}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((info: unknown) => {
+          buildCheckInflight = false;
+          const latest =
+            info && typeof info === "object" && typeof (info as { id?: unknown }).id === "string"
+              ? (info as { id: string }).id
+              : "";
+          if (!latest || latest === buildId || document.querySelector(".mm-build-stale")) return;
+          const bar = document.createElement("div");
+          bar.className = "mm-build-stale";
+          bar.setAttribute("role", "alert");
+          bar.textContent = `页面是旧构建 ${buildId}，最新构建是 ${latest}。`;
+          const refresh = document.createElement("button");
+          refresh.type = "button";
+          refresh.className = "mm-build-refresh";
+          refresh.textContent = "刷新页面";
+          refresh.addEventListener("click", () => location.reload());
+          bar.append(refresh);
+          document.body.append(bar);
+        })
+        .catch(() => {
+          buildCheckInflight = false;
+          lastBuildCheckAt = 0; // 网络抖一下失败后允许下次切回页面马上重试
+        });
+    };
+    buildBadge.style.cursor = "pointer";
+    buildBadge.title = `构建 ${buildId}（点击检查是否有新版本）`;
+    buildBadge.addEventListener("click", () => checkBuildFreshness(true));
+    checkBuildFreshness(true);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") checkBuildFreshness(false);
+    });
   }
 
   // 骨架已经搭好，启动阶段攒下的提示现在才弹，按顺序一条一条来
@@ -1377,6 +1409,29 @@ function boot(): void {
   if (viewStore.get().mode === "review") activateMask(mask);
 
   // ── 卡库模块 ──
+  // 回炉排期独立存 mindmap2-review-v1：不进内容库、不占内容 Ctrl+Z 撤销栈、不参与备份合并冲突；
+  // 卡被删了对应的排期项无害留存（选队列时只扫现存卡 id），以后同 id 恢复时排期也还在。
+  let reviewBook: ReviewBook = (() => {
+    try {
+      const raw = storage.getItem(REVIEW_STORAGE_KEY);
+      return normalizeReviewBook(raw ? JSON.parse(raw) : null);
+    } catch {
+      return normalizeReviewBook(null);
+    }
+  })();
+  const saveReviewBook = (): void => {
+    try {
+      storage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(reviewBook));
+    } catch {
+      // 存储满或被禁用时本轮排期留在内存里跑完，下次写库再尝试落盘
+    }
+  };
+  const reviewScopeCards = (subjectId: string, chapterId: string | null) => {
+    const note = noteOf(subjectId);
+    if (!note) return [];
+    return chapterId ? note.cards.filter((c) => c.chapterId === chapterId) : note.cards;
+  };
+
   const noteView = new NoteView({
     root: main,
     callbacks: {
@@ -1496,6 +1551,35 @@ function boot(): void {
           if (note) changed = applyCardRepairs(note, ops);
         });
         return changed;
+      },
+      onReviewSummary: (subjectId: string, chapterId: string | null) => {
+        const cards = reviewScopeCards(subjectId, chapterId);
+        const today = todayDayStr();
+        return {
+          due: selectDueCardIds(reviewBook, cards, today).length,
+          stuck: selectStuckCardIds(reviewBook, cards).length,
+          unenrolled: unenrolledCardIds(reviewBook, cards).length,
+        };
+      },
+      onGetReviewIds: (subjectId: string, chapterId: string | null, mode: "due" | "stuck") => {
+        const cards = reviewScopeCards(subjectId, chapterId);
+        const today = todayDayStr();
+        return mode === "due"
+          ? selectDueCardIds(reviewBook, cards, today)
+          : selectStuckCardIds(reviewBook, cards);
+      },
+      onRecordReview: (cardId: string, result: "known" | "stuck", subjectId: string) => {
+        const note = noteOf(subjectId);
+        if (!note || !note.cards.some((c) => c.id === cardId)) return;
+        reviewBook = applyReviewResult(reviewBook, cardId, result, todayDayStr());
+        saveReviewBook();
+      },
+      onEnrollReview: (subjectId: string, chapterId: string | null, when: "today" | "tomorrow") => {
+        const cards = reviewScopeCards(subjectId, chapterId);
+        const ids = unenrolledCardIds(reviewBook, cards);
+        reviewBook = enrollCards(reviewBook, ids, todayDayStr(), when);
+        saveReviewBook();
+        return ids.length;
       },
       onMoveCard: (cardId, direction, subjectId) => {
         mutateDB((db) => {
