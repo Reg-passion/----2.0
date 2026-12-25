@@ -409,6 +409,9 @@ export interface PanelOptions {
  */
 export function panelDialog(opts: PanelOptions): Promise<boolean> {
   return new Promise((resolve) => {
+    // 自定义正文放进 flex 弹窗前加 mm-panel-body：允许收缩并内部滚动，
+    // 避免行数多时把底部「确定/取消」按钮挤出弹窗外（手机与矮屏笔记本必现）
+    opts.body.classList.add("mm-panel-body");
     mount({
       title: opts.title,
       body: opts.body,

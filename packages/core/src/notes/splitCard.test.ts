@@ -99,4 +99,19 @@ describe("applyCardSplit 原地拆卡与挂接迁移", () => {
     const note = notebookOf(norm.subjects.s1!)!;
     expect(note.cards.find((c) => c.id === "orig")!.parenOpen).toBe(1);
   });
+
+  it("挖空卡按 ①标签：正文 拆卡时子卡保持 cloze 类型且洞与标签完整", () => {
+    const c = createCard("理论成果", "①毛泽东思想：马克思主义中国化的（第一重大理论成果）。\n②邓小平理论：理论体系的（开篇之作）。", "cloze");
+    c.star = 1;
+    const specs = suggestCardSplit(c);
+    expect(specs).toHaveLength(2);
+    expect(specs.every((s) => s.type === "cloze")).toBe(true);
+    expect(specs[0]!.question).toBe("毛泽东思想");
+    expect(specs[0]!.answer).toContain("（第一重大理论成果）");
+    const note = createNote("测试");
+    note.cards.push(c);
+    const r = applyCardSplit(note, subjectWithCard().s, c.id, specs);
+    expect(r).not.toBe(null);
+    expect(note.cards.every((x) => x.type === "cloze")).toBe(true);
+  });
 });

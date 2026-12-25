@@ -1667,6 +1667,131 @@
   border-color: var(--accent);
 }
 
+/* 新版挖空胶囊（cleanReveal）：揭示态去（）外壳、整块薄荷绿底；遮罩态用带序号的虚线浅底胶囊 */
+.mm-cloze.chip {
+  display: inline-block;
+  padding: 0 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  line-height: 1.55;
+  font-weight: 600;
+  letter-spacing: 0;
+  vertical-align: baseline;
+}
+
+.mm-cloze.chip.revealed,
+.mm-cloze.chip.revealed:hover {
+  background: var(--cloze-bg);
+  color: var(--cloze-ink);
+  border-color: transparent;
+}
+
+.mm-cloze.chip:not(.revealed) {
+  background: var(--panel);
+  color: var(--dim);
+  border-color: var(--accent-line);
+  border-style: dashed;
+  font-weight: 500;
+  min-width: 24px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.mm-cloze.chip.can-click:not(.revealed):hover {
+  border-color: var(--cloze-ink);
+  color: var(--cloze-ink);
+}
+
+.mm-cloze-lead {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mm-cloze-context-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 10px;
+  margin-bottom: var(--s-2);
+  background: var(--bg);
+  border-left: 3px solid var(--cloze-ink);
+  border-radius: 4px;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.mm-cloze-context-cap {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+  padding: 0 5px;
+  border: 1px solid var(--accent-line);
+  border-radius: 4px;
+}
+
+.mm-cloze-context-text {
+  min-width: 0;
+  flex: 1;
+  white-space: pre-wrap;
+}
+
+.mm-cloze-selftest-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: var(--s-2);
+}
+
+.mm-hole-list {
+  margin-top: var(--s-2);
+  font-size: var(--fs-small);
+}
+
+.mm-hole-list summary {
+  cursor: pointer;
+  color: var(--dim);
+  user-select: none;
+}
+
+.mm-hole-list-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mm-hole-list-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.mm-hole-list-item.suspect {
+  border-color: var(--kw-ink);
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+}
+
+.mm-hole-list-txt {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-hole-list-suspect {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
 /* 关键词标记【】：贴字底色；背诵时可整卡收成 ▢，再逐个点开 */
 .mm-kw {
   display: inline;

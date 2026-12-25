@@ -54,7 +54,31 @@ function plainAnswerBlocks(answer: string): string[] {
  *   优先按顺序把「第 i 问 ↔ 第 i 块要点」配对；对不上号数时给每张子卡预填完整原答案（绝不丢内容），
  *   交由界面预览框让用户确认/删改后再执行。
  */
+/** 挖空卡拆卡：优先按 ①/1. 编号块拆（「标签：正文」把标签提到子卡语境），否则按句读拆；子卡一律保持挖空卡 */
+function suggestClozeSplit(card: Card): SplitChildSpec[] {
+  const ctx = card.question.trim();
+  const blocks = plainAnswerBlocks(card.answer);
+  if (blocks.length >= 2) {
+    return blocks.map((block) => {
+      const m = block.match(/^(?:[①-⑳]|\d{1,2}[.、]|[（(]\d{1,2}[)）])[\t ]*([^：:\n]{1,20})[：:]\s*([\s\S]*)$/);
+      const label = m ? m[1]!.trim() : "";
+      const rest = m ? m[2]! : block;
+      return {
+        question: label || ctx,
+        answer: rest,
+        type: "cloze" as const,
+      };
+    });
+  }
+  const chunks = (card.answer || "").match(/[^。；]+[。；]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
+  if (chunks.length >= 2) {
+    return chunks.map((chunk) => ({ question: ctx, answer: chunk, type: "cloze" as const }));
+  }
+  return [{ question: card.question, answer: card.answer, type: "cloze" }];
+}
+
 export function suggestCardSplit(card: Card): SplitChildSpec[] {
+  if (cardType(card) === "cloze") return suggestClozeSplit(card);
   const qs = detectMultiQuestions(card.question);
   const fallbackQs = qs.length >= 2 ? qs : [card.question.trim()].filter(Boolean);
   const type = cardType(card);

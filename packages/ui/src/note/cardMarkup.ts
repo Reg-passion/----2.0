@@ -22,6 +22,12 @@ export interface ClozeAppendOptions {
   title?: (revealed: boolean) => string;
   /** 空挖空是否加 .blank（造卡预览不需要） */
   blank?: boolean;
+  /** 开启后揭示态只显示答案本体（不带外层（）），遮罩态用胶囊样式 */
+  cleanReveal?: boolean;
+  /** 遮罩态自定义文本（如编号 1/2/3 或首字提示）；返回 null 走默认 maskHole */
+  maskText?: (index: number, answer: string) => string | null;
+  /** 段内需要加粗的行首短标签区间（chunk 局部下标，不与挖空重叠） */
+  leadRanges?: Array<{ start: number; end: number }>;
 }
 
 /**
@@ -34,36 +40,62 @@ export function appendClozeText(
   opts: ClozeAppendOptions,
 ): void {
   const holes = findHoles(text);
-  if (holes.length === 0) {
+  const labels = (opts.leadRanges ?? [])
+    .filter((r) => r.end > r.start && r.start >= 0 && r.end <= text.length)
+    .map((r) => ({ ...r, isLabel: true as const }))
+    .filter((r) => !holes.some((h) => h.start < r.end && r.start < h.end));
+  if (holes.length === 0 && labels.length === 0) {
     if (text) parent.append(document.createTextNode(text));
     return;
   }
   const interactive = opts.interactive ?? false;
   const blank = opts.blank ?? true;
+  const clean = Boolean(opts.cleanReveal);
+
+  const items: Array<
+    | { start: number; end: number; label: true }
+    | { start: number; end: number; label: false; i: number; answer: string; raw: string }
+  > = [
+    ...labels.map((l) => ({ start: l.start, end: l.end, label: true as const })),
+    ...holes.map((hole, i) => ({ start: hole.start, end: hole.end, label: false as const, i, answer: hole.answer, raw: hole.raw })),
+  ].sort((a, b) => a.start - b.start || a.end - b.end);
+
   let cursor = 0;
-  holes.forEach((hole, i) => {
-    if (hole.start > cursor) {
-      parent.append(document.createTextNode(text.slice(cursor, hole.start)));
+  for (const it of items) {
+    if (it.start < cursor) continue;
+    if (it.start > cursor) parent.append(document.createTextNode(text.slice(cursor, it.start)));
+    if (it.label) {
+      const span = document.createElement("span");
+      span.className = "mm-cloze-lead";
+      span.textContent = text.slice(it.start, it.end);
+      parent.append(span);
+    } else {
+      const revealed = opts.revealed(it.i);
+      const span = document.createElement("span");
+      span.className =
+        "mm-cloze" +
+        (clean ? " chip" : "") +
+        (revealed ? " revealed" : "") +
+        (blank && !it.answer ? " blank" : "");
+      if (revealed) {
+        span.textContent = clean ? it.answer : it.raw;
+      } else {
+        const custom = opts.maskText ? opts.maskText(it.i, it.answer) : null;
+        span.textContent = custom ?? maskHole(it.answer);
+      }
+      if (opts.title) span.title = opts.title(revealed);
+      else if (interactive) span.title = revealed ? "点击遮住" : "点击揭示";
+      if (interactive) {
+        span.classList.add("can-click");
+        span.addEventListener("click", (e) => {
+          e.stopPropagation();
+          opts.onToggle?.(it.i);
+        });
+      }
+      parent.append(span);
     }
-    const revealed = opts.revealed(i);
-    const span = document.createElement("span");
-    span.className =
-      "mm-cloze" +
-      (revealed ? " revealed" : "") +
-      (blank && !hole.answer ? " blank" : "");
-    span.textContent = revealed ? hole.raw : maskHole(hole.answer);
-    if (opts.title) span.title = opts.title(revealed);
-    else if (interactive) span.title = revealed ? "点击遮住" : "点击揭示";
-    if (interactive) {
-      span.classList.add("can-click");
-      span.addEventListener("click", (e) => {
-        e.stopPropagation();
-        opts.onToggle?.(i);
-      });
-    }
-    parent.append(span);
-    cursor = hole.end;
-  });
+    cursor = it.end;
+  }
   if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }
 

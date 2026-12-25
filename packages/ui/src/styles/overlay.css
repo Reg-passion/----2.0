@@ -397,6 +397,12 @@
   flex: 0 0 auto;
 }
 
+.mm-modal > .mm-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 /* 确认 / 告知类弹窗的正文：\n 要真换行，删除确认靠它列清后果 */
 .mm-modal-message {
   padding: var(--s-2) 0 var(--s-1);

@@ -78,6 +78,12 @@ import { nearestPageIndex, shrinkScaleToFit } from "./feedFit.ts";
 import { isPhone, phoneMedia } from "../ui/media.ts";
 import { pushLayer, removeLayer } from "../ui/layerStack.ts";
 import { appendClozeText, appendKeywordText, appendMarkText } from "./cardMarkup.ts";
+import {
+  findLeadLabelRanges,
+  listHoleEntries,
+  unwrapHoleAt,
+  wrapOrUnwrapSelection,
+} from "../../../core/src/cloze/editCloze.ts";
 import { KwGeometryEpoch, KwLayer, insetPx, measureThenApply, staleAreas } from "./kwHighlight.ts";
 import { ListenerBag } from "../util/listeners.ts";
 import { subjectsSig } from "./subjectsSig.ts";
@@ -278,6 +284,8 @@ interface StudySession {
   layerStage: number;
   /** 开启 parenOpen 的卡片背面：一键全揭/收起〖自测遮词〗 */
   backHidesAll: boolean;
+  /** 挖空卡背诵：遮住时只露首字作线索（纯会话状态，换卡/退出自动复位） */
+  clozeFirstChar?: boolean;
 }
 
 /** 星标档位：0 无星、1 星标、2 双星标（比星标更重要，排最顶上） */
@@ -289,6 +297,11 @@ function reviewKindTitle(kind: "due" | "stuck" | "branch" | null, label?: string
   if (kind === "stuck") return "顽固卡加练";
   if (kind === "branch") return label?.trim() || "挂卡抽背";
   return "今日回炉";
+}
+
+function reviewFootHint(isCloze: boolean, gap: number): string {
+  const lead = isCloze ? "空格 全部揭示" : "空格翻面";
+  return `${lead} · 1 想起 · 2 卡壳（${gap < 0 ? "自动回队尾" : retryGapText(gap)}） · Z 撤销判断`;
 }
 
 function retryGapText(gap: number): string {
@@ -398,6 +411,10 @@ export class NoteView {
   #study: StudySession | null = null;
   /** 桌面卡库当前处于编辑态的卡 id（其余卡只读展示，库不再是一排表单） */
   #editingCards = new Set<string>();
+  /** 卡库阅读卡「遮住自测」开关中的卡 id（纯界面内存态，不落库、不进撤销栈） */
+  #clozeReaderSelfTest = new Set<string>();
+  /** 阅读卡就地自测里已被单揭的全局洞序号（card.id → Set<全局洞序号>） */
+  #clozeReaderOpened = new Map<string, Set<number>>();
   /** 编辑态下每张卡「分层编辑 / 原文编辑」的手动覆盖选择；不设则按当前文本是否规范分层自动决定 */
   #structuredEditCards = new Map<string, boolean>();
   /** 分层编辑器实例的外部同步回调（WeakMap 以行元素为键，行被换掉自动回收） */
@@ -3588,21 +3605,7 @@ export class NoteView {
       }
       inner.append(q, a);
     } else {
-      if (card.question.trim()) {
-        const ctx = document.createElement("div");
-        ctx.className = "mm-feed-context";
-        ctx.textContent = card.question;
-        inner.append(ctx);
-      }
-      const text = document.createElement("div");
-      text.className = "mm-feed-a";
-      if (card.answer.trim()) {
-        this.#appendCloze(text, card, { revealAll: true, interactive: false });
-      } else {
-        text.textContent = "（这张卡还没有写原文）";
-        text.classList.add("mm-feed-empty");
-      }
-      inner.append(text);
+      this.#appendClozeReaderSection(inner, card, "mm-feed-a");
     }
 
     body.append(inner);
@@ -4362,11 +4365,21 @@ export class NoteView {
       tools.className = "mm-cloze-tools";
 
       const wrapBtn = document.createElement("button");
+      wrapBtn.type = "button";
       wrapBtn.className = "mm-btn mm-btn-sm";
-      wrapBtn.textContent = "挖空选中";
-      wrapBtn.title = "选中文字后点这里包上（）；不选则插入空白挖空";
+      wrapBtn.dataset.role = "cloze-wrap-toggle";
+      wrapBtn.textContent = "挖空 / 取消";
+      wrapBtn.title = "选中文字包上（），已包括号的再点一次去掉括号；不选插入空白挖空（快捷键 Alt+C）";
+
+      const unwrapCurBtn = document.createElement("button");
+      unwrapCurBtn.type = "button";
+      unwrapCurBtn.className = "mm-btn mm-btn-sm";
+      unwrapCurBtn.dataset.role = "cloze-unwrap-here";
+      unwrapCurBtn.textContent = "去当前洞括号";
+      unwrapCurBtn.title = "光标停在哪处（）里，就剥掉哪处的括号、保留文字（快捷键 Alt+X）";
 
       const suggestBtn = document.createElement("button");
+      suggestBtn.type = "button";
       suggestBtn.className = "mm-btn mm-btn-sm";
       suggestBtn.textContent = "分点辅助挖空";
       suggestBtn.title = "按①②/标签：内容等结构建议挖空，弹出预览改完括号再确认";
@@ -4377,34 +4390,117 @@ export class NoteView {
       toBasicBtn.textContent = "转为问答卡";
       toBasicBtn.title = "正面看问题、翻面看答案（没洞的挖空卡建议这样背，原文不动）";
 
+      const splitClozeBtn = document.createElement("button");
+      splitClozeBtn.type = "button";
+      splitClozeBtn.className = "mm-btn mm-btn-sm";
+      splitClozeBtn.dataset.role = "cloze-split";
+      splitClozeBtn.textContent = "拆成多卡";
+      splitClozeBtn.title = "按①②编号行或句子把多考点挖空卡拆成小挖空卡（预览确认后才执行，可 Ctrl+Z 撤销）";
+
       const countEl = document.createElement("span");
       countEl.className = "mm-cloze-count";
 
       const answerTa = fields.querySelector<HTMLTextAreaElement>("textarea")!;
+      const applyTextEdit = (res: { text: string; selStart: number; selEnd: number }): void => {
+        answerTa.value = res.text;
+        answerTa.focus();
+        answerTa.setSelectionRange(res.selStart, res.selEnd);
+        this.#scheduleGrow(answerTa);
+        refreshCount();
+        this.#queueUpdate(card.id, { answer: answerTa.value });
+      };
+      const applyWrapToggle = (): void => {
+        applyTextEdit(
+          wrapOrUnwrapSelection(answerTa.value, answerTa.selectionStart ?? 0, answerTa.selectionEnd ?? 0),
+        );
+      };
+      const applyUnwrapHere = (): void => {
+        const res = unwrapHoleAt(answerTa.value, answerTa.selectionStart ?? 0);
+        if (res) applyTextEdit(res);
+      };
+
+      // 括号清单：展开列出当前所有洞，误挖的序号/注释括号可一键去括号（只改文本，可撤销）
+      const holeList = document.createElement("details");
+      holeList.className = "mm-hole-list";
+      const holeSummary = document.createElement("summary");
+      const holeItems = document.createElement("div");
+      holeItems.className = "mm-hole-list-items";
+      holeList.append(holeSummary, holeItems);
+      const renderHoleList = (): void => {
+        const entries = listHoleEntries(answerTa.value);
+        holeSummary.textContent = `括号清单（${entries.length} 处洞）${entries.some((e) => e.suspectHint) ? " · 有疑似序号/注释括号，展开可一键去括号" : " · 展开可逐个去括号"}`;
+        holeItems.style.display = holeList.open ? "" : "none";
+        replaceChildren(holeItems);
+        if (!holeList.open) return;
+        for (const entry of entries) {
+          const chip = document.createElement("span");
+          chip.className = "mm-hole-list-item" + (entry.suspectHint ? " suspect" : "");
+          const txt = document.createElement("span");
+          txt.className = "mm-hole-list-txt";
+          txt.textContent = `${entry.index + 1}. ${entry.answer.trim() || "（空）"}`;
+          txt.title = entry.answer;
+          chip.append(txt);
+          if (entry.suspectHint) {
+            const tag = document.createElement("span");
+            tag.className = "mm-hole-list-suspect";
+            tag.textContent = entry.suspectHint;
+            chip.append(tag);
+          }
+          const unBtn = document.createElement("button");
+          unBtn.type = "button";
+          unBtn.className = "mm-btn mm-btn-sm";
+          unBtn.dataset.role = "hole-unwrap-item";
+          unBtn.textContent = "去括号";
+          unBtn.title = "把这处括号还原成普通正文（文字保留，Ctrl+Z 可撤销）";
+          unBtn.addEventListener("mousedown", (e) => e.preventDefault());
+          unBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const fresh = listHoleEntries(answerTa.value)[entry.index];
+            if (!fresh) return;
+            const inner = fresh.answer.replace(/[\s　]/g, "").length === 0 ? "" : fresh.answer;
+            const nextText = answerTa.value.slice(0, fresh.start) + inner + answerTa.value.slice(fresh.end);
+            const caret = fresh.start + inner.length;
+            applyTextEdit({ text: nextText, selStart: caret, selEnd: caret });
+            holeList.open = true;
+          });
+          chip.append(unBtn);
+          holeItems.append(chip);
+        }
+      };
+      holeList.addEventListener("toggle", renderHoleList);
+
       const refreshCount = (): void => {
         const n = countHoles(answerTa.value);
         countEl.textContent = n > 0 ? `${n} 处挖空` : "0 处挖空（背诵将按问答卡遮住答案）";
         toBasicBtn.style.display = n === 0 ? "" : "none";
+        renderHoleList();
       };
 
-      // 用 mousedown 阻止默认，别让按钮抢走 textarea 的选区
+      // 用 mousedown 阻止默认，别让按钮抢走 textarea 的选区/光标
       wrapBtn.addEventListener("mousedown", (e) => e.preventDefault());
-      wrapBtn.addEventListener("click", () => {
-        const start = answerTa.selectionStart ?? answerTa.value.length;
-        const end = answerTa.selectionEnd ?? start;
-        const selected = answerTa.value.slice(start, end);
-        const inserted = selected ? `（${selected}）` : "（　　）";
-        answerTa.setRangeText(inserted, start, end, "end");
-        const caret = selected ? start + inserted.length - 1 : start + 2;
-        answerTa.focus();
-        answerTa.setSelectionRange(caret, caret);
-        refreshCount();
-        this.#queueUpdate(card.id, { answer: answerTa.value });
+      wrapBtn.addEventListener("click", applyWrapToggle);
+      unwrapCurBtn.addEventListener("mousedown", (e) => e.preventDefault());
+      unwrapCurBtn.addEventListener("click", applyUnwrapHere);
+      answerTa.addEventListener("keydown", (e) => {
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+          const k = (e.key || "").toLowerCase();
+          if (k === "c" || e.code === "KeyC") {
+            e.preventDefault();
+            applyWrapToggle();
+          } else if (k === "x" || e.code === "KeyX") {
+            e.preventDefault();
+            applyUnwrapHere();
+          }
+        }
       });
 
       suggestBtn.addEventListener("click", () => {
         this.#dropPending(card.id);
         void this.#openClozeSuggestDialog(card.id, answerTa.value);
+      });
+
+      splitClozeBtn.addEventListener("click", () => {
+        void this.#openCardSplitDialog(card.id, qInput.value);
       });
 
       toBasicBtn.addEventListener("click", () => {
@@ -4417,8 +4513,8 @@ export class NoteView {
       });
 
       answerTa.addEventListener("input", refreshCount);
-      tools.append(wrapBtn, suggestBtn, toBasicBtn, countEl);
-      fields.append(tools);
+      tools.append(wrapBtn, unwrapCurBtn, suggestBtn, toBasicBtn, splitClozeBtn, countEl);
+      fields.append(tools, holeList);
       refreshCount();
     }
 
@@ -4778,6 +4874,14 @@ export class NoteView {
     badge.className = "mm-type-badge " + type;
     badge.textContent = type === "cloze" ? "挖空卡" : "问答卡";
     head.append(grip, num, badge);
+    if (type === "cloze") {
+      const holes = countHoles(card.answer);
+      const holeTag = document.createElement("span");
+      holeTag.className = "mm-layer-tag mm-cloze-num-tag";
+      holeTag.textContent = holes > 0 ? `${holes} 空` : "0 空 · 按问答背";
+      holeTag.title = holes > 0 ? `本卡共 ${holes} 处（）挖空` : "这张卡没有可背的洞，背诵时会按问答卡处理";
+      head.append(holeTag);
+    }
 
     const layers = type === "basic" && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
     if (layers) {
@@ -4835,11 +4939,10 @@ export class NoteView {
 
     const body = document.createElement("div");
     body.className = "mm-lib-reader-body";
-    if (card.question.trim()) {
+    if (type === "basic" && card.question.trim()) {
       const q = document.createElement("div");
-      q.className = type === "basic" ? "mm-lib-reader-q" : "mm-lib-reader-context";
-      if (type === "basic") this.#appendMarks(q, card, "question", { maskKw: false, maskHide: false, holes: false, keyPrefix: "rq" });
-      else q.textContent = card.question;
+      q.className = "mm-lib-reader-q";
+      this.#appendMarks(q, card, "question", { maskKw: false, maskHide: false, holes: false, keyPrefix: "rq" });
       body.append(q);
     }
 
@@ -4854,10 +4957,7 @@ export class NoteView {
         body.append(a);
       }
     } else {
-      const text = document.createElement("div");
-      text.className = "mm-lib-reader-a mm-lib-cloze-text";
-      this.#appendCloze(text, card, { revealAll: true, interactive: false });
-      body.append(text);
+      this.#appendClozeReaderSection(body, card, "mm-lib-reader-a mm-lib-cloze-text");
     }
 
     row.append(head, body);
@@ -5383,21 +5483,27 @@ export class NoteView {
     const fresh = this.#notebook()?.cards.find((c) => c.id === cardId);
     if (!fresh) return;
     const qText = currentQuestion !== undefined ? currentQuestion : fresh.question;
+    const isCloze = cardType(fresh) === "cloze";
     const many = detectMultiQuestions(qText);
-    if (many.length < 2) {
+    if (!isCloze && many.length < 2) {
       await alertDialog("这张卡的题干里只有一个问句（或未用「？」分开多问题），不需要拆卡。若确认要拆，先把各问句之间用问号「？」隔开。", "没有检测到多问");
       return;
     }
     const withLatestQ: Card = { ...fresh, question: qText };
     const specs: SplitChildSpec[] = suggestCardSplit(withLatestQ);
+    if (specs.length < 2) {
+      await alertDialog("这张卡按现在的行/句还拆不出 2 段有内容的部分；可以先按①②分行，或改成多句后再拆。", "拆不出多段");
+      return;
+    }
 
     const body = document.createElement("div");
     body.className = "mm-split-preview";
     const intro = document.createElement("p");
     intro.style.margin = "0 0 10px";
     intro.style.lineHeight = "1.6";
-    intro.textContent =
-      `检测到题干里有 ${specs.length} 个问题，建议拆成单考点小卡。可在下面直接改每张的题干与对应答案；对不上的地方改好再点确认。`;
+    intro.textContent = isCloze
+      ? `按编号行/句把这张挖空卡拆成 ${specs.length} 张小挖空卡：子卡全部保持「挖空卡」，「（）」里的洞原样保留；第 1 行是每张子卡的语境提示、第 2 框是挖空原文，确认前都能改。`
+      : `检测到题干里有 ${specs.length} 个问题，建议拆成单考点小卡。可在下面直接改每张的题干与对应答案；对不上的地方改好再点确认。`;
     body.append(intro);
 
     const listHost = document.createElement("div");
@@ -5416,13 +5522,13 @@ export class NoteView {
       qTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-split-q";
       qTa.rows = 2;
       qTa.value = spec.question;
-      qTa.placeholder = `子卡 ${i + 1} 的问题`;
+      qTa.placeholder = isCloze ? `子卡 ${i + 1} 的语境提示（可空）` : `子卡 ${i + 1} 的问题`;
       qTa.dataset.role = "split-q";
       const aTa = document.createElement("textarea");
       aTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-split-a";
       aTa.rows = 4;
       aTa.value = spec.answer;
-      aTa.placeholder = "这张子卡背哪些要点（直接粘贴或删减）";
+      aTa.placeholder = isCloze ? "挖空原文（保留（答案）括号）" : "这张子卡背哪些要点（直接粘贴或删减）";
       aTa.dataset.role = "split-a";
       row.append(cap, qTa, aTa);
       listHost.append(row);
@@ -5440,7 +5546,7 @@ export class NoteView {
     body.append(tip);
 
     const ok = await panelDialog({
-      title: "拆成一题一卡（预览确认）",
+      title: isCloze ? "拆成多张小挖空卡（预览确认）" : "拆成一题一卡（预览确认）",
       body,
       okText: `拆成 ${specs.length} 张卡`,
       cancelText: "不拆了",
@@ -6001,7 +6107,9 @@ export class NoteView {
         this.#cb.onSetReviewRetryGap?.(nextGap);
         progress.title = `剩余数含本轮要重考的卡；想起来了才减，卡壳了会${retryGapText(nextGap)}`;
         const hintEl = wrap.querySelector<HTMLElement>('[data-role="study-hint"]');
-        if (hintEl) hintEl.textContent = `空格翻面 · 1 想起 · 2 卡壳（${retryGapText(nextGap)}） · Z 撤销判断`;
+        const curCard = this.#studyCard();
+        const isClozeNow = curCard ? studyCardType(curCard) === "cloze" : false;
+        if (hintEl) hintEl.textContent = reviewFootHint(isClozeNow, nextGap);
         const stuckBtnEl = wrap.querySelector<HTMLButtonElement>('[data-role="review-stuck"]');
         if (stuckBtnEl) stuckBtnEl.title = `没想起来或漏要点：明天再来，并在本轮${retryGapText(nextGap)}`;
       });
@@ -6133,18 +6241,44 @@ export class NoteView {
       undoBtn.disabled = this.#reviewUndo.length === 0;
       undoBtn.addEventListener("click", () => this.undoReviewJudgment());
 
-      hint.textContent = `空格翻面 · 1 想起 · 2 卡壳（${curGap < 0 ? "自动回队尾" : retryGapText(curGap)}） · Z 撤销判断`;
+      hint.textContent = reviewFootHint(type === "cloze", curGap);
       foot.append(knownBtn, stuckBtn, undoBtn, flipBtn, eyeBtn, kwBtn, starBtn, hint);
     } else {
       hint.textContent =
         type === "cloze"
-          ? "点 ▢ 逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
+          ? "点空位逐个揭示 · 空格 全部揭示 · ← → 切换 · Esc 退出"
           : card.parenOpen
             ? "空格 / 点卡片翻面 · 自测遮词点一下单揭 · ← → 换卡"
             : holes > 0
               ? "空格 / 点卡片翻面 · 背面（▢）点一下单揭 · ← → 换卡"
               : "空格 / 点击卡片 翻面 · ← → 切换 · Esc 退出";
-      foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
+      if (type === "cloze") {
+        const firstCharBtn = document.createElement("button");
+        firstCharBtn.type = "button";
+        firstCharBtn.className = "mm-btn mm-btn-sm";
+        firstCharBtn.dataset.role = "cloze-first-char";
+        firstCharBtn.textContent = "首字提示";
+        firstCharBtn.title = "遮住时每个空只露第一个字当线索，想不起再点开整词";
+        firstCharBtn.style.display = holes > 0 ? "" : "none";
+        firstCharBtn.classList.toggle("on", Boolean(s.clozeFirstChar));
+        firstCharBtn.addEventListener("click", () => {
+          s.clozeFirstChar = !s.clozeFirstChar;
+          firstCharBtn.classList.toggle("on", Boolean(s.clozeFirstChar));
+          this.#refreshFrontCloze();
+        });
+
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "mm-btn mm-btn-sm primary mm-cloze-next";
+        nextBtn.dataset.role = "cloze-next";
+        nextBtn.textContent = "下一张 →";
+        nextBtn.title = "背完这张切到下一张（→ 方向键同效）";
+        nextBtn.disabled = s.index >= cards.length - 1;
+        nextBtn.addEventListener("click", () => this.#navStudy(1));
+        foot.append(starBtn, eyeBtn, firstCharBtn, flipBtn, nextBtn, hint);
+      } else {
+        foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
+      }
     }
 
     wrap.append(bar, stage, foot);
@@ -6173,11 +6307,13 @@ export class NoteView {
 
       const faceHint = document.createElement("div");
       faceHint.className = "mm-study-face-hint";
-      faceHint.textContent = "点 ▢ 只揭示那一处 · 点空白处全部揭示";
+      faceHint.textContent = "点空位只揭那一处 · 点卡片空白全部揭示 / 收起";
 
       face.append(body, faceHint);
       face.addEventListener("click", (e) => {
-        if ((e.target as HTMLElement).closest(".mm-cloze")) return;
+        if ((e.target as HTMLElement).closest(".mm-cloze, button, a, input, textarea")) return;
+        const sel = window.getSelection();
+        if (sel && sel.toString().trim()) return;
         this.#toggleRevealAll();
       });
 
@@ -6263,16 +6399,18 @@ export class NoteView {
     if (card.question.trim()) {
       const context = document.createElement("div");
       context.className = "mm-study-context";
-      context.textContent = card.question;
+      this.#appendMarks(context, card, "question", {
+        maskKw: false,
+        maskHide: false,
+        holes: false,
+        keyPrefix: "ctx",
+      });
       body.append(context);
     }
 
     const text = document.createElement("div");
     text.className = "mm-study-text";
-    this.#appendCloze(text, card, {
-      revealAll: Boolean(s?.allRevealed),
-      interactive: true,
-    });
+    this.#appendClozeView(text, card, { mode: "study" });
     body.append(text);
   }
 
@@ -6332,19 +6470,180 @@ export class NoteView {
     body.append(answer);
   }
 
-  #appendCloze(
+  /**
+   * 统一挖空视图渲染：「（）」挖空胶囊（去外壳揭示 / 编号遮罩）+【关键词】/〖隐藏〗 + 行首短标签加粗。
+   * 洞键按「洞在 card.answer 中的全局序号」生成，即使被【】切成多段也不会重号连坐。
+   */
+  #appendClozeView(
     parent: HTMLElement,
-    card: Pick<Card, "id" | "answer">,
-    opts: { revealAll: boolean; interactive: boolean },
+    card: Card,
+    opts: {
+      mode: "reader" | "selftest" | "study";
+      opened?: Set<number>;
+      onToggleSelftest?: (globalIdx: number) => void;
+    },
   ): void {
-    appendClozeText(parent, card.answer, {
-      revealed: (i) =>
-        opts.revealAll || Boolean(this.#study?.revealed.has(`${card.id}:${i}`)),
-      interactive: opts.interactive,
-      onToggle: (i) => this.#toggleHole(card, `${card.id}:${i}`),
-      title: (revealed) =>
-        revealed ? (opts.interactive ? "点击遮住" : "已揭示") : "点击揭示",
+    const isStudy = opts.mode === "study";
+    const s = isStudy ? this.#study : null;
+    const allHoles = findHoles(card.answer);
+    const globalIndexOf = (absOffset: number): number => {
+      for (let k = 0; k < allHoles.length; k++) {
+        if (allHoles[k]!.start === absOffset) return k;
+      }
+      return -1;
+    };
+    const leadRanges = findLeadLabelRanges(card.answer);
+    const keyPrefix = `${card.id}:cm`;
+    const refreshStudy = (): void => this.#refreshFrontCloze();
+
+    appendMarkText(parent, card.answer, {
+      shown: (i) => (isStudy ? !s?.kwHidden || Boolean(s.kwRevealed.has(`${keyPrefix}:${i}`)) : true),
+      interactive: isStudy ? Boolean(s?.kwHidden) : false,
+      onToggle: (i) => {
+        if (!s) return;
+        const k = `${keyPrefix}:${i}`;
+        if (s.kwRevealed.has(k)) s.kwRevealed.delete(k);
+        else s.kwRevealed.add(k);
+        refreshStudy();
+      },
+      hideShown: (i) =>
+        isStudy ? !s?.hideMasked || Boolean(s.hideRevealed.has(`${keyPrefix}:h${i}`)) : true,
+      hideInteractive: isStudy ? Boolean(s?.hideMasked) : false,
+      onToggleHide: (i) => {
+        if (!s) return;
+        const k = `${keyPrefix}:h${i}`;
+        if (s.hideRevealed.has(k)) s.hideRevealed.delete(k);
+        else s.hideRevealed.add(k);
+        refreshStudy();
+      },
+      plain: (p, t, offset = 0) => {
+        const localLeads = leadRanges
+          .filter((r) => r.start >= offset && r.end <= offset + t.length)
+          .map((r) => ({ start: r.start - offset, end: r.end - offset }));
+        const chunkHoles = findHoles(t);
+        appendClozeText(p, t, {
+          cleanReveal: true,
+          leadRanges: localLeads,
+          revealed: (ci) => {
+            const h = chunkHoles[ci];
+            const gi = h ? globalIndexOf(offset + h.start) : ci;
+            if (opts.mode === "reader") return true;
+            if (opts.mode === "selftest") return Boolean(opts.opened?.has(gi));
+            return Boolean(s && (s.allRevealed || s.revealed.has(`${card.id}:${gi}`)));
+          },
+          maskText: (ci, ans) => {
+            const h = chunkHoles[ci];
+            const gi = h ? globalIndexOf(offset + h.start) : ci;
+            if (isStudy && s?.clozeFirstChar && ans.trim()) {
+              return `${[...ans.trim()][0]!}＿＿`;
+            }
+            return String((gi >= 0 ? gi : ci) + 1);
+          },
+          interactive: opts.mode !== "reader",
+          onToggle: (ci) => {
+            const h = chunkHoles[ci];
+            const gi = h ? globalIndexOf(offset + h.start) : ci;
+            const g = gi >= 0 ? gi : ci;
+            if (opts.mode === "selftest") opts.onToggleSelftest?.(g);
+            else if (isStudy) this.#toggleHole(card, `${card.id}:${g}`);
+          },
+          title: (rev) =>
+            opts.mode === "reader"
+              ? "考点（原文由（）标出）"
+              : opts.mode === "selftest"
+                ? rev ? "点击遮住这一空" : "点击揭示这一空"
+                : rev ? "点击遮住" : "点击揭示",
+        });
+      },
     });
+  }
+
+  /**
+   * 挖空卡阅读区块（桌面阅读卡与手机翻页阅读卡共用）：
+   * 语境条 + 就地「遮住自测」按钮（不进背诵页、不记排期、默认仍是摊开原文）+ 正文胶囊。
+   * 自测开关只局部重绘本区块 DOM，不触发整列表重建，因此不闪屏也不影响滚动位置。
+   */
+  #appendClozeReaderSection(container: HTMLElement, card: Card, textClass: string): void {
+    if (card.question.trim()) {
+      const bar = document.createElement("div");
+      bar.className = "mm-cloze-context-bar";
+      const cap = document.createElement("span");
+      cap.className = "mm-cloze-context-cap";
+      cap.textContent = "语境";
+      const txt = document.createElement("span");
+      txt.className = "mm-cloze-context-text";
+      this.#appendMarks(txt, card, "question", {
+        maskKw: false,
+        maskHide: false,
+        holes: false,
+        keyPrefix: "ctx",
+      });
+      bar.append(cap, txt);
+      container.append(bar);
+    }
+
+    const barRow = document.createElement("div");
+    barRow.className = "mm-cloze-selftest-bar";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "mm-btn mm-btn-sm mm-cloze-selftest-btn";
+    toggleBtn.dataset.role = "cloze-selftest";
+    const status = document.createElement("span");
+    status.className = "mm-cloze-count";
+    barRow.append(toggleBtn, status);
+
+    const textEl = document.createElement("div");
+    textEl.className = textClass;
+    container.append(barRow, textEl);
+
+    const renderLocal = (): void => {
+      const holes = countHoles(card.answer);
+      const selfTest = this.#clozeReaderSelfTest.has(card.id) && holes > 0;
+      const article = container.closest<HTMLElement>(".mm-note-card");
+      if (article) article.dataset.clozeSelftest = selfTest ? "1" : "0";
+      barRow.style.display = holes > 0 ? "" : "none";
+      toggleBtn.textContent = selfTest ? "显示原文" : "遮住自测";
+      toggleBtn.classList.toggle("on", selfTest);
+      toggleBtn.title = selfTest
+        ? "退出本卡就地自测、恢复原文显示（不影响正式背诵与回炉）"
+        : "不进入背诵页，把这张卡的洞就地遮住考自己；点单个空可单独揭晓";
+      const opened = this.#clozeReaderOpened.get(card.id) ?? new Set<number>();
+      status.textContent = selfTest ? `已揭开 ${opened.size} / ${holes} 空 · 点空位单独揭晓` : "";
+      textEl.classList.toggle("selftest", selfTest);
+      replaceChildren(textEl);
+      if (card.answer.trim()) {
+        this.#appendClozeView(textEl, card, {
+          mode: selfTest ? "selftest" : "reader",
+          opened,
+          onToggleSelftest: (gi) => {
+            let set = this.#clozeReaderOpened.get(card.id);
+            if (!set) {
+              set = new Set<number>();
+              this.#clozeReaderOpened.set(card.id, set);
+            }
+            if (set.has(gi)) set.delete(gi);
+            else set.add(gi);
+            renderLocal();
+          },
+        });
+      } else {
+        textEl.textContent = "（这张卡还没有写原文）";
+        textEl.classList.add("mm-feed-empty");
+      }
+    };
+
+    toggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (this.#clozeReaderSelfTest.has(card.id)) {
+        this.#clozeReaderSelfTest.delete(card.id);
+        this.#clozeReaderOpened.delete(card.id);
+      } else {
+        this.#clozeReaderSelfTest.add(card.id);
+        this.#clozeReaderOpened.set(card.id, new Set<number>());
+      }
+      renderLocal();
+    });
+    renderLocal();
   }
 
   /**
@@ -6479,6 +6778,7 @@ export class NoteView {
     s.hideRevealed.clear();
     s.layerStage = 0;
     s.backHidesAll = false;
+    s.clozeFirstChar = false;
   }
 
   /** 当前正在背的那张卡：回炉模式严格按队列游标取 id，与 #renderStudy 的显示口径一致 */
@@ -6490,12 +6790,11 @@ export class NoteView {
     return this.#notebook()?.cards.find((c) => c.id === id) ?? null;
   }
 
-  /** 挖空卡用这个代替翻面：一次揭示所有洞 / 全部收回 */
+  /** 挖空卡用这个代替翻面：全部揭示 / 收起。收起时保留先前手动单揭的洞，不一把清空 */
   #toggleRevealAll(): void {
     const s = this.#study;
     if (!s) return;
     s.allRevealed = !s.allRevealed;
-    s.revealed.clear();
     this.#refreshFrontCloze();
     this.#syncStudyControls();
   }
