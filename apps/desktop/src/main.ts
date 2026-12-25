@@ -124,9 +124,12 @@ import {
   findCenterId,
   hideAll,
   maskProgress,
+  outlinePromptIdSet,
   revealAll,
   revealBranch,
   revealNode,
+  setMaskMode,
+  toggleDirectChildrenReveal,
 } from "../../../packages/core/src/mask/mask.ts";
 import {
   addCard,
@@ -1094,6 +1097,23 @@ function boot(): void {
   maskToolbar.className = "mm-mask-toolbar";
   maskToolbar.style.display = "none";
 
+  const maskModeSel = document.createElement("select");
+  maskModeSel.className = "mm-mask-mode-sel";
+  maskModeSel.dataset.role = "mask-mode";
+  maskModeSel.title = "复习遮罩方式：全遮抽背 / 露出一级目录骨架";
+  maskModeSel.setAttribute("aria-label", "复习遮罩方式");
+  const optMaskAll = document.createElement("option");
+  optMaskAll.value = "maskAll";
+  optMaskAll.textContent = "全遮抽背";
+  const optOutline1 = document.createElement("option");
+  optOutline1.value = "outline1";
+  optOutline1.textContent = "露一级目录";
+  maskModeSel.append(optMaskAll, optOutline1);
+  maskModeSel.addEventListener("change", () => {
+    setMaskMode(mask, maskModeSel.value === "outline1" ? "outline1" : "maskAll");
+    syncFromView();
+  });
+
   const maskAllBtn = document.createElement("button");
   maskAllBtn.className = "mm-btn";
   maskAllBtn.textContent = "全部遮住";
@@ -1118,7 +1138,7 @@ function boot(): void {
   maskHint.className = "mm-mask-hint";
   maskHint.textContent = "单击揭示 · 长按揭示整支";
 
-  maskToolbar.append(maskAllBtn, revealAllBtn, maskInfo, maskHint);
+  maskToolbar.append(maskModeSel, maskAllBtn, revealAllBtn, maskInfo, maskHint);
 
   // 关联总图的常驻操作条：这条图怎么长起来，得一眼看得见，不能埋在右键菜单里。
   // 复习时整条收掉 —— 抽背现场不该同时是编辑现场（和手机上那颗 ＋ 同一套口径）。
@@ -1400,6 +1420,11 @@ function boot(): void {
       onRevealBranch: (id) => {
         const map = mapNow();
         if (map) revealBranch(mask, map, id);
+        syncFromView();
+      },
+      onReviewOutlineClick: (id) => {
+        const map = mapNow();
+        if (map) toggleDirectChildrenReveal(mask, map, id);
         syncFromView();
       },
       onInlineEditCommit: (edit) => commitInlineEdit(edit),
@@ -4468,9 +4493,20 @@ function boot(): void {
 
       if (st.mode === "review" && mask.active) {
         const centerId = findCenterId(map);
-        canvas.setMask(computeMaskMap(mask, map, centerId));
+        canvas.setMask(
+          computeMaskMap(mask, map, centerId),
+          mask.mode === "outline1" ? outlinePromptIdSet(map) : null,
+        );
         const p = maskProgress(mask, map, centerId);
-        setText(maskInfo, `已揭示 ${p.revealed} / ${p.total}`);
+        maskModeSel.value = mask.mode;
+        setText(maskAllBtn, mask.mode === "outline1" ? "只留骨架" : "全部遮住");
+        setText(maskInfo, `已翻开 ${p.revealed} / ${p.total}`);
+        setText(
+          maskHint,
+          mask.mode === "outline1"
+            ? "点目录展开/收起要点 · 点遮卡单揭 · 长按整支"
+            : "单击揭示 · 长按揭示整支",
+        );
         setDisplay(maskToolbar, "");
       } else {
         canvas.setMask(null);

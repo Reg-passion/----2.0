@@ -8,9 +8,12 @@ import {
   hideNode,
   isNodeVisible,
   maskProgress,
+  outlinePromptIdSet,
   revealAll,
   revealBranch,
   revealNode,
+  setMaskMode,
+  toggleDirectChildrenReveal,
   toggleNode,
   type MaskState,
 } from "./mask.ts";
@@ -304,5 +307,104 @@ describe("边界情况", () => {
     activateMask(s);
     revealBranch(s, map, "x");
     expect(s.revealed.has("y")).toBe(true);
+  });
+});
+
+describe("露一级目录骨架模式（outline1）", () => {
+  function deepMap(): MapDoc {
+    return {
+      nodes: [
+        node("root", { raw: 1 }),
+        node("a"), // 一级目录
+        node("a1"), // 二级要点
+        node("a2"),
+        node("a11"), // 三级扩展句
+        node("b"), // 一级目录
+        node("b1"), // 二级要点
+        node("relOnly"), // 只靠关系线连 root，不算目录层
+        node("orphan"), // 孤立卡
+      ],
+      links: [
+        { from: "root", to: "a" },
+        { from: "a", to: "a1" },
+        { from: "a", to: "a2" },
+        { from: "a1", to: "a11" },
+        { from: "root", to: "b" },
+        { from: "b", to: "b1" },
+        { from: "root", to: "relOnly", kind: "relation" },
+      ],
+    };
+  }
+
+  it("默认是 maskAll；切换模式会清空手动翻开记录", () => {
+    const s = createMaskState();
+    expect(s.mode).toBe("maskAll");
+    activateMask(s);
+    revealNode(s, "a1");
+    setMaskMode(s, "outline1");
+    expect(s.mode).toBe("outline1");
+    expect(s.revealed.size).toBe(0);
+  });
+
+  it("中心卡与第1层目录提示词常亮；二级要点、三级扩展句、孤立卡、关系线挂的卡都遮住", () => {
+    const s = createMaskState();
+    activateMask(s);
+    setMaskMode(s, "outline1");
+    const map = deepMap();
+    const vis = computeMaskMap(s, map, "root");
+    expect(vis.get("root")).toBe(true);
+    expect(vis.get("a")).toBe(true);
+    expect(vis.get("b")).toBe(true);
+    expect(vis.get("a1")).toBe(false);
+    expect(vis.get("a2")).toBe(false);
+    expect(vis.get("a11")).toBe(false);
+    expect(vis.get("b1")).toBe(false);
+    expect(vis.get("relOnly")).toBe(false);
+    expect(vis.get("orphan")).toBe(false);
+    expect([...outlinePromptIdSet(map)].sort()).toEqual(["a", "b"]);
+  });
+
+  it("点目录提示卡只展开/收起它的直接子要点，三级扩展句不自动摊开", () => {
+    const s = createMaskState();
+    activateMask(s);
+    setMaskMode(s, "outline1");
+    const map = deepMap();
+    expect(toggleDirectChildrenReveal(s, map, "a")).toBe("revealed");
+    expect(s.revealed.has("a1")).toBe(true);
+    expect(s.revealed.has("a2")).toBe(true);
+    expect(s.revealed.has("a11")).toBe(false); // 三级仍遮
+    expect(s.revealed.has("b1")).toBe(false); // 别的支不受影响
+
+    expect(toggleDirectChildrenReveal(s, map, "a")).toBe("hidden");
+    expect(s.revealed.size).toBe(0);
+  });
+
+  it("目录支只展开了一部分时再点：补全展开；再点一次全收起", () => {
+    const s = createMaskState();
+    activateMask(s);
+    setMaskMode(s, "outline1");
+    const map = deepMap();
+    revealNode(s, "a1"); // 手动点了 a1，a2 还没开
+    expect(toggleDirectChildrenReveal(s, map, "a")).toBe("revealed");
+    expect(s.revealed.has("a1") && s.revealed.has("a2")).toBe(true);
+    expect(toggleDirectChildrenReveal(s, map, "a")).toBe("hidden");
+  });
+
+  it("进度分母只数要背的要点卡：不计中心卡与一级提示词；hideAll 收起后回到纯骨架", () => {
+    const s = createMaskState();
+    activateMask(s);
+    setMaskMode(s, "outline1");
+    const map = deepMap();
+    // 非提示词卡：a1, a2, a11, b1, relOnly, orphan 共 6 张（中心 root 与提示词 a,b 不算分母）
+    expect(maskProgress(s, map, "root")).toEqual({ revealed: 0, total: 6 });
+    toggleDirectChildrenReveal(s, map, "a");
+    toggleDirectChildrenReveal(s, map, "b");
+    expect(maskProgress(s, map, "root").revealed).toBe(3);
+    hideAll(s);
+    expect(maskProgress(s, map, "root").revealed).toBe(0);
+    // 收起后一级目录提示词依旧露着，二级要点重新遮住
+    const vis = computeMaskMap(s, map, "root");
+    expect(vis.get("a") && vis.get("b")).toBe(true);
+    expect(vis.get("a1") && vis.get("b1")).toBe(false);
   });
 });

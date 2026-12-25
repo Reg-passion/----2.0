@@ -16,18 +16,30 @@
 import type { MapDoc, Node } from "../model/db.ts";
 import { buildAdjacency } from "../graph/adjacency.ts";
 import { findAllDescendants } from "../graph/descendants.ts";
-import { findRootId } from "../graph/levels.ts";
+import { findRootId, levelsOf } from "../graph/levels.ts";
+
+/** 复习遮罩方式：maskAll = 全遮抽背；outline1 = 露出一级目录骨架，遮住下面的要点 */
+export type MaskMode = "maskAll" | "outline1";
 
 /** 遮字状态 */
 export interface MaskState {
-  /** 已揭示的节点 id */
+  /** 用户手动点开的节点 id（一级目录提示词不靠这里，靠 mode 规则常亮） */
   revealed: Set<string>;
   /** 是否全部遮住（总开关） */
   active: boolean;
+  /** 复习遮罩方式 */
+  mode: MaskMode;
 }
 
 export function createMaskState(): MaskState {
-  return { revealed: new Set(), active: false };
+  return { revealed: new Set(), active: false, mode: "maskAll" };
+}
+
+/** 切换复习遮罩方式：切换时清空已翻开记录，避免跨模式残留半截揭示 */
+export function setMaskMode(state: MaskState, mode: MaskMode): void {
+  if (state.mode === mode) return;
+  state.mode = mode;
+  state.revealed.clear();
 }
 
 /** 打开遮字：清空揭示记录 */
@@ -112,10 +124,72 @@ export function isNodeVisible(
  */
 export function computeMaskMap(state: MaskState, map: MapDoc, centerId: string | null): Map<string, boolean> {
   const out = new Map<string, boolean>();
+  const prompts = state.mode === "outline1" ? outlinePromptsOf(map) : null;
   for (const n of map.nodes) {
-    out.set(n.id, isNodeVisible(state, n, centerId));
+    const vis =
+      isNodeVisible(state, n, centerId) || (prompts !== null && prompts.has(n.id));
+    out.set(n.id, vis);
   }
   return out;
+}
+
+/**
+ * 骨架目录提示词的节点集合：从中心根出发 BFS 层号恰好为 1 的父子节点。
+ * 排除：中心卡、时期卡（它们本来就一直露着），以及走不到的孤立卡/环卡/关系线挂的卡
+ * （levelsOf 给不可达节点 999 层，只放真正的第 1 层，绝不把散落内容误当目录提示词放出来）。
+ */
+export function outlinePromptIdSet(map: MapDoc): Set<string> {
+  return new Set(outlinePromptsOf(map));
+}
+
+function outlineInfo(map: MapDoc): { prompts: Set<string>; levels: Map<string, number> } {
+  const hit = outlineCache.get(map);
+  if (hit && hit.nodes === map.nodes.length && hit.links === map.links.length) return hit;
+  const levels = levelsOf(map, buildAdjacency(map));
+  const prompts = new Set<string>();
+  for (const n of map.nodes) {
+    if (n.raw === 1 || n.axis === 1) continue;
+    if (levels.get(n.id) === 1) prompts.add(n.id);
+  }
+  const entry = { prompts, levels, nodes: map.nodes.length, links: map.links.length };
+  outlineCache.set(map, entry);
+  return entry;
+}
+
+function outlinePromptsOf(map: MapDoc): Set<string> {
+  return outlineInfo(map).prompts;
+}
+
+const outlineCache = new WeakMap<
+  MapDoc,
+  { prompts: Set<string>; levels: Map<string, number>; nodes: number; links: number }
+>();
+
+/**
+ * 点一级目录提示卡：展开 / 收起它的「直接子节点（下一层要点）」，返回切换后的状态。
+ *   - 只开关直接子节点，不把三、四级扩展句一口气全摊开 —— 正适合练「看目录说出下面几个要点」；
+ *   - 更深细节想看哪条再单点那张遮卡，或长按揭示整支；
+ *   - 若直接子节点已全部展开 → 再点收起（从 revealed 摘掉，不碰其它支）；
+ *   - 部分展开 → 视为没看全，补全展开。
+ */
+export function toggleDirectChildrenReveal(
+  state: MaskState,
+  map: MapDoc,
+  promptId: string,
+): "revealed" | "hidden" | "none" {
+  const adj = buildAdjacency(map);
+  const rawKids = adj.children.get(promptId) ?? [];
+  const kids = rawKids.filter((id) => {
+    const n = adj.byId.get(id);
+    return Boolean(n && n.raw !== 1 && n.axis !== 1);
+  });
+  if (kids.length === 0) return "none";
+  const allOpen = kids.every((id) => state.revealed.has(id));
+  for (const id of kids) {
+    if (allOpen) state.revealed.delete(id);
+    else state.revealed.add(id);
+  }
+  return allOpen ? "hidden" : "revealed";
 }
 
 /**
@@ -131,10 +205,12 @@ export function maskProgress(
 ): { revealed: number; total: number } {
   let total = 0;
   let revealed = 0;
+  // 露一级目录时，一级提示词是题干骨架不是答案，跟中心卡一样不计入分母
+  const prompts = state.mode === "outline1" ? outlinePromptsOf(map) : null;
 
   for (const n of map.nodes) {
-    // 中心卡与时期卡不算在内：它们是题干，不是要背的内容
     if (alwaysVisible(n, centerId)) continue;
+    if (prompts && prompts.has(n.id)) continue;
     total++;
     if (state.revealed.has(n.id)) revealed++;
   }

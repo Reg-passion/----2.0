@@ -1666,21 +1666,22 @@ body[data-pane="note"] .mm-rail-map-only {
   cursor: pointer;
 }
 
-/* 遮字本体：复习模式下未揭示的卡片把正文糊掉
-   ★ 原实现是 filter: blur(4px)。filter 不给元素开合成层（只有 will-change/transform 这类才开），
-     所以这里不是「上百张纹理」的问题，别按那个理由改。真正的代价是每张卡的文字都要过一次
-     离屏绘制 + 高斯模糊，而复习模式恰恰是「满屏遮字 + 频繁揭示」的场景（揭示一张就重绘一片）。
-     text-shadow 是文字自带的绘制路径，不进离屏、不加通道，视觉上同样是「看得出有一行字、
-     但读不出是什么字」——这正是遮字要的效果。
-   ★ 颜色仍走 --faint：字是真的文本（不是占位块），盖得太死就分不出「这卡有字」和「这卡是空的」。 */
+/* 遮字本体：复习模式下未揭示的卡片把正文彻底遮掉（肉眼绝不能靠残影认出短词）
+   ★ 旧实现是「--faint 浅灰字 + 白底色 text-shadow 2/3/5px」：4–10 字政治短词在 75% 缩放下字模轮廓依然可辨，
+     截图实测能直接读出「半殖民地半封建社会」，等于主动回忆失效（假遮挡）。
+   ★ 现在改「color: transparent 真透明字形 + 居中实心示意条」：
+     文字节点仍在文档流里占位，卡片宽高与揭示前完全一致（揭示不跳版），字本身 alpha=0 一点不透；
+     示意条用 em 高度随字号设置自动缩放、不占布局尺寸，同时一眼分得清「这卡藏了内容」和「空卡」；
+     纯背景填充，不走 filter: blur 离屏高斯模糊，保持频繁揭示时的绘制性能。 */
 .mm-node.masked .mm-node-text,
 .mm-node.masked .mm-node-side {
   user-select: none;
-  color: var(--faint);
-  text-shadow:
-    0 0 2px var(--surface),
-    0 0 3px var(--surface),
-    0 0 5px var(--surface);
+  color: transparent;
+  text-shadow: none;
+  background-image: linear-gradient(var(--line-soft), var(--line-soft));
+  background-repeat: no-repeat;
+  background-position: center center;
+  background-size: 48px 0.85em;
 }
 
 .mm-node.masked::before {
@@ -2122,6 +2123,8 @@ body[data-pane="note"] .mm-rail-map-only {
   transform: translateX(-50%);
   z-index: 7;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: var(--s-2);
   /* 绝对定位 + left:50% 的自适应宽度只有半个画布宽，窄屏会把一行挤成三行；
@@ -2161,6 +2164,29 @@ body[data-pane="note"] .mm-rail-map-only {
   border-color: var(--inkbar-line-hi);
   background: var(--inkbar-bg-hi);
   color: var(--on-solid);
+}
+
+/* 深色浮条上的原生下拉：下拉列表项在 Windows 上用白底，得把字色压回深色 */
+.mm-mask-mode-sel {
+  height: 24px;
+  padding: 0 var(--s-1);
+  border: 1px solid var(--inkbar-line);
+  border-radius: 6px;
+  background: var(--inkbar-bg);
+  color: var(--on-dark);
+  font-size: var(--fs-micro);
+}
+
+.mm-mask-mode-sel option {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+/* 露一级目录：骨架提示卡描一圈主题色细环，提示「可点我展开/收起」 */
+.mm-node.outline-prompt {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  cursor: pointer;
 }
 
 .mm-mask-info {

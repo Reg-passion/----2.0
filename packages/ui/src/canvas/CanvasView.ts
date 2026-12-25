@@ -132,6 +132,8 @@ export interface CanvasCallbacks {
   onRevealNode?: (id: string) => void;
   /** 复习模式：长按被遮的卡片（揭示整支） */
   onRevealBranch?: (id: string) => void;
+  /** 复习模式「露一级目录」：单击一级目录提示卡（展开 / 收起它的直接要点） */
+  onReviewOutlineClick?: (id: string) => void;
   /** 内联编辑提交；返回下一步要编辑的位置（连续建图） */
   onInlineEditCommit?: (edit: InlineEditCommit) => InlineEditNext | null | void;
 }
@@ -374,6 +376,8 @@ export class CanvasView {
   #selectedId: string | null = null;
   /** 遮字状态：nodeId -> 是否可见；null = 不遮 */
   #mask: Map<string, boolean> | null = null;
+  /** 复习「露一级目录」模式下的提示卡 id（点了展开/收起直接要点） */
+  #outlinePrompts: Set<string> = new Set();
   /** 长按标记：长按已经触发过，mouseup 时不要再当单击处理 */
   #longPressed = false;
   /** 长按计时器 */
@@ -880,9 +884,10 @@ export class CanvasView {
    *
    * @param visibility Map<nodeId, 是否可见>；null 表示不遮
    */
-  setMask(visibility: Map<string, boolean> | null): void {
+  setMask(visibility: Map<string, boolean> | null, outlinePrompts?: Set<string> | null): void {
     this.#mask = visibility;
     this.#reviewMode = visibility !== null;
+    this.#outlinePrompts = visibility !== null && outlinePrompts ? outlinePrompts : new Set();
     this.canvas.classList.toggle("review", this.#reviewMode);
     if (this.#reviewMode) {
       this.#cancelLinkDrag();
@@ -894,6 +899,7 @@ export class CanvasView {
     for (const [id, el] of this.#nodeEls) {
       const visible = visibility?.get(id) ?? true;
       el.classList.toggle("masked", !visible);
+      el.classList.toggle("outline-prompt", this.#outlinePrompts.has(id));
       if (!visible) anyMasked = true;
     }
     this.canvas.classList.toggle("masking", visibility !== null && anyMasked);
@@ -3335,6 +3341,11 @@ export class CanvasView {
 
     if (!drag.moved) {
       const el = this.#nodeEls.get(drag.id);
+      // 露一级目录：目录提示卡本身是露着的，点它 = 展开/收起它的直接要点
+      if (el?.classList.contains("outline-prompt")) {
+        this.#callbacks.onReviewOutlineClick?.(drag.id);
+        return;
+      }
       if (this.#shouldRevealOnClick(drag.id, el, this.#isAxis(drag.id))) {
         this.#callbacks.onRevealNode?.(drag.id);
         return;
@@ -3576,6 +3587,13 @@ export class CanvasView {
 
       if (!moved) {
         const el = this.#nodeEls.get(id);
+
+        // ①' 露一级目录：露着的目录提示卡单击即展开/收起直接要点（不需要先选中再点）
+        if (el?.classList.contains("outline-prompt")) {
+          if (!this.#longPressed) this.#callbacks.onReviewOutlineClick?.(id);
+          this.#longPressed = false;
+          return;
+        }
 
         // ① 遮字态下点击：首击只选中，再击揭示这一张（长按已经处理过整支，不再重复）
         if (el?.classList.contains("masked")) {
