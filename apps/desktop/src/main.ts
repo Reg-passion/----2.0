@@ -159,6 +159,7 @@ import {
   REVIEW_STORAGE_KEY,
   applyReviewResult,
   enrollCards,
+  mergeReviewEntriesOnDedupe,
   normalizeReviewBook,
   selectDueCardIds,
   selectStuckCardIds,
@@ -166,6 +167,10 @@ import {
   unenrolledCardIds,
   type ReviewBook,
 } from "../../../packages/core/src/notes/reviewSchedule.ts";
+import {
+  applyDuplicateMerge,
+  type DedupeMergeChoice,
+} from "../../../packages/core/src/notes/dedupe.ts";
 import {
   cardIdsOf,
   cardsOfNode,
@@ -1576,6 +1581,32 @@ function boot(): void {
           if (note) changed = applyCardRepairs(note, ops);
         });
         return changed;
+      },
+      onMergeDuplicateCards: (
+        choices: DedupeMergeChoice[],
+        subjectId: string,
+      ): { removedCards: number; migratedRefs: number } => {
+        let out = { removedCards: 0, migratedRefs: 0, removedIds: [] as string[] };
+        // 记撤销（record 默认 true）：先搬节点挂卡引用再删卡全在这一次 draft 里，Ctrl+Z 一步整体退回
+        mutateDB((db) => {
+          const subject = subjectOf(subjectId, db);
+          const note = noteOf(subjectId, db);
+          if (!subject || !note) return;
+          out = applyDuplicateMerge(note, subject, choices);
+        });
+        if (out.removedCards > 0) {
+          cardPeek.close();
+          // 回炉排期（独立存储）同步并到各组保留卡名下：不丢卡壳记录、不推迟到期
+          const removedSet = new Set(out.removedIds);
+          for (const ch of choices) {
+            const mine = ch.removeIds.filter((id) => removedSet.has(id));
+            if (mine.length) {
+              reviewBook = mergeReviewEntriesOnDedupe(reviewBook, ch.keepId, mine);
+            }
+          }
+          saveReviewBook();
+        }
+        return { removedCards: out.removedCards, migratedRefs: out.migratedRefs };
       },
       onReviewSummary: (subjectId: string, chapterId: string | null) => {
         const cards = reviewScopeCards(subjectId, chapterId);

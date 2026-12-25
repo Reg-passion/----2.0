@@ -2887,3 +2887,110 @@
     max-height: 40dvh;
   }
 }
+
+/* ── 卡库安全查重合并弹窗（panelDialog 加 .mm-modal-dedupe 放宽宽度） ── */
+.mm-modal.mm-modal-dedupe {
+  max-width: 680px;
+  max-height: 84vh;
+}
+
+.mm-dedupe-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  padding-right: 4px;
+}
+
+.mm-dedupe-intro,
+.mm-dedupe-foot-note {
+  font-size: var(--fs-small);
+  line-height: 1.6;
+  color: var(--faint);
+}
+
+.mm-dedupe-group {
+  border: 1px solid var(--line);
+  border-radius: var(--r-3, 10px);
+  background: var(--surface);
+  padding: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.mm-dedupe-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2);
+  font-size: var(--fs-ui);
+  color: var(--ink);
+}
+
+.mm-dedupe-group-head span {
+  font-size: var(--fs-small);
+  color: var(--faint);
+}
+
+.mm-dedupe-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--paper);
+  cursor: pointer;
+}
+
+.mm-dedupe-opt.mm-selected {
+  border-color: var(--ink);
+  background: var(--panel);
+}
+
+.mm-dedupe-opt > input[type="radio"] {
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+
+@supports (accent-color: auto) {
+  .mm-dedupe-opt.mm-selected {
+  border-color: var(--ink);
+  background: var(--panel);
+}
+
+.mm-dedupe-opt > input[type="radio"] {
+    accent-color: var(--ink);
+  }
+}
+
+.mm-dedupe-opt-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mm-dedupe-meta {
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mm-dedupe-line {
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mm-dedupe-sites {
+  font-size: var(--fs-micro);
+  color: var(--faint);
+  line-height: 1.5;
+}

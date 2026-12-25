@@ -66,6 +66,8 @@ interface MountSpec {
   onMounted?: (mask: HTMLElement) => void;
   /** 关闭前收尾（摘监听、摘浮动按钮） */
   onDispose?: () => void;
+  /** 额外加在 .mm-modal 面板上的类名（用于个别弹窗放宽宽度） */
+  panelClass?: string;
 }
 
 function mount(spec: MountSpec): void {
@@ -73,6 +75,7 @@ function mount(spec: MountSpec): void {
 
   const panel = document.createElement("div");
   panel.className = "mm-modal mm-modal-prompt";
+  if (spec.panelClass) panel.classList.add(spec.panelClass);
   panel.setAttribute("role", "dialog");
   panel.setAttribute("aria-modal", "true");
 
@@ -394,6 +397,8 @@ export interface PanelOptions {
   cancelText?: string;
   /** 打开后焦点落在哪颗按钮；正文里有输入框时自己再 focus */
   focus?: "ok" | "cancel";
+  /** 额外加在 .mm-modal 面板上的类名（用于个别弹窗放宽宽度） */
+  panelClass?: string;
 }
 
 /**
@@ -412,6 +417,7 @@ export function panelDialog(opts: PanelOptions): Promise<boolean> {
       danger: false,
       focus: opts.focus ?? "ok",
       enterSubmits: "never",
+      panelClass: opts.panelClass,
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
     });

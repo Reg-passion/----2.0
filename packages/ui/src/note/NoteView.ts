@@ -42,6 +42,10 @@ import {
   type CardRepairOp,
 } from "../../../core/src/notes/repair.ts";
 import {
+  findDuplicateGroups,
+  type DedupeMergeChoice,
+} from "../../../core/src/notes/dedupe.ts";
+import {
   createReviewQueue,
   isQueueFinished,
   reviewQueueProgress,
@@ -133,6 +137,11 @@ export interface NoteViewCallbacks {
   onSortCardsByStar?: (subjectId: string) => void;
   /** 批量修卡（空挖空卡转问答、清星标等）：main 在一次 mutateDB 里落库，只占一步撤销；返回实际改动张数 */
   onRepairCards?: (ops: CardRepairOp[], subjectId: string) => number;
+  /** 安全查重合并：先迁移节点挂卡引用再删被合并卡，整批一次写库（可 Ctrl+Z 一步撤销） */
+  onMergeDuplicateCards?: (
+    choices: DedupeMergeChoice[],
+    subjectId: string,
+  ) => { removedCards: number; migratedRefs: number };
   /** 回炉排期概览：今日到期 due、顽固池 stuck、未入池 unenrolled（不做掌握度评分） */
   onReviewSummary?: (
     subjectId: string,
@@ -809,6 +818,8 @@ export class NoteView {
       this.#updateHead();
       // 列表不重建的那条路：文本还是要跟着库走，否则撤销之后屏上留着旧字
       if (book) this.#syncFields(book);
+      // 文本改动 / 撤销合并可能改变重复组数（结构签名不含文本），同步一下工具栏查重按钮
+      this.#syncSortTools();
     }
   }
 
@@ -1997,6 +2008,16 @@ export class NoteView {
     pickBtn.setAttribute("aria-label", pickBtn.title);
     pickBtn.addEventListener("click", () => this.#enterSelection());
 
+    const dedupeTool = document.createElement("button");
+    dedupeTool.type = "button";
+    dedupeTool.className = "mm-card-icon-btn mm-feed-tool mm-dedupe-feed-btn";
+    dedupeTool.textContent = "查";
+    const initDupGroups = book && this.#currentSubject() ? findDuplicateGroups(book, this.#currentSubject()!) : [];
+    dedupeTool.style.display = initDupGroups.length > 0 ? "" : "none";
+    dedupeTool.title = "查重合并重复卡（保留导图挂接）";
+    dedupeTool.setAttribute("aria-label", dedupeTool.title);
+    dedupeTool.addEventListener("click", () => void this.#openDedupeMergeDialog());
+
     const sortTool = document.createElement("button");
     sortTool.type = "button";
     sortTool.className = "mm-card-icon-btn mm-feed-tool mm-sort-star-btn";
@@ -2009,7 +2030,7 @@ export class NoteView {
       this.#cb.onSortCardsByStar?.(this.#owningSid());
     });
 
-    feedTools.append(searchBtn, sortTool, pickBtn);
+    feedTools.append(searchBtn, dedupeTool, sortTool, pickBtn);
     actions.prepend(feedTools);
     head.append(heading, actions);
     return head;
@@ -2290,11 +2311,23 @@ export class NoteView {
     repairBtn.title = "把标了挖空但没写（）的卡一次性转成问答卡，背的时候先想后看";
     repairBtn.addEventListener("click", () => void this.#openEmptyClozeRepairDialog());
 
+    const dedupeBtn = document.createElement("button");
+    dedupeBtn.type = "button";
+    dedupeBtn.className = "mm-btn mm-dedupe-btn";
+    const initialSubject = this.#currentSubject();
+    const initialDupCount =
+      initialSubject ? findDuplicateGroups(book, initialSubject).length : 0;
+    dedupeBtn.textContent = initialDupCount > 0 ? `查重 (${initialDupCount})` : "查重";
+    dedupeBtn.style.display = initialDupCount > 0 ? "" : "none";
+    dedupeBtn.title =
+      "把问题和答案文字相同的重复卡合并：保留卡的原文不动，导图上的挂卡引用自动转过去，Ctrl+Z 可撤销";
+    dedupeBtn.addEventListener("click", () => void this.#openDedupeMergeDialog());
+
     const hint = document.createElement("span");
     hint.className = "mm-note-toolbar-hint";
     hint.textContent = "遮洞（关键词）背面自动遮 · 关键词【】 · 隐藏〖〗";
 
-    toolbar.append(addBasic, addCloze, sortBtn, repairBtn, hint);
+    toolbar.append(addBasic, addCloze, sortBtn, repairBtn, dedupeBtn, hint);
     this.#syncSortTools();
 
     const list = document.createElement("div");
@@ -3314,7 +3347,7 @@ export class NoteView {
     return starBtn;
   }
 
-  /** 「一键整理 / 修复空挖空卡」：库里有对应目标才可点（星标不进结构签名，列表不重画，得手动同步） */
+  /** 「一键整理 / 修复空挖空卡 / 查重」：库里有对应目标才显示或可点（列表不重建时手动同步） */
   #syncSortTools(): void {
     const note = this.#notebook();
     const hasStar = !!note && note.cards.some((c) => c.star);
@@ -3325,6 +3358,16 @@ export class NoteView {
     for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-repair-empty-btn")) {
       el.textContent = emptyCount > 0 ? `修复空挖空 (${emptyCount})` : "修复空挖空";
       el.style.display = emptyCount > 0 ? "" : "none";
+    }
+    const subject = this.#currentSubject();
+    const dupGroups = note && subject ? findDuplicateGroups(note, subject) : [];
+    for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-dedupe-btn")) {
+      el.textContent = dupGroups.length > 0 ? `查重 (${dupGroups.length})` : "查重";
+      el.style.display = dupGroups.length > 0 ? "" : "none";
+    }
+    for (const el of this.pane.querySelectorAll<HTMLButtonElement>(".mm-dedupe-feed-btn")) {
+      el.style.display = dupGroups.length > 0 ? "" : "none";
+      el.title = dupGroups.length > 0 ? `查重合并重复卡（发现 ${dupGroups.length} 组重复）` : "查重合并重复卡（保留导图挂接）";
     }
   }
 
@@ -3429,6 +3472,155 @@ export class NoteView {
     const changed = this.#cb.onRepairCards?.(ops, this.#owningSid()) ?? 0;
     this.#syncSortTools();
     await alertDialog(`已修复 ${changed} 张卡（空挖空卡已转为问答卡）。`, "修复完成");
+  }
+
+  /**
+   * 安全查重合并弹窗：每组单选「保留哪张」（radio 天然保证一组最多选一个），
+   * 展示原文（含括号挖空位置）、卡型、星标、分组与导图挂接位置，用户确认后才执行。
+   */
+  async #openDedupeMergeDialog(): Promise<void> {
+    this.flush();
+    const note = this.#notebook();
+    const subject = this.#currentSubject();
+    if (!note || !subject) return;
+    const groups = findDuplicateGroups(note, subject);
+    const removeTotal = groups.reduce((sum, g) => sum + (g.members.length - 1), 0);
+    if (groups.length === 0 || removeTotal === 0) {
+      await alertDialog("当前卡库没有发现内容重复的卡片。", "查重合并");
+      return;
+    }
+
+    const chapterName = (cid?: string): string => {
+      if (!cid) return "未分章";
+      const ch = chaptersOf(note).find((c) => c.id === cid);
+      return ch ? ch.name : "未分章";
+    };
+
+    const body = document.createElement("div");
+    body.className = "mm-dedupe-body";
+
+    const intro = document.createElement("div");
+    intro.className = "mm-dedupe-intro";
+    intro.textContent =
+      "只列「问题与答案文字完全一致」的卡（忽略（）挖空位置、【】/〖〗标记、空白与标点差异）；答案相同但问法不同的不列入。";
+    body.append(intro);
+
+    const groupBoxes: Array<{ group: (typeof groups)[number]; idx: number }> = [];
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi]!;
+      groupBoxes.push({ group: g, idx: gi });
+      const box = document.createElement("div");
+      box.className = "mm-dedupe-group";
+      box.dataset.groupIndex = String(gi);
+
+      const gHead = document.createElement("div");
+      gHead.className = "mm-dedupe-group-head";
+      const gTitle = document.createElement("strong");
+      gTitle.textContent = `第 ${gi + 1} 组 · ${g.members.length} 张重复`;
+      const gSub = document.createElement("span");
+      gSub.textContent = `保留 1 张，删除其余 ${g.members.length - 1} 张`;
+      gHead.append(gTitle, gSub);
+      box.append(gHead);
+
+      for (const m of g.members) {
+        const label = document.createElement("label");
+        const isChecked = m.card.id === g.keepCardId;
+        label.className = isChecked ? "mm-dedupe-opt mm-selected" : "mm-dedupe-opt";
+        label.dataset.keepOption = m.card.id;
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = `mm-dedupe-keep-${gi}`;
+        radio.value = m.card.id;
+        radio.checked = isChecked;
+
+        const txt = document.createElement("div");
+        txt.className = "mm-dedupe-opt-text";
+        const meta = document.createElement("div");
+        meta.className = "mm-dedupe-meta";
+        const typeLabel = cardType(m.card) === "cloze" ? "挖空卡" : "问答卡";
+        const starLabel = m.card.star === 2 ? " · ★★双星" : m.card.star ? " · ★星标" : "";
+        meta.textContent = `卡库第 ${m.index + 1} 张 · ${typeLabel}${starLabel} · ${chapterName(m.card.chapterId)} · ${
+          m.refCount > 0 ? `挂图 ${m.refCount} 处` : "未挂图"
+        }`;
+        txt.append(meta);
+
+        if (m.card.question.trim()) {
+          const qLine = document.createElement("div");
+          qLine.className = "mm-dedupe-line";
+          qLine.textContent = `问：${m.card.question}`;
+          txt.append(qLine);
+        }
+        const aLine = document.createElement("div");
+        aLine.className = "mm-dedupe-line mm-dedupe-answer";
+        aLine.textContent = `答：${m.card.answer}`;
+        txt.append(aLine);
+
+        if (m.siteHints.length > 0) {
+          const sLine = document.createElement("div");
+          sLine.className = "mm-dedupe-sites";
+          sLine.textContent = `挂在：${m.siteHints.join("、")}${
+            m.refCount > m.siteHints.length ? " 等" : ""
+          }`;
+          txt.append(sLine);
+        }
+
+        label.append(radio, txt);
+        box.append(label);
+      }
+      body.append(box);
+    }
+
+    const footNote = document.createElement("div");
+    footNote.className = "mm-dedupe-foot-note";
+    footNote.textContent =
+      "合并后：保留卡原文与分组不变；被删卡的导图挂接全部转到保留卡（不丢挂接、不重复）；星标取最大；回炉排期取更早到期。";
+    body.append(footNote);
+
+    // 不用 :has()（守 Chrome 80）：radio 变化时手动同步所在选项行的高亮类
+    body.addEventListener("change", (ev) => {
+      const target = ev.target;
+      if (!(target instanceof HTMLInputElement) || target.type !== "radio") return;
+      for (const opt of body.querySelectorAll<HTMLElement>(".mm-dedupe-opt")) {
+        const r = opt.querySelector<HTMLInputElement>('input[type="radio"]');
+        opt.classList.toggle("mm-selected", Boolean(r && r.checked));
+      }
+    });
+
+    const ok = await panelDialog({
+      title: `卡库查重合并（${groups.length} 组重复）`,
+      body,
+      okText: `合并并删除 ${removeTotal} 张重复卡`,
+      cancelText: "取消",
+      focus: "cancel",
+      panelClass: "mm-modal-dedupe",
+    });
+    if (!ok) return;
+
+    // 弹窗期间卡库若有新改动，执行器内部会按最新卡库与内容一致性再校验一次
+    this.flush();
+    const choices: DedupeMergeChoice[] = [];
+    for (const { group, idx } of groupBoxes) {
+      const checked = body.querySelector<HTMLInputElement>(
+        `input[name="mm-dedupe-keep-${idx}"]:checked`,
+      );
+      const keepId = checked ? checked.value : group.keepCardId;
+      choices.push({
+        keepId,
+        removeIds: group.members.map((m) => m.card.id).filter((id) => id !== keepId),
+      });
+    }
+
+    const res = this.#cb.onMergeDuplicateCards?.(choices, this.#owningSid()) ?? {
+      removedCards: 0,
+      migratedRefs: 0,
+    };
+    this.#syncSortTools();
+    await alertDialog(
+      res.removedCards > 0
+        ? `已合并清理 ${res.removedCards} 张重复卡，迁移 ${res.migratedRefs} 处导图挂接。需要反悔可按 Ctrl+Z 一步撤销。`
+        : "没有执行合并（相关卡片在弹窗期间已发生变化，或所选卡不存在）。",
+      "查重完成",
+    );
   }
 
   #renderCardRow(card: Card, index: number, total: number, visibleIds?: string[]): HTMLElement {

@@ -211,3 +211,41 @@ export function unenrolledCardIds(
   }
   return out;
 }
+
+/** 两条排期并成一条：due 取更早的那天（不推迟复习）；stuck 取最大值（不丢卡壳历史） */
+function mergeTwoEntries(a: ReviewEntry, b: ReviewEntry): ReviewEntry {
+  let base = a;
+  if (b.due < a.due) base = b;
+  else if (b.due === a.due) {
+    if (b.stuck !== a.stuck) base = b.stuck > a.stuck ? b : a;
+    else if (b.level !== a.level) base = b.level > a.level ? b : a;
+  }
+  const other = base === a ? b : a;
+  return {
+    level: base.level,
+    due: base.due,
+    lastDay: base.lastDay > other.lastDay ? base.lastDay : other.lastDay,
+    stuck: Math.max(a.stuck, b.stuck),
+  };
+}
+
+/**
+ * 查重合并删卡后迁移回炉排期（纯函数，返回新簿，不修改入参）：
+ * 被删卡的排期并到保留卡名下；被删卡名下的键删除，不留孤儿。
+ */
+export function mergeReviewEntriesOnDedupe(
+  book: ReviewBook,
+  keepId: string,
+  removedIds: readonly string[],
+): ReviewBook {
+  const items: Record<string, ReviewEntry> = { ...book.items };
+  for (const rid of removedIds) {
+    if (!rid || rid === keepId) continue;
+    const src = items[rid];
+    if (!src) continue;
+    const dst = items[keepId];
+    items[keepId] = dst ? mergeTwoEntries(dst, src) : src;
+    delete items[rid];
+  }
+  return { schema: 1, items };
+}
