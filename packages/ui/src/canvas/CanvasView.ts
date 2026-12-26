@@ -135,6 +135,13 @@ export interface CanvasCallbacks {
 export interface CanvasOptions {
   root: HTMLElement;
   callbacks?: CanvasCallbacks;
+  /**
+   * 内嵌在弹窗里的画布（如「编辑助记小导图」画板）：
+   * 包住本画布的弹窗不算遮挡浮层，不因此禁掉滚轮缩放和触屏手势；
+   * 只有在比本画布更上层的弹窗（不包含本画布 wrap 的 mask）或菜单浮层开着时才判遮挡。
+   * 主画布不传此项，默认行为保持不变。
+   */
+  embedded?: boolean;
 }
 
 /** 卡片最小尺寸（与原版 CSS 一致） */
@@ -591,6 +598,7 @@ export class CanvasView {
 
   constructor(opts: CanvasOptions) {
     this.#callbacks = opts.callbacks ?? {};
+    this.#embedded = opts.embedded === true;
 
     this.wrap = document.createElement("div");
     this.wrap.className = "mm-canvas-wrap";
@@ -766,6 +774,9 @@ export class CanvasView {
   /** 有浮层盖在画布上（菜单/弹窗/底部抽屉/卡片预览）的缓存值 */
   #overlayOpenCache = false;
   #overlayWatch: MutationObserver | null = null;
+  #embedded = false;
+  /** #applySpace 执行次数计数：给内联编辑「一次提交只补一趟空间」做去重，不参与渲染逻辑 */
+  #spaceVersion = 0;
 
   #overlayOpen(): boolean {
     // 触摸/滚轮事件里直接 document.querySelector 四选择器要每次全 DOM 扫一遍。
@@ -787,6 +798,15 @@ export class CanvasView {
   }
 
   #computeOverlayOpen(): boolean {
+    if (this.#embedded) {
+      if (document.querySelector(".mm-context-menu, .mm-sheet-mask, .mm-card-peek") !== null) return true;
+      const masks = document.querySelectorAll(".mm-modal-mask");
+      for (let i = 0; i < masks.length; i++) {
+        const m = masks[i];
+        if (m && !m.contains(this.wrap)) return true;
+      }
+      return false;
+    }
     return document.querySelector(".mm-modal-mask, .mm-context-menu, .mm-sheet-mask, .mm-card-peek") !== null;
   }
 
@@ -1191,9 +1211,10 @@ export class CanvasView {
    *
    * 输入期间不写 DB：空内容按 Esc / 失焦就消失，不会留下空白节点。
    */
-  startNewNode(x: number, y: number, parentId: string | null = null, axis = false): void {
+  startNewNode(x: number, y: number, parentId: string | null = null, axis = false, chained = false): void {
     this.#finishEdit("done");
-    if (isPhoneLayout()) this.#centerForEditing(Math.round(x) + 100, Math.round(y) + 15);
+    // 连续 Enter / Tab 接续建新卡时不再每次居中抬缩放：否则手机/窄屏上一路按 Enter 会一路把 zoom 拉回 1 倍、镜头猛跳
+    if (!chained && isPhoneLayout()) this.#centerForEditing(Math.round(x) + 100, Math.round(y) + 15);
 
     const el = document.createElement("div");
     el.className = "mm-node ghost editing";
@@ -1947,6 +1968,7 @@ export class CanvasView {
     // 这里校准一次镜像，否则 #idealScroll 还按旧的大滚动值算内容坐标，点击会落偏。
     // 只在重绘、缩放收尾、编辑框收起这类低频路径上读一次，不进每帧热路径。
     this.#syncScrollFromDom();
+    this.#spaceVersion++;
 
     // 尺寸 / viewBox 都写到最新了：清掉待补标记，
     // 免得 #settleZoom / #endPan 收尾时又白跑一次 #applySpace。
@@ -2165,12 +2187,26 @@ export class CanvasView {
     const st = this.#edit;
     if (!st) return;
 
+    const spaceBefore = this.#spaceVersion;
+    // 临时卡的空间收缩延后到本次提交收尾统一补：避免「拆临时卡收空间 → 回调 render 算空间 → 新卡 #beginEdit 再撑空间」连跑三趟。
+    const ghostAnchor = st.ghost ? this.#viewportAnchor() : null;
     const text = st.textarea.value;
     this.#edit = null;
-    this.#removeEditorDom(st);
+    this.#removeEditorDom(st, true);
+
+    const settleSpace = (): void => {
+      // 回调 render/setData 或新开的编辑器已经重算过空间时就不再重算；否则把临时卡留下的空间一次性收回去。
+      if (this.#spaceVersion === spaceBefore) {
+        this.#applySpace();
+        this.#restoreAnchor(ghostAnchor);
+      }
+    };
 
     // 新卡片没有内容 = 直接取消，不写 DB、不产生撤销记录
-    if (st.nodeId == null && !text.trim()) return;
+    if (st.nodeId == null && !text.trim()) {
+      settleSpace();
+      return;
+    }
 
     const next = this.#callbacks.onInlineEditCommit?.({
       nodeId: st.nodeId,
@@ -2181,10 +2217,14 @@ export class CanvasView {
       action,
       axis: st.axis,
     });
-    if (!next) return;
+    if (!next) {
+      settleSpace();
+      return;
+    }
 
     if (next.nodeId) this.startEditNode(next.nodeId);
-    else this.startNewNode(next.x, next.y, next.parentId, Boolean(next.axis));
+    else this.startNewNode(next.x, next.y, next.parentId, Boolean(next.axis), true);
+    settleSpace();
   }
 
   #cancelEdit(): void {
@@ -2194,12 +2234,16 @@ export class CanvasView {
     this.#removeEditorDom(st);
   }
 
-  #removeEditorDom(st: EditState): void {
+  #removeEditorDom(st: EditState, deferGhostSpace = false): void {
     st.textarea.remove();
     st.el.querySelector(".mm-node-edit-hint")?.remove();
     st.el.querySelector(".mm-node-edit-actions")?.remove();
     st.el.classList.remove("editing");
     if (!st.ghost) return;
+    if (deferGhostSpace) {
+      st.el.remove();
+      return;
+    }
     // 临时卡曾经参与内容包围盒：缩回空间会让画布尺寸和内容偏移一起变。
     // 先把视口对着的内容点记下来，缩完再钉回去，别让整张图跳一下。
     const anchor = this.#viewportAnchor();

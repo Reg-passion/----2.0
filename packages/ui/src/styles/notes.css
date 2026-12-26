@@ -1240,15 +1240,28 @@
   border-radius: 2px;
 }
 
-/* 隐藏标记〖〗 编辑态：和关键词同一块底色，不另加字重/字距，否则和 textarea 错位 */
+/* 隐藏标记〖〗 编辑态：不涂底色、不改字色，和普通字完全一样；括号仍隐形占位 */
 .mm-kw-edit.hide {
-  background: var(--kw-bg);
-  color: var(--kw-ink);
+  background: transparent;
+  color: inherit;
 }
 
 /* 括号隐形但占位，保证折行与 textarea 完全一致 */
 .mm-kw-bracket {
   visibility: hidden;
+}
+
+/* 隐藏编辑态：收起的「……」胶囊（展开的原文直接走普通正文，不染色、不加底色）。
+   只改底色/字色/圆角，严禁 padding/margin/font-weight/字距，否则与 textarea 逐字错位 */
+.mm-edit-mask-closed {
+  background: #dce9fb;
+  color: #3b64a8;
+  border-radius: 4px;
+}
+
+:root[data-theme="dark"] .mm-edit-mask-closed {
+  background: #263c5c;
+  color: #a9cdf7;
 }
 
 .mm-kw-float {
@@ -1560,13 +1573,6 @@
   color: var(--dim);
 }
 
-.mm-study-warning {
-  font-size: var(--fs-small);
-  line-height: var(--lh-ui);
-  color: var(--danger);
-  text-align: center;
-}
-
 .mm-study-done-card {
   background: var(--paper);
   color: var(--ink);
@@ -1831,10 +1837,14 @@
   opacity: 1;
 }
 
-/* 隐藏标记〖〗：落态和关键词共用底色；收成 ▢ 时用虚线底边提示「点一下能看」 */
+/* 隐藏标记〖〗：展开显示原文时和普通正文一致（不上底色、不变字色、不加粗）；
+   只有遮住（.masked，▢ 占位）时才用虚线底边提示「点一下能看」 */
 .mm-kw.hide {
-  background: var(--kw-bg);
-  color: var(--kw-ink);
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
 }
 
 .mm-kw.hide.masked {
@@ -2623,19 +2633,6 @@
     word-break: break-word;
   }
 
-  .mm-feed-a.mm-feed-layered {
-    white-space: normal;
-  }
-
-  .mm-feed-a.mm-feed-layered .mm-layer-summary,
-  .mm-feed-a.mm-feed-layered .mm-layer-point-main {
-    font-size: calc(var(--fs-lead) * var(--fit, 1));
-  }
-
-  .mm-feed-a.mm-feed-layered .mm-layer-point-detail {
-    font-size: calc(var(--fs-body) * var(--fit, 1));
-  }
-
   .mm-feed-a {
     font-size: calc(var(--fs-lead) * var(--fit, 1));
     line-height: var(--lh-body);
@@ -2650,16 +2647,7 @@
     border-top: 1px solid var(--line-soft);
   }
 
-  /* 挖空卡的「材料」一段：上下文，不是要背的东西 */
-  .mm-feed-context {
-    font-size: calc(var(--fs-ui) * var(--fit, 1));
-    line-height: var(--lh-ui);
-    color: var(--dim);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .mm-feed-empty {
+    .mm-feed-empty {
     font-size: var(--fs-body);
     font-weight: 400;
     color: var(--dim);
@@ -3133,7 +3121,7 @@
   line-height: 1.5;
 }
 
-/* ─────────────────────────── 分层卡：阅读态、分区编辑与骨架背诵共用版式 ─────────────────────────── */
+/* ─────────────────────────── 卡库阅读卡与拆卡编辑共用版式 ─────────────────────────── */
 
 .mm-lib-reader-body {
   margin-top: var(--s-2);
@@ -3157,11 +3145,29 @@
   overflow-wrap: break-word;
 }
 
-.mm-lib-reader-context {
-  font-size: var(--fs-small);
-  line-height: 1.5;
-  color: var(--dim);
-  margin-bottom: var(--s-2);
+/* 卡库阅读卡里的隐藏段：默认收成「……」提示这里藏着一段；点开后文字回原样，留一条淡底线表示还能点回去 */
+.mm-lib-hide {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  border-bottom: 1px dotted var(--kw-ink);
+}
+
+.mm-lib-hide.masked {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-bottom: 1px dashed var(--dim);
+  border-radius: var(--r-1);
+  background: var(--kw-bg);
+  color: var(--kw-ink);
+  font-weight: 600;
+  letter-spacing: 1px;
+  line-height: 1.45;
+}
+
+.mm-lib-hide.masked:hover {
+  border-bottom-color: var(--kw-ink);
 }
 
 .mm-layer-tag {
@@ -3172,114 +3178,6 @@
   color: var(--accent-strong);
   font-size: var(--fs-small);
   font-weight: 600;
-}
-
-.mm-layer-summary {
-  margin-top: var(--s-3);
-  padding: var(--s-2) 10px;
-  border-left: 3px solid var(--accent);
-  border-radius: var(--r-2);
-  background: var(--paper);
-  color: var(--ink);
-  font-size: var(--fs-body);
-  line-height: 1.6;
-}
-
-.mm-card-peek-layered .mm-layer-summary:first-child {
-  margin-top: var(--s-2);
-}
-
-.mm-card-peek-layered .mm-layer-cap {
-  margin-right: 4px;
-}
-
-.mm-layer-cap {
-  display: inline-block;
-  margin-right: var(--s-2);
-  color: var(--accent-strong);
-  font-size: var(--fs-small);
-  font-weight: 600;
-}
-
-.mm-layer-points {
-  margin-top: var(--s-2);
-}
-
-.mm-layer-point {
-  padding: var(--s-2) 0;
-  border-top: 1px solid var(--line-soft);
-}
-
-.mm-layer-point:first-child {
-  border-top: none;
-}
-
-.mm-layer-point-head {
-  display: flex;
-  align-items: flex-start;
-}
-
-.mm-layer-point-no {
-  flex: 0 0 22px;
-  height: 22px;
-  margin-right: var(--s-2);
-  border-radius: var(--r-2);
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  font-size: var(--fs-small);
-  font-weight: 600;
-  line-height: 22px;
-  text-align: center;
-}
-
-.mm-layer-point-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: var(--fs-body);
-  line-height: 1.6;
-  color: var(--ink);
-}
-
-.mm-layer-point-label {
-  margin-right: var(--s-2);
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.mm-layer-point-label:not(:empty)::after {
-  content: "：";
-  font-weight: 600;
-}
-
-.mm-layer-point-detail {
-  margin: 6px 0 0 30px;
-  padding-left: 10px;
-  border-left: 2px solid var(--line);
-  color: var(--ink);
-  font-size: var(--fs-body);
-  line-height: var(--lh-body);
-}
-
-.mm-layer-detail-toggle {
-  margin: 4px 0 4px 30px;
-}
-
-.mm-layer-extra-wrap {
-  margin-top: var(--s-2);
-}
-
-.mm-layer-extra {
-  margin-top: var(--s-2);
-  padding: var(--s-2) 10px;
-  border: 1px dashed var(--line);
-  border-radius: var(--r-2);
-  color: var(--ink);
-  font-size: var(--fs-small);
-  line-height: 1.55;
-}
-
-.mm-layer-extra-wrap > .mm-layer-extra-toggle {
-  margin-top: var(--s-2);
 }
 
 /* 回炉顶栏的卡壳重考间隔下拉：用 margin 不用 flex gap，Chrome 80–83 也不丢间距 */
@@ -3302,31 +3200,6 @@
   font-size: var(--fs-small);
 }
 
-/* 分区制卡编辑框 */
-.mm-layer-editor-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: var(--s-2);
-  margin-bottom: var(--s-1);
-}
-
-.mm-layer-mode-btns {
-  display: flex;
-}
-
-.mm-layer-mode-btns .mm-btn + .mm-btn {
-  margin-left: 6px;
-}
-
-.mm-layer-mode-btns .mm-btn.on {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-solid);
-  opacity: 1;
-  cursor: default;
-}
-
 .mm-layer-field-cap {
   margin: 6px 0 4px;
   color: var(--dim);
@@ -3337,61 +3210,6 @@
   resize: none;
   overflow: hidden;
   min-height: 36px;
-}
-
-.mm-layer-points-edit {
-  margin-top: var(--s-2);
-}
-
-.mm-layer-point-edit {
-  margin-bottom: var(--s-2);
-  padding: var(--s-2);
-  border: 1px solid var(--line-soft);
-  border-radius: var(--r-2);
-  background: var(--paper);
-}
-
-.mm-layer-point-edit-head {
-  display: flex;
-  align-items: center;
-  margin-bottom: 6px;
-}
-
-.mm-layer-point-edit-head .mm-card-icon-btn {
-  flex: 0 0 26px;
-  margin-left: 2px;
-}
-
-.mm-layer-label-input {
-  width: auto;
-  flex: 0 1 210px;
-  min-width: 100px;
-  font-weight: 600;
-}
-
-.mm-layer-detail-box,
-.mm-layer-extra-box {
-  margin-top: 6px;
-  font-size: var(--fs-small);
-}
-
-.mm-layer-detail-box > summary,
-.mm-layer-extra-box > summary {
-  padding: 4px 0;
-  color: var(--dim);
-  cursor: pointer;
-  user-select: none;
-}
-
-.mm-layer-detail-box textarea,
-.mm-layer-extra-box textarea {
-  margin-top: 4px;
-}
-
-.mm-layer-extra-box {
-  padding: 6px 8px;
-  border: 1px dashed var(--line);
-  border-radius: var(--r-2);
 }
 
 .mm-layer-draft-summary {
@@ -3439,11 +3257,6 @@
 }
 
 @media (max-width: 760px) {
-  .mm-layer-label-input {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
   /* 手机背诵：翻页圆钮悬浮靠边，卡面吃满整行宽；筛选钮压成一行横滑不挤占卡高 */
   .mm-study-bar {
     flex-wrap: wrap;
@@ -3502,12 +3315,467 @@
   .mm-card-nav.next {
     right: 2px;
   }
+}
 
-  .mm-layer-point-detail {
-    margin-left: 0;
+/* ═══════════ 背骨架问答卡：背面得分句 + 补充展开 + 手势 ═══════════ */
+.mm-study-card {
+  position: relative;
+}
+
+.mm-skel-back {
+  cursor: default;
+  touch-action: pan-y;
+}
+
+.mm-flip-back.mm-skel-back .mm-flip-body.mm-skel-body {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 0;
+  padding-bottom: var(--s-4);
+}
+
+.mm-skel-body .mm-type-badge {
+  margin-bottom: var(--s-2);
+}
+
+.mm-skel-swiping {
+  transition: transform 80ms linear;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mm-skel-circle-flash {
+  animation: mm-skel-flash 650ms ease;
+}
+
+@keyframes mm-skel-flash {
+  0% { background-color: transparent; }
+  30% { background-color: var(--accent-soft); }
+  100% { background-color: transparent; }
+}
+
+/* 右上角「🧠 助记」：浮在 3D 翻牌上方（translateZ 抬出翻牌平面，防被背面盖住） */
+.mm-card-map-btn {
+  position: absolute;
+  top: var(--s-3);
+  right: var(--s-4);
+  z-index: 40;
+  transform: translateZ(40px);
+  background: var(--panel);
+  border-color: var(--accent-line);
+  box-shadow: var(--el-1);
+  white-space: nowrap;
+}
+
+/* ═══════════ 思维导图空间（全屏助记空间，只读 + 折叠/遮助记） ═══════════ */
+.mm-modal-mask.mm-cms-mask {
+  z-index: 1150;
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+  background: var(--bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mm-card-map-space {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.mm-cms-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding: var(--s-3) var(--s-5);
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.mm-cms-back {
+  flex: 0 0 auto;
+  margin-right: var(--s-4);
+}
+
+.mm-cms-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-cms-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--line) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.mm-cms-viewport:active {
+  cursor: grabbing;
+}
+
+.mm-cms-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+
+.mm-cms-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.mm-cms-edge {
+  fill: none;
+  stroke: var(--accent-line);
+  stroke-width: 2;
+}
+
+.mm-cms-node {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 14px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-3);
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--el-1);
+  font-size: 15px;
+  line-height: 1.4;
+  text-align: center;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.mm-cms-node.root {
+  background: var(--accent-strong);
+  color: var(--panel);
+  border-color: var(--accent-strong);
+  font-weight: 700;
+  font-size: 17px;
+  border-radius: var(--r-4);
+}
+
+.mm-cms-node.hook {
+  border-color: var(--accent-line);
+  background: var(--panel);
+  font-weight: 600;
+}
+
+.mm-cms-node.leaf {
+  background: var(--accent-soft);
+  border-color: var(--line);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.mm-cms-node.masked {
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  border-style: dashed;
+}
+
+.mm-cms-node.collapsed {
+  border-color: var(--accent-strong);
+}
+
+.mm-cms-node-text {
+  pointer-events: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.mm-cms-node-badge {
+  position: absolute;
+  right: -8px;
+  bottom: -8px;
+  min-width: 20px;
+  height: 20px;
+  line-height: 18px;
+  border-radius: var(--r-full);
+  background: var(--accent-strong);
+  color: var(--panel);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 2px solid var(--bg);
+}
+
+.mm-cms-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: var(--s-3) var(--s-5) calc(var(--s-3) + env(safe-area-inset-bottom, 0px));
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+.mm-cms-mask-btn.on {
+  background: var(--accent-strong);
+  color: var(--panel);
+  border-color: var(--accent-strong);
+}
+
+.mm-cms-fit-btn {
+  margin-left: var(--s-2);
+}
+
+.mm-cms-hint {
+  margin-left: var(--s-4);
+  color: var(--dim);
+  font-size: var(--fs-small);
+}
+
+/* ═══════════ 卡库手改小导图弹窗 ═══════════ */
+.mm-modal.mm-modal-card-map-edit {
+  max-width: 820px;
+  width: 100%;
+  max-height: 92vh;
+  max-height: 92dvh;
+  animation: none;
+}
+
+/* 画板内连续操作时不做全屏背景模糊重算（半透明底色仍在） */
+.mm-modal-mask.mm-board-modal-mask {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 外层弹窗不再单独滚动：只有画布自身一块滚动区，消除「双层滚动」 */
+.mm-modal.mm-modal-card-map-edit > .mm-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.mm-cm-edit {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.mm-cm-edit-intro {
+  font-size: var(--fs-small);
+  color: var(--ink-2);
+  line-height: 1.6;
+  margin-bottom: var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  background: var(--accent-soft);
+  border-radius: var(--r-2);
+}
+
+.mm-cm-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: var(--s-3);
+}
+
+.mm-cm-edit-actions > * {
+  margin-right: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+
+.mm-cm-edit-status {
+  font-size: var(--fs-small);
+  color: var(--dim);
+  line-height: 1.5;
+  margin-bottom: var(--s-2);
+  min-height: 1.5em;
+  word-break: break-word;
+}
+
+/* 真画板：复用主画布 CanvasView（.mm-canvas-wrap 是 flex:1），自动占满弹窗剩余高度 */
+.mm-cm-board {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 260px;
+  max-height: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r-3);
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.mm-cm-board.removed .mm-canvas-wrap,
+.mm-cm-board.removed .mm-link-chain-hint {
+  visibility: hidden;
+}
+
+.mm-cm-board-removed {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  font-size: var(--fs-small);
+  line-height: 1.7;
+  color: var(--ink-2);
+  background: var(--bg);
+}
+
+.mm-cm-remove-btn {
+  margin-left: 4px;
+}
+
+@media (max-width: 760px) {
+  .mm-modal-mask.mm-cms-mask {
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
   }
 
-  .mm-layer-detail-toggle {
-    margin-left: 0;
+  .mm-cms-bar {
+    padding: var(--s-2) var(--s-3);
   }
+
+  .mm-cms-back {
+    margin-right: var(--s-2);
+  }
+
+  .mm-cms-foot {
+    padding: var(--s-2) var(--s-3) calc(var(--s-2) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .mm-cms-hint {
+    margin-left: 0;
+    margin-top: 4px;
+    width: 100%;
+    font-size: var(--fs-micro);
+  }
+
+  .mm-card-map-btn {
+    top: var(--s-2);
+    right: var(--s-2);
+    font-size: var(--fs-micro);
+  }
+
+  .mm-modal.mm-modal-card-map-edit {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+
+  .mm-cm-board {
+    min-height: 200px;
+  }
+}
+
+/* 背骨架手势保护：纵向仍允许滚长答案，横向滑动不被浏览器前进后退手势抢走 */
+.mm-study-card {
+  touch-action: pan-y;
+  overscroll-behavior-x: none;
+}
+
+/* 短助记钩子不折成「3 字 + 1 字」两行 */
+.mm-cms-node.hook .mm-cms-node-text {
+  white-space: nowrap;
+}
+
+/* 骨架背面右上角「助记」按钮不压题干文字：题干右侧让出按钮宽度 */
+.mm-skel-back .mm-study-context {
+  padding-right: 92px;
+}
+.mm-card-map-btn {
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--el-2, 0 2px 8px rgba(0,0,0,.08));
+}
+
+/* 助记空间顶部：题干与一句话总纲提示卡（遮住助记时也保留，作为回忆线索） */
+.mm-cms-brief {
+  flex: 0 0 auto;
+  margin: 10px 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  max-height: 27vh;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.mm-cms-brief-q {
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 5px;
+}
+
+.mm-cms-brief-label {
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-bottom: 2px;
+}
+
+.mm-cms-brief-line {
+  color: var(--ink-2);
+}
+
+/* 骨架背面只露得分句时，首行避开右上角「🧠 助记」按钮 */
+.mm-skel-back .mm-flip-body.mm-skel-body {
+  padding-top: 48px;
+}
+
+@media (max-width: 760px) {
+  /* 手机上两侧悬浮 ‹ › 压住卡片文字，改用左右滑换卡 */
+  .mm-study-stage > .mm-card-nav {
+    display: none !important;
+  }
+}
+
+/* 助记空间「遮住/放出助记」激活态高对比：深底白字，不被通用按钮色压住 */
+.mm-cms-mask-btn.on {
+  background: #1f2328 !important;
+  color: #ffffff !important;
+  border-color: #1f2328 !important;
+}
+html[data-theme="dark"] .mm-cms-mask-btn.on {
+  background: #e6edf3 !important;
+  color: #0d1117 !important;
+  border-color: #e6edf3 !important;
 }

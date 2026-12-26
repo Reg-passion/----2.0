@@ -67,24 +67,35 @@ describe("normalizeSettings", () => {
     expect(normalizeSettings({ theme: "dark", fontSize: "lg" })).toEqual({
       theme: "dark",
       fontSize: "lg",
+      libShowHidden: false,
     });
   });
 
   it("缺字段 / 非对象回默认", () => {
-    expect(normalizeSettings(null)).toEqual({ theme: "light", fontSize: "md" });
-    expect(normalizeSettings("垃圾")).toEqual({ theme: "light", fontSize: "md" });
-    expect(normalizeSettings({})).toEqual({ theme: "light", fontSize: "md" });
+    expect(normalizeSettings(null)).toEqual({ theme: "light", fontSize: "md", libShowHidden: false });
+    expect(normalizeSettings("垃圾")).toEqual({ theme: "light", fontSize: "md", libShowHidden: false });
+    expect(normalizeSettings({})).toEqual({ theme: "light", fontSize: "md", libShowHidden: false });
   });
 
   it("认不出的枚举值回默认，不连带拖坏另一个字段", () => {
     expect(normalizeSettings({ theme: "nonsense", fontSize: "sm" })).toEqual({
       theme: "light",
       fontSize: "sm",
+      libShowHidden: false,
     });
     expect(normalizeSettings({ theme: 42, fontSize: "特大" })).toEqual({
       theme: "light",
       fontSize: "md",
+      libShowHidden: false,
     });
+  });
+
+  it("卡库隐藏内容默认不显示（收成……）；只有明确 true 才露原文，旧存档缺键也回默认", () => {
+    expect(normalizeSettings({}).libShowHidden).toBe(false);
+    expect(normalizeSettings({ libShowHidden: false }).libShowHidden).toBe(false);
+    expect(normalizeSettings({ libShowHidden: true }).libShowHidden).toBe(true);
+    expect(normalizeSettings({ libShowHidden: "是" }).libShowHidden).toBe(false);
+    expect(normalizeSettings({ libShowHidden: 1 }).libShowHidden).toBe(false);
   });
 });
 

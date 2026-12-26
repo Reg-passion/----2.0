@@ -73,7 +73,7 @@ import {
   setMaskMode,
   toggleDirectChildrenReveal,
 } from "../../../packages/core/src/mask/mask.ts";
-import { addCard, assignToChapter, chaptersOf, createCard, createChapter, deleteChapter as deleteNoteChapter, ensureNotebook, moveCard, moveCardTo, notebookOf, removeCard, renameChapter, setCardType, sortCardsByStar, toggleCardStar, transferCards, updateCardAnswer, updateCardQuestion } from "../../../packages/core/src/notes/notes.ts";
+import { addCard, assignToChapter, cardsInChapter, chaptersOf, createCard, createChapter, deleteChapter as deleteNoteChapter, ensureNotebook, moveCard, moveCardTo, notebookOf, removeCard, renameChapter, setCardType, sortCardsByStar, toggleCardStar, transferCards, updateCardAnswer, updateCardQuestion } from "../../../packages/core/src/notes/notes.ts";
 import { applyCardRepairs, type CardRepairOp } from "../../../packages/core/src/notes/repair.ts";
 import { applyCardSplit } from "../../../packages/core/src/notes/splitCard.ts";
 import { REVIEW_PREFS_STORAGE_KEY, REVIEW_STORAGE_KEY, addDaysToDayStr, applyReviewResult, countCardsDueByDay, enrollCards, mergeReviewEntriesOnDedupe, normalizeReviewBook, normalizeReviewPrefs, restoreReviewEntry, selectDueCardIds, selectNewCardIdsToEnroll, selectStuckCardIds, summarizeReviewScope, todayDayStr, type ReviewBook, type ReviewEntry, type ReviewPrefs } from "../../../packages/core/src/notes/reviewSchedule.ts";
@@ -121,7 +121,8 @@ import { icon } from "./icons.ts";
 import { demoDB } from "./demoData.ts";
 
 import { subjectsOf, defaultDeckChapter, blocksToCards, overviewSources, segmentOfChapter, sweepAllOverviews } from "./dataHelpers.ts";
-import { setText, setDisplay, setDisabled, mobileBtn, phoneNavBtn, railAddRow, noBranchCardsAlert } from "./uiBasics.ts";
+import { setText, setDisplay, setDisabled, mobileBtn, railAddRow, noBranchCardsAlert } from "./uiBasics.ts";
+import { createAppPanels, type AppPanels } from "./appPanels.ts";
 import { createHistoryController, type UndoScope } from "./historyController.ts";
 import { createImportExportController } from "./importExportController.ts";
 
@@ -727,29 +728,29 @@ function boot(): void {
   mapTools.className = "mm-map-tools";
   mapTools.append(sep1, tidyBtn, shapeBtn, sep2, zoomGroup, fitBtn);
 
-  // 外观对两个模块都生效，所以放在 mapTools 外面，切到笔记页也留着
-  const appearance = document.createElement("div");
-  appearance.className = "mm-tool-group";
+  // 外观（深浅色/字号）统一收进「设置」面板；顶栏只留编辑与导图高频工具
+  tools.append(mapTools, historyGroup);
+  // 手机左上「☰」= 学科与章节目录抽屉；右上「⚙」= 设置（桌面与手机统一入口）
+  const phoneMenuBtn = document.createElement("button");
+  phoneMenuBtn.type = "button";
+  phoneMenuBtn.className = "mm-icon-btn mm-phone-top-menu";
+  phoneMenuBtn.title = "学科与章节目录";
+  phoneMenuBtn.setAttribute("aria-label", "学科与章节目录");
+  phoneMenuBtn.setAttribute("aria-expanded", "false");
+  phoneMenuBtn.append(icon("menu"));
 
-  const themeBtn = document.createElement("button");
-  themeBtn.type = "button";
-  themeBtn.className = "mm-icon-btn";
-  themeBtn.setAttribute("aria-label", "切换深浅色");
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "mm-icon-btn mm-settings-btn";
+  settingsBtn.title = "设置";
+  settingsBtn.setAttribute("aria-label", "设置");
+  settingsBtn.append(icon("settings"));
 
-  const fontField = document.createElement("label");
-  fontField.className = "mm-field";
-  const fontFieldLabel = document.createElement("span");
-  fontFieldLabel.className = "mm-field-label";
-  fontFieldLabel.textContent = "字号";
-  const fontSelect = document.createElement("select");
-  fontSelect.className = "mm-select mm-select-font";
-  fontSelect.setAttribute("aria-label", "界面字号");
-  fontSelect.append(new Option("小", "sm"), new Option("标准", "md"), new Option("大", "lg"));
-  fontField.append(fontFieldLabel, fontSelect);
-  appearance.append(themeBtn, fontField);
+  topbar.append(phoneMenuBtn, railToggle, brand, tabs, crumb, saveState, spacer, searchBtn, settingsBtn, reviewBtn, tools);
 
-  tools.append(mapTools, historyGroup, appearance);
-  topbar.append(railToggle, brand, tabs, crumb, saveState, spacer, searchBtn, reviewBtn, tools);
+  // 面板控制器与上次渲染页签（提前声明，初次 renderNow 时已初始化，不在 TDZ）
+  let panels: AppPanels | null = null;
+  let lastTopbarPane: string | null = null;
 
   const main = document.createElement("div");
   main.className = "mm-main";
@@ -911,64 +912,75 @@ function boot(): void {
 
   // ── 手机端：底部操作条 + 导轨抽屉遮罩 ──
   // 操作条是 body 的 flex 子项，不浮在画布上，键盘弹出时也不会挡住内容。
+  // ── 手机底部导航：导图 4 格「排版 / 新建 / 视图 / 设置」，笔记 3 格「选章 / 新建 / 设置」 ──
   const mobileBar = document.createElement("nav");
   mobileBar.className = "mm-mobile-bar";
-  mobileBar.setAttribute("aria-label", "移动端操作");
+  mobileBar.setAttribute("aria-label", "底部导航");
+  const mobileBtn1 = mobileBtn("layout", "排版");
+  mobileBtn1.dataset.role = "mb-primary-tool";
+  const mobileBtn2 = mobileBtn("plus", "新建", "mm-mobile-fab");
+  mobileBtn2.dataset.role = "mb-create";
+  const mobileBtn3 = mobileBtn("eye", "视图");
+  mobileBtn3.dataset.role = "mb-view";
+  const mobileMoreBtn = mobileBtn("settings", "设置");
+  mobileMoreBtn.dataset.role = "mb-settings";
+  const mobileBtn1Label = mobileBtn1.querySelector<HTMLElement>(".mm-mobile-label")!;
+  const mobileBtn2Label = mobileBtn2.querySelector<HTMLElement>(".mm-mobile-label")!;
+  const mobileMoreLabel = mobileMoreBtn.querySelector<HTMLElement>(".mm-mobile-label")!;
+  mobileBar.append(mobileBtn1, mobileBtn2, mobileBtn3, mobileMoreBtn);
 
-  const mobileRailBtn = mobileBtn("rail", "目录");
-  const mobileUndoBtn = mobileBtn("undo", "撤销");
-  const mobileRedoBtn = mobileBtn("redo", "重做");
-  const mobileAddBtn = mobileBtn("plus", "添加", "primary mm-mobile-fab");
-  const mobileAddLabel = mobileAddBtn.querySelector<HTMLElement>(".mm-mobile-label")!;
-  const mobileMoreBtn = mobileBtn("more", "更多");
-  mobileUndoBtn.disabled = true;
-  mobileRedoBtn.disabled = true;
-  mobileBar.append(mobileRailBtn, mobileUndoBtn, mobileAddBtn, mobileRedoBtn, mobileMoreBtn);
-
-  // 手机上图总是比屏幕大：看全局、回到正在看的那张卡，得有个常驻出口，
-  // 不能藏进菜单里（藏进去就等于没有）。
-
-  const phoneNav = document.createElement("div");
-  phoneNav.className = "mm-phone-nav";
-  phoneNav.append(
-    phoneNavBtn("center", "回到中心", () => {
-      const id = viewStore.get().selectedNodeId;
-      if (id) canvas.centerOnNode(id);
-      else canvas.fit();
-    }),
-    phoneNavBtn("fit", "全览", () => canvas.overview()),
-  );
-  mapPane.append(phoneNav);
-
-  // 进子图 / 关联总图后的常驻出口：回上一层不再需要翻目录。
-  // 桌面上导轨可能收着、手机上是抽屉，都得先翻出来再点「章主图」，把一次返回拆成三步。
+  // 画布左上导航胶囊：返回上一层（子图/总图时） + 当前学科/章节名（点了开目录抽屉）
+  const mapTopLeft = document.createElement("div");
+  mapTopLeft.className = "mm-map-top-left";
+  mapTopLeft.style.display = "none";
   const mapUpBtn = document.createElement("button");
   mapUpBtn.type = "button";
   mapUpBtn.className = "mm-map-up";
-  mapUpBtn.title = "返回章主图（Esc）";
-  mapUpBtn.setAttribute("aria-label", "返回章主图");
+  mapUpBtn.title = "返回上一层（Esc）";
+  mapUpBtn.setAttribute("aria-label", "返回上一层");
   const mapUpLabel = document.createElement("span");
-  mapUpLabel.textContent = "章主图";
+  mapUpLabel.textContent = "返回";
   mapUpBtn.append(icon("back"), mapUpLabel);
-  mapUpBtn.style.display = "none";
   mapUpBtn.addEventListener("click", () => {
     if (overviewNow()) exitOverview();
     else openSubMap(null);
   });
-  mapPane.append(mapUpBtn);
+  const mapPlaceBtn = document.createElement("button");
+  mapPlaceBtn.type = "button";
+  mapPlaceBtn.className = "mm-map-place";
+  mapPlaceBtn.title = "切换学科 / 章节（打开目录）";
+  mapPlaceBtn.setAttribute("aria-label", "切换学科或章节");
+  const mapPlaceLabel = document.createElement("span");
+  mapPlaceLabel.className = "mm-map-place-text";
+  mapPlaceBtn.append(mapPlaceLabel);
+  mapPlaceBtn.addEventListener("click", () => {
+    panels?.close();
+    setMobileRail(true);
+  });
+  mapTopLeft.append(mapUpBtn, mapPlaceBtn);
 
-  // 章 / 子图里回总图的第二个出口：点一下就回总线，不必翻导轨找学科行
-  const mapBusBtn = document.createElement("button");
-  mapBusBtn.type = "button";
-  mapBusBtn.className = "mm-map-up mm-map-bus";
-  mapBusBtn.title = "回到关联总图";
-  mapBusBtn.setAttribute("aria-label", "回到关联总图");
-  const mapBusLabel = document.createElement("span");
-  mapBusLabel.textContent = "总图";
-  mapBusBtn.append(icon("back"), mapBusLabel);
-  mapBusBtn.style.display = "none";
-  mapBusBtn.addEventListener("click", () => openOverview());
-  mapPane.append(mapBusBtn);
+  // 画布底部悬浮撤销 / 重做胶囊（手机导图编辑态专用，桌面用顶栏）
+  const mapUndoBar = document.createElement("div");
+  mapUndoBar.className = "mm-canvas-undo-bar";
+  mapUndoBar.style.display = "none";
+  const canvasUndoBtn = document.createElement("button");
+  canvasUndoBtn.type = "button";
+  canvasUndoBtn.className = "mm-canvas-undo-btn";
+  canvasUndoBtn.dataset.role = "canvas-undo";
+  const cuText = document.createElement("span");
+  cuText.textContent = "撤销";
+  canvasUndoBtn.append(icon("undo"), cuText);
+  const canvasRedoBtn = document.createElement("button");
+  canvasRedoBtn.type = "button";
+  canvasRedoBtn.className = "mm-canvas-undo-btn";
+  canvasRedoBtn.dataset.role = "canvas-redo";
+  const crText = document.createElement("span");
+  crText.textContent = "重做";
+  canvasRedoBtn.append(icon("redo"), crText);
+  canvasUndoBtn.addEventListener("click", () => undo());
+  canvasRedoBtn.addEventListener("click", () => redo());
+  mapUndoBar.append(canvasUndoBtn, canvasRedoBtn);
+  mapPane.append(mapTopLeft, mapUndoBar);
 
   const railScrim = document.createElement("div");
   railScrim.className = "mm-rail-scrim";
@@ -979,19 +991,34 @@ function boot(): void {
   // 构建指纹：界面上看得见当前这一版是哪次构建；页面自己再拿 build.json 比对一次，
   // 发现服务器已有更新的构建就提示刷新（只认指纹，不看版本号）。
   const buildId = document.querySelector<HTMLMetaElement>('meta[name="mm-build"]')?.content ?? "";
+  let manualBuildCheck: ((onDone: (msg: string) => void) => void) | null = null;
   if (buildId) {
-    const buildBadge = document.createElement("span");
-    buildBadge.className = "mm-build-badge";
-    buildBadge.textContent = `构建 ${buildId}`;
-    // 手机上它缩成一个小圆点（CSS 里 text-indent 把字挪出视口），完整指纹从 title 与
-    // aria-label 读 —— 所以 aria-label 不能丢，否则读屏只剩一个空 span。
-    buildBadge.title = `构建 ${buildId}`;
-    buildBadge.setAttribute("aria-label", `构建 ${buildId}`);
-    topbar.append(buildBadge);
     // 启动时比一次，之后页面长时间开着再切回可见时也会复查（3 分钟内节流），
-    // 点右上角构建角标可立即手动查一次。本地 file:// 或离线无 build.json 时静默忽略。
+    // 设置面板里也可手动查一次。本地 file:// 或离线无 build.json 时静默忽略。
     let lastBuildCheckAt = 0;
     let buildCheckInflight = false;
+    const fetchLatestBuildId = (): Promise<string> =>
+      fetch(`./build.json?t=${Date.now()}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((info: unknown) =>
+          info && typeof info === "object" && typeof (info as { id?: unknown }).id === "string"
+            ? (info as { id: string }).id
+            : "",
+        );
+    const showBuildStaleBar = (latest: string): void => {
+      if (document.querySelector(".mm-build-stale")) return;
+      const bar = document.createElement("div");
+      bar.className = "mm-build-stale";
+      bar.setAttribute("role", "alert");
+      bar.textContent = `发现新版构建（${latest.slice(0, 8)}），点此刷新`;
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "mm-build-refresh";
+      refresh.textContent = "刷新页面";
+      refresh.addEventListener("click", () => location.reload());
+      bar.append(refresh);
+      document.body.append(bar);
+    };
     const checkBuildFreshness = (force = false): void => {
       if (document.querySelector(".mm-build-stale")) return;
       const now = Date.now();
@@ -999,35 +1026,33 @@ function boot(): void {
       if (buildCheckInflight) return;
       lastBuildCheckAt = now;
       buildCheckInflight = true;
-      fetch(`./build.json?t=${now}`, { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((info: unknown) => {
+      fetchLatestBuildId()
+        .then((latest) => {
           buildCheckInflight = false;
-          const latest =
-            info && typeof info === "object" && typeof (info as { id?: unknown }).id === "string"
-              ? (info as { id: string }).id
-              : "";
-          if (!latest || latest === buildId || document.querySelector(".mm-build-stale")) return;
-          const bar = document.createElement("div");
-          bar.className = "mm-build-stale";
-          bar.setAttribute("role", "alert");
-          bar.textContent = `页面是旧构建 ${buildId}，最新构建是 ${latest}。`;
-          const refresh = document.createElement("button");
-          refresh.type = "button";
-          refresh.className = "mm-build-refresh";
-          refresh.textContent = "刷新页面";
-          refresh.addEventListener("click", () => location.reload());
-          bar.append(refresh);
-          document.body.append(bar);
+          if (!latest || latest === buildId) return;
+          showBuildStaleBar(latest);
         })
         .catch(() => {
           buildCheckInflight = false;
           lastBuildCheckAt = 0; // 网络抖一下失败后允许下次切回页面马上重试
         });
     };
-    buildBadge.style.cursor = "pointer";
-    buildBadge.title = `构建 ${buildId}（点击检查是否有新版本）`;
-    buildBadge.addEventListener("click", () => checkBuildFreshness(true));
+    manualBuildCheck = (onDone) => {
+      if (document.querySelector(".mm-build-stale")) {
+        onDone("发现新版本，点屏幕上方的刷新提示条即可更新。");
+        return;
+      }
+      fetchLatestBuildId()
+        .then((latest) => {
+          if (latest && latest !== buildId) {
+            showBuildStaleBar(latest);
+            onDone(`发现新版本 ${latest}，点上方提示条刷新即可。`);
+          } else {
+            onDone("已是最新版本。");
+          }
+        })
+        .catch(() => onDone("离线或服务未连接，暂时查不到新版本。"));
+    };
     checkBuildFreshness(true);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") checkBuildFreshness(false);
@@ -1188,6 +1213,7 @@ function boot(): void {
   const noteView = new NoteView({
     root: main,
     callbacks: {
+      getLibShowHidden: () => settingsStore.get().libShowHidden === true,
       onSelectSubject: (sid) => {
         const subject = dbStore.get().subjects[sid];
         if (!subject) return;
@@ -1283,6 +1309,18 @@ function boot(): void {
           const note = noteOf(subjectId, db);
           if (note) setCardType(note, cardId, type);
         }, false, { subjectId, overviewSync: false });
+      },
+      onSaveCardMap: (cardId, map, subjectId) => {
+        // record=true：手改一次小导图是一步可撤销动作（Ctrl+Z 退回上一版小导图）
+        mutateDB((db) => {
+          const note = noteOf(subjectId, db);
+          if (!note || !note.cards.some((c) => c.id === cardId)) return;
+          if (!note.cardMaps) note.cardMaps = {};
+          if (map && map.nodes.length > 0) note.cardMaps[cardId] = map;
+          else delete note.cardMaps[cardId];
+          if (Object.keys(note.cardMaps).length === 0) delete note.cardMaps;
+          note.updatedAt = Date.now();
+        }, true, { subjectId, overviewSync: false });
       },
       onSetParenOpen: (cardId, parenOpen, subjectId) => {
         mutateDB((db) => {
@@ -2419,27 +2457,11 @@ function boot(): void {
       );
     }
 
-    items.push(
-      {
-        label: "导出数据文件…",
-        divider: true,
-        onClick: () => void exportDataFile(),
-      },
-      {
-        label: "导入数据文件…",
-        onClick: () => pickImportFile(),
-      },
-    );
-
-    // 留着底才给这一项：它是「导入」专属的退路
-    for (const entry of preImportEntries()) {
-      items.push({
-        label: entry.label,
-        divider: true,
-        danger: true,
-        onClick: () => void revertImportFlow(entry.snap),
-      });
-    }
+    items.push({
+      label: "设置与备份（导出 / 导入 / 撤回导入）",
+      divider: true,
+      onClick: () => panels?.openSettings(),
+    });
 
     openMenu(rect.left, rect.bottom + 6, items);
   }
@@ -3632,7 +3654,8 @@ function boot(): void {
     const open = railIsOpen();
     document.body.dataset.rail = open ? "on" : "off";
     railToggle.setAttribute("aria-pressed", String(open));
-    mobileRailBtn.setAttribute("aria-expanded", String(phoneQuery.matches && mobileRailOpen));
+    phoneMenuBtn.setAttribute("aria-expanded", String(phoneQuery.matches && mobileRailOpen));
+    phoneMenuBtn.classList.toggle("on", phoneQuery.matches && mobileRailOpen);
     railScrim.setAttribute("aria-hidden", String(!(phoneQuery.matches && mobileRailOpen)));
   }
 
@@ -3766,36 +3789,59 @@ function boot(): void {
     const canRedo = redoStacks[undoScope].length > 0;
     setDisabled(undoBtn, !canUndo);
     setDisabled(redoBtn, !canRedo);
-    setDisabled(mobileUndoBtn, !canUndo);
-    setDisabled(mobileRedoBtn, !canRedo);
+    setDisabled(canvasUndoBtn, !canUndo);
+    setDisabled(canvasRedoBtn, !canRedo);
     paintSaveState();
-    // 中间那颗 FAB 是「就地新建」：导图态加节点，笔记卡库页加卡。
-    // 复习时不给加节点，避免把抽背现场改成编辑现场（笔记态仍可新建，背到一半想记下来是常事）。
-    const onNotesHome = !showMap && phoneQuery.matches && st.notesView === "home";
-    // 造卡台自己就是创建入口，＋在这页是多余的，整颗收掉
-    setDisplay(mobileAddBtn, onNotesHome ? "none" : "");
-    setText(mobileAddLabel, showMap ? "添加" : onNotesHome ? "科目" : "笔记");
-    mobileAddBtn.setAttribute(
-      "aria-label",
-      showMap ? "添加节点" : onNotesHome ? "新建科目" : "新建笔记",
-    );
-    setDisabled(mobileAddBtn, showMap && st.mode === "review");
-    // 手机上笔记首页是造卡台，导轨抽屉（学科/章）在笔记页没有用武之地
-    setDisplay(mobileRailBtn, phoneQuery.matches && !showMap ? "none" : "");
 
     const subject = st.current.subjectId ? db.subjects[st.current.subjectId] ?? null : null;
     const over = st.current.overview === 1;
 
     setDisplay(mapPane, showMap ? "" : "none");
     setDisplay(noteView.pane, showMap ? "none" : "");
-    setDisplay(mapUpBtn, showMap && (st.current.subMapId || over) ? "" : "none");
-    // 总图那头真有东西才给入口，省得点进去是一张空画布
-    const busReady = Boolean(subject?.overview && subject.overview.nodes.length > 0);
-    setDisplay(mapBusBtn, showMap && !over && busReady ? "" : "none");
-    const upLabel = over ? "返回章节" : "章主图";
-    setText(mapUpLabel, upLabel);
+
+    // 页签切换时收掉打开的抽屉/设置/目录，不把上一个面板的浮层带过去
+    if (lastTopbarPane !== null && lastTopbarPane !== st.pane) {
+      panels?.close();
+      if (mobileRailOpen) setMobileRail(false);
+    }
+    lastTopbarPane = st.pane;
+
+    // 左上胶囊导航：子图/总图给「返回」，手机端额外给当前学科章节胶囊
+    setText(mapUpLabel, over ? "返回章节" : "章主图");
+    setDisplay(mapUpBtn, showMap && (over || Boolean(st.current.subMapId)) ? "" : "none");
+    const upLabel = mapUpLabel.textContent ?? "返回";
     mapUpBtn.title = `${upLabel}（Esc）`;
     mapUpBtn.setAttribute("aria-label", upLabel);
+
+    let placeText = subject ? subject.name : "选择学科";
+    if (over) placeText = `${subject ? subject.name + " · " : ""}关联总图`;
+    else {
+      const ch = chapterNow(db);
+      if (ch && subject) placeText = `${subject.name} · ${ch.name}`;
+    }
+    setText(mapPlaceLabel, placeText);
+    setDisplay(
+      mapTopLeft,
+      showMap && st.mode !== "review" && (phoneQuery.matches || over || Boolean(st.current.subMapId))
+        ? ""
+        : "none",
+    );
+    setDisplay(
+      mapUndoBar,
+      showMap && phoneQuery.matches && st.mode === "edit" ? "" : "none",
+    );
+
+    // 底栏按钮文案随面板与模式更新（按钮显隐主要由 CSS 按 pane/mode 控制，不内联覆盖）
+    setText(mobileBtn1Label, showMap ? "排版" : "选章");
+    mobileBtn1.title = showMap ? "排版与布局" : "按章节筛选或直接背某章";
+    mobileBtn1.setAttribute("aria-label", mobileBtn1.title);
+    setText(mobileBtn2Label, "新建");
+    mobileBtn2.title = showMap ? "新建节点" : "新建卡片";
+    mobileBtn2.setAttribute("aria-label", mobileBtn2.title);
+    setDisabled(mobileBtn2, showMap && st.mode === "review");
+    setText(mobileMoreLabel, showMap && st.mode === "review" ? "退出" : "设置");
+    mobileMoreBtn.title = showMap && st.mode === "review" ? "退出复习模式" : "设置";
+    mobileMoreBtn.setAttribute("aria-label", mobileMoreBtn.title);
   }
 
   /** 画布数据、遮字复习与笔记页数据，以及切回导图页时的首次适配 / 居中 */
@@ -4017,10 +4063,14 @@ function boot(): void {
   // ── 导轨：开合 + 新建学科 + 管理 ──
   railToggle.addEventListener("click", toggleRail);
 
-  // ── 手机底部操作条 ──
-  mobileRailBtn.addEventListener("click", toggleRail);
-  mobileUndoBtn.addEventListener("click", undo);
-  mobileRedoBtn.addEventListener("click", redo);
+  // ── 顶栏「目录」「设置」与底部四格导航 ──
+  phoneMenuBtn.addEventListener("click", () => {
+    panels?.close();
+    toggleRail();
+  });
+  settingsBtn.addEventListener("click", () => {
+    panels?.openSettings();
+  });
   railScrim.addEventListener("click", () => setMobileRail(false));
 
   // 抽屉里点中条目就收起来；只认「选中」那一下，⋯ 菜单不在此列
@@ -4033,268 +4083,187 @@ function boot(): void {
     }
   });
 
-  // ── 手机「＋」：双段式弹层（瓷砖 = 高频创建，列表 = 低频工具）──
-  // 照记录类 App 的做法：常用的给大目标、一眼可辨的色彩，剩下的收进列表行；
-  // 遮罩背后保持当前页可见——记什么要看上下文，弹层不遮断它。
-  let addSheetOpen = false;
-
-  function closeAddSheet(): void {
-    if (!addSheetOpen) return;
-    addSheetOpen = false;
-    if (addSheetLayerId !== null) {
-      removeLayer(addSheetLayerId);
-      addSheetLayerId = null;
-    }
-    addSheetCleanup?.();
-    addSheetCleanup = null;
-    mobileAddBtn.setAttribute("aria-expanded", "false");
-    mobileAddBtn.focus();
-  }
-
-  /** 「＋」弹层的键盘收尾（Esc / Tab 循环）；挂上与摘下和弹层同生共死 */
-  let addSheetCleanup: (() => void) | null = null;
-  /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
-  let addSheetLayerId: number | null = null;
-
-  function openAddSheet(): void {
-    if (addSheetOpen) return;
-    const st = viewStore.get();
-    // 复习模式里没有「创建」可言，＋维持原来的静默
-    if (st.pane === "map" && st.mode === "review") return;
-    noteView.flush();
-
-    addSheetOpen = true;
-    // 登记进统一浮层栈：Esc 和返回键都先关它，顺序跟别的浮层一致
-    addSheetLayerId = pushLayer(() => closeAddSheet());
-    mobileAddBtn.setAttribute("aria-expanded", "true");
-    const opener =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    const sheetMask = document.createElement("div");
-    sheetMask.className = "mm-sheet-mask";
-
-    const sheet = document.createElement("div");
-    sheet.className = "mm-add-sheet";
-    sheet.setAttribute("role", "dialog");
-    sheet.setAttribute("aria-modal", "true");
-    sheet.setAttribute("aria-label", st.pane === "note" ? "笔记操作" : "导图操作");
-
-    const grip = document.createElement("div");
-    grip.className = "mm-sheet-grip";
-    grip.setAttribute("aria-hidden", "true");
-
-    const tiles = document.createElement("div");
-    tiles.className = "mm-sheet-tiles";
-    const tile = (glyph: string, label: string, onClick: () => void): void => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "mm-sheet-tile";
-      const dot = document.createElement("span");
-      dot.className = "mm-tile-dot";
-      dot.textContent = glyph;
-      const cap = document.createElement("span");
-      cap.className = "mm-tile-label";
-      cap.textContent = label;
-      b.append(dot, cap);
-      b.addEventListener("click", () => {
-        closeAddSheet();
-        onClick();
-      });
-      tiles.append(b);
-    };
-
-    const rows = document.createElement("div");
-    rows.className = "mm-sheet-rows";
-    const row = (label: string, onClick: () => void, danger = false): void => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "mm-sheet-row" + (danger ? " danger" : "");
-      const dot = document.createElement("span");
-      dot.className = "mm-row-dot";
-      const cap = document.createElement("span");
-      cap.textContent = label;
-      b.append(dot, cap);
-      b.addEventListener("click", () => {
-        closeAddSheet();
-        onClick();
-      });
-      rows.append(b);
-    };
-
-    /** 新卡落库重渲染后，把光标送进它的第一个输入框（笔记面板 ＋ 的既有习惯） */
-    const focusLastCard = (): void => {
-      requestAnimationFrame(() => {
-        const cards = document.querySelectorAll(".mm-note-card");
-        cards[cards.length - 1]?.querySelector<HTMLElement>("textarea, input")?.focus();
-      });
-    };
-
-    if (st.pane === "note") {
-      // 卡库页正筛着某一章时，弹层里补的卡和导入都直接归这一章；
-      // 「全部」时归造卡台当前选中的章；都没有 → 先提示去建章，不落未分章
-      // 打开弹层的这一刻定下来，点砖时用同一章
-      const curSubject = subjectNow(dbStore.get());
-      const curBook = curSubject ? notebookOf(curSubject) : null;
-      const pickChapter = (): string | null => {
-        const chapter = noteView.activeChapterId() ?? st.noteChapter ?? null;
-        if (!chapter || !curBook) return null;
-        return chaptersOf(curBook).some((c) => c.id === chapter) ? chapter : null;
+  // ── 统一应用面板：设置 / 新建（导图或卡片）/ 排版 / 视图 / 章节筛选 ──
+  panels = createAppPanels({
+    view: viewStore,
+    settings: settingsStore,
+    getLayoutModes: () => layoutModesNow(),
+    setLayoutMode: (mode) => setLayoutMode(mode),
+    tidyMap: () => tidyMap(),
+    toggleReview: () => toggleReview(),
+    overviewNow: () => overviewNow(),
+    currentMapTitle: () => {
+      const st = viewStore.get();
+      const subj = subjectNow(dbStore.get());
+      if (st.current.overview === 1) return `${subj ? subj.name + " · " : ""}关联总图`;
+      const ch = chapterNow(dbStore.get());
+      if (ch) return ch.name;
+      return subj ? subj.name : "当前导图";
+    },
+    centerSelected: () => {
+      const id = viewStore.get().selectedNodeId;
+      if (id) canvas.centerOnNode(id);
+      else canvas.fit();
+    },
+    overviewAll: () => canvas.overview(),
+    zoomIn: () => canvas.setZoom(canvas.zoom * 1.15),
+    zoomOut: () => canvas.setZoom(canvas.zoom / 1.15),
+    zoomReset: () => canvas.setZoom(1),
+    createCenterNode: () => canvas.startNewNodeAtCenter(),
+    createChildNode: () => {
+      const id = viewStore.get().selectedNodeId;
+      if (id) beginChildEditor(id);
+      else canvas.startNewNodeAtCenter();
+    },
+    createSiblingNode: () => {
+      const id = viewStore.get().selectedNodeId;
+      if (id) beginSiblingEditor(id);
+      else canvas.startNewNodeAtCenter();
+    },
+    addAxisNode: () => beginAxisEditor(),
+    pickAxisRefs: () => {
+      const sel = viewStore.get().selectedNodeId;
+      const map = mapNow();
+      const node = sel ? map?.nodes.find((n) => n.id === sel) : null;
+      void pickRefsForOverview(node?.axis ? node.id : null);
+    },
+    seedTimeline: () => seedTimeline(),
+    hasAxisNodes: () => axisNodes(mapNow() ?? emptyMapDoc()).length > 0,
+    openRail: () => {
+      if (phoneQuery.matches) setMobileRail(true);
+      else if (!railIsOpen()) toggleRail();
+    },
+    note: {
+      flush: () => noteView.flush(),
+      activeChapterId: () => noteView.activeChapterId(),
+      openStudyModal: () => noteView.openStudyModal(),
+      startStudyChapter: (ch) => noteView.startStudyChapter(ch),
+      selectLibraryChapter: (ch) => noteView.selectLibraryChapter(ch),
+    },
+    getNoteBook: () => {
+      const subj = subjectNow(dbStore.get());
+      if (!subj) return null;
+      const nb = notebookOf(subj);
+      return {
+        subjectName: subj.name,
+        totalCards: nb ? nb.cards.length : 0,
+        chapters: nb
+          ? chaptersOf(nb).map((ch) => ({
+              id: ch.id,
+              name: ch.name,
+              count: cardsInChapter(nb, ch.id).length,
+            }))
+          : [],
       };
-      // 卡库还没有建（一科一卡都没记过）时，瓷砖先惰性建本再落卡
-      const addCardTile = (type: CardType, label: string): void =>
-        tile("＋", label, () => {
-          const chapter = pickChapter();
-          if (!chapter) {
-            void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再建卡。", "还没有选章节");
-            return;
-          }
-          mutateDB((db) => {
-            const subject = subjectNow(db);
-            if (!subject) return;
-            const book = ensureNotebook(subject);
-            const card = addCard(book, "", "", type);
-            assignToChapter(book, [card.id], chapter);
-          }, false);
-          focusLastCard();
-        });
-      addCardTile("basic", "问答卡");
-      addCardTile("cloze", "挖空卡");
-      tile("⇪", "粘贴导入", () => {
-        const chapter = pickChapter();
-        if (!chapter) {
-          void alertDialog("先选一个章节（页头「＋ 新建章节」或点造卡台的章节 chip），再导入。", "还没有选章节");
-          return;
-        }
-        importIntoNote(chapter);
+    },
+    createChapterForNote: async () => {
+      const subj = subjectNow(dbStore.get());
+      if (!subj) return null;
+      const name = await askText({
+        title: "新建卡片章节",
+        value: "",
+        placeholder: "例如：毛概 第四章",
+        okText: "创建",
       });
-    } else {
-      if (st.current.overview === 1) {
-        tile("＋", "加时间节点", () => beginAxisEditor());
-        tile("⇄", "挑知识点", () => void pickRefsForOverview(null));
-        if (axisNodes(mapNow() ?? emptyMapDoc()).length === 0) {
-          tile("↦", "铺时间线", () => seedTimeline());
-        }
-      } else {
-        tile("⇄", "关联总图", () => openOverview());
+      if (!name?.trim() || !dbStore.get().subjects[subj.id]) return null;
+      let newId = "";
+      mutateDB((db) => {
+        const s = db.subjects[subj.id];
+        if (!s) return;
+        const nb = ensureNotebook(s);
+        newId = createChapter(nb, name.trim()).id;
+      }, false);
+      return newId || null;
+    },
+    createCardInChapter: (type: CardType, chapterId: string): boolean => {
+      const subj = subjectNow(dbStore.get());
+      if (!subj) return false;
+      const existing = notebookOf(subj);
+      if (!existing || !chaptersOf(existing).some((c) => c.id === chapterId)) return false;
+      let createdId = "";
+      mutateDB((db) => {
+        const s = db.subjects[subj.id];
+        if (!s) return;
+        const book = ensureNotebook(s);
+        const card = addCard(book, "", "", type);
+        assignToChapter(book, [card.id], chapterId);
+        createdId = card.id;
+      }, true, { subjectId: subj.id, overviewSync: false });
+      if (!createdId) return false;
+      noteView.flush();
+      viewStore.update((v) => {
+        v.pane = "note";
+        v.notesView = "book";
+      });
+      saver.schedule("view");
+      // 直接让卡库把这张新卡切进编辑态（不再靠双 rAF 找 DOM 按钮点）
+      if (!noteView.openCardEditorInLibrary(createdId, chapterId)) {
+        noteView.selectLibraryChapter(chapterId);
+        noteView.locateCard(createdId);
       }
-      if (st.selectedNodeId) {
-        tile("＋", "新建子节点", () => beginChildEditor(st.selectedNodeId!));
-        tile("＋", "新建同级节点", () => beginSiblingEditor(st.selectedNodeId!));
-      }
-      tile("⊕", "在画布中央新建", () => canvas.startNewNodeAtCenter());
-      tile("▶", "复习模式", () => toggleReview());
-    }
-
-    // 工具行：备份三件套两个面板共用，导图再补一个排版
-    if (st.pane === "map") row("整理排版", tidyMap);
-    row("导出备份…", () => void exportDataFile());
-    row("导入备份…", () => pickImportFile());
-    for (const entry of preImportEntries()) {
-      row(entry.label, () => void revertImportFlow(entry.snap), true);
-    }
-    row(
-      themeActionLabel(),
-      toggleTheme,
-    );
-
-    sheet.append(grip, tiles, rows);
-    sheetMask.append(sheet);
-    sheetMask.addEventListener("click", (e) => {
-      if (e.target === sheetMask) closeAddSheet();
-    });
-    document.body.append(sheetMask);
-    const firstBtn = sheet.querySelector<HTMLButtonElement>("button");
-    firstBtn?.focus();
-
-    // Esc 关弹层、Tab 在弹层里循环：不拦的话 Tab 会跑进背后画布，Esc 会一路退到别的层
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.key === "Process") return;
-      // Esc 不在这里处理：统一浮层栈（layerStack.ts）收栈顶，顺序跟返回键一致
-      if (e.key === "Tab") {
-        const list = focusableIn(sheet);
-        if (list.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = list[0]!;
-        const last = list[list.length - 1]!;
-        const active = document.activeElement;
-        const inside = active instanceof Node && sheet.contains(active);
-        if (e.shiftKey && (!inside || active === first)) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && (!inside || active === last)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    const cleanup = (): void => {
-      document.removeEventListener("keydown", onKey, true);
-      sheetMask.remove();
-      if (opener?.isConnected) opener.focus({ preventScroll: true });
-    };
-    addSheetCleanup = cleanup;
-  }
-
-  mobileAddBtn.addEventListener("click", () => {
-    if (addSheetOpen) closeAddSheet();
-    else openAddSheet();
+      return true;
+    },
+    importIntoChapter: (chapterId: string) => importIntoNote(chapterId),
+    goLibrary: (chapterId: string | null) => {
+      noteView.flush();
+      if (chapterId) noteView.selectLibraryChapter(chapterId);
+      viewStore.update((v) => {
+        v.pane = "note";
+        v.notesView = "book";
+      });
+      saver.schedule("view");
+    },
+    getLibShowHidden: () => settingsStore.get().libShowHidden === true,
+    setLibShowHidden: (on: boolean) => {
+      settingsStore.update((s) => {
+        s.libShowHidden = on;
+      });
+      noteView.refreshLibraryForSettings();
+    },
+    getRetryGap: () => reviewPrefs.retryGap,
+    setRetryGap: (gap: number) => {
+      reviewPrefs = normalizeReviewPrefs({ retryGap: gap });
+      saveReviewPrefs();
+    },
+    exportData: () => void exportDataFile(),
+    importData: () => pickImportFile(),
+    getPreImports: () => preImportEntries().map((e) => ({
+      label: e.label,
+      run: async () => { await revertImportFlow(e.snap); },
+    })),
+    buildId,
+    checkBuild: (onDone) => {
+      if (manualBuildCheck) manualBuildCheck(onDone);
+      else onDone("本地文件模式没有在线版本可比。");
+    },
+    getBuildStatus: () =>
+      buildId ? `当前构建 ${buildId.slice(0, 8)} · 打开期间会自动检查新版` : "本地文件模式，无在线版本可对比",
   });
 
+  mobileBtn1.addEventListener("click", () => {
+    if (!panels) return;
+    if (viewStore.get().pane === "map") panels.openLayoutMap();
+    else panels.openChapterFilter();
+  });
+  mobileBtn2.addEventListener("click", () => {
+    if (!panels) return;
+    if (viewStore.get().pane === "map") panels.openCreateMap();
+    else panels.openCreateCard();
+  });
+  mobileBtn3.addEventListener("click", () => {
+    panels?.openViewMap();
+  });
   mobileMoreBtn.addEventListener("click", () => {
+    if (!panels) return;
     const st = viewStore.get();
-    const settings = settingsStore.get();
-    const items: MenuItem[] = [];
-    if (st.pane === "map") {
-      items.push(
-        { label: "搜索（Ctrl+K）", onClick: () => openGlobalSearch() },
-        { label: "全览整张图", onClick: () => canvas.overview() },
-        { label: "放大", onClick: () => canvas.setZoom(canvas.zoom * 1.15) },
-        { label: "缩小", onClick: () => canvas.setZoom(canvas.zoom / 1.15) },
-        { label: "还原到 100%", onClick: () => canvas.setZoom(1) },
-        { label: "整理排版", divider: true, onClick: tidyMap },
-        // 形状在手机上更要紧：长句卡串成链时，放射会画成一条没法读的横带
-        ...layoutModesNow().map((m) => ({
-          label: `${st.layoutMode === m.value ? "✓ " : ""}排版：${m.name}`,
-          onClick: () => setLayoutMode(m.value),
-        })),
-        {
-          label: st.mode === "review" ? "退出复习模式" : "进入复习模式",
-          onClick: toggleReview,
-        },
-      );
-    } else {
-      // 笔记页（手机）：顶栏搜索按钮被 CSS 收进「⋯」里，这里给一个入口
-      items.push({ label: "搜索（Ctrl+K）", onClick: () => openGlobalSearch() });
-    }
-    items.push({
-      label: themeActionLabel(settings),
-      divider: true,
-      onClick: toggleTheme,
-    });
-    for (const [value, label] of [
-      ["sm", "小"],
-      ["md", "标准"],
-      ["lg", "大"],
-    ] as const) {
-      items.push({
-        label: `${settings.fontSize === value ? "✓ " : ""}字号：${label}`,
-        onClick: () => {
-          settingsStore.update((s) => {
-            s.fontSize = value;
-          });
-        },
-      });
-    }
-    openMenu(0, 0, items);
+    if (st.pane === "map" && st.mode === "review") toggleReview();
+    else panels.openSettings();
   });
 
-  // 跨断点时收起抽屉与「＋」弹层，并按另一套规则恢复导轨显隐
+  // 跨断点时收起抽屉与弹层面板，并按另一套规则恢复导轨显隐
   phoneQuery.addEventListener("change", () => {
     setMobileRail(false);
-    closeAddSheet();
+    panels?.close();
     applyRailState();
     // 复习按钮的短/长标签是按断点选的，不重跑一次会留着上一侧的写法
     syncFromView();
@@ -4321,39 +4290,13 @@ function boot(): void {
     );
   });
 
-  // ── 外观：主题与字号 ──
+  // ── 外观：主题与字号（改入口只在「设置」面板） ──
   function applySettings(s: Settings): void {
     const root = document.documentElement;
     root.dataset.theme = s.theme;
     root.dataset.font = s.fontSize;
     root.style.setProperty("--fs-k", FONT_SCALE[s.fontSize]);
-    // 图标画的是「现在是哪一种」，动作交给 title
-    themeBtn.innerHTML = "";
-    themeBtn.append(icon(s.theme === "dark" ? "moon" : "sun"));
-    themeBtn.title = themeActionLabel(s);
-    themeBtn.setAttribute("aria-pressed", String(s.theme === "dark"));
-    fontSelect.value = s.fontSize;
   }
-
-  /** 深浅色只有这一处口径：顶栏、手机「＋」弹层、更多菜单都调它 */
-  function toggleTheme(): void {
-    settingsStore.update((s) => {
-      s.theme = s.theme === "dark" ? "light" : "dark";
-    });
-  }
-
-  function themeActionLabel(s: Settings = settingsStore.get()): string {
-    return s.theme === "dark" ? "切换到浅色" : "切换到深色";
-  }
-
-  themeBtn.addEventListener("click", toggleTheme);
-
-  fontSelect.addEventListener("change", () => {
-    const next = fontSelect.value as Settings["fontSize"];
-    settingsStore.update((s) => {
-      s.fontSize = next;
-    });
-  });
 
   settingsStore.subscribe((s) => {
     applySettings(s);
@@ -4397,8 +4340,8 @@ function boot(): void {
       cardPeek.close();
       return true;
     }
-    if (addSheetOpen) {
-      closeAddSheet();
+    if (panels?.isOpen()) {
+      panels.close();
       return true;
     }
     if (contextMenu.isOpen) {

@@ -268,6 +268,21 @@ export function applyDuplicateMerge(
     }
     return true;
   });
+  if (note.cardMaps) {
+    for (const [keepId, rids] of removedByKeep) {
+      if (!note.cardMaps[keepId]) {
+        for (const rid of rids) {
+          const m = note.cardMaps[rid];
+          if (m) {
+            note.cardMaps[keepId] = m;
+            break;
+          }
+        }
+      }
+    }
+    for (const rid of removedIds) delete note.cardMaps[rid];
+    if (Object.keys(note.cardMaps).length === 0) delete note.cardMaps;
+  }
   note.updatedAt = Date.now();
 
   return { removedCards: removedIds.length, migratedRefs, removedIds };

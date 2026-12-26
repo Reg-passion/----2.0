@@ -259,6 +259,11 @@ export interface Note {
   createdAt: number;
   updatedAt: number;
   tags?: string[];
+  /**
+   * 每张小导图（背骨架助记图）：key 是 Card.id，值复用导图 MapDoc（节点+父子线）。
+   * 跟着问答卡走、不进导图章 subMaps；删卡/去重合并时随卡清理或迁移。
+   */
+  cardMaps?: Record<string, MapDoc>;
 }
 
 // ────────────────────────────── 章节 / 学科 ──────────────────────────────
@@ -359,6 +364,8 @@ export interface ViewState {
 export interface Settings {
   theme: "light" | "dark";
   fontSize: "sm" | "md" | "lg";
+  /** 卡库阅读卡的答案是否直接露出〖隐藏段〗原文；默认 false（收成「……」，点一下才展开） */
+  libShowHidden: boolean;
 }
 
 // ────────────────────────────── 默认值 ──────────────────────────────
@@ -394,5 +401,5 @@ export function defaultViewState(): ViewState {
 }
 
 export function defaultSettings(): Settings {
-  return { theme: "light", fontSize: "md" };
+  return { theme: "light", fontSize: "md", libShowHidden: false };
 }

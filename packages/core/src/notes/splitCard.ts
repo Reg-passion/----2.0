@@ -12,7 +12,6 @@
 import type { Card, CardType, Note, Subject } from "../model/db.ts";
 import { createCard, cardType } from "./notes.ts";
 import { setNodeCards, walkCardLinkSites } from "./links.ts";
-import { isLayeredAnswerText, parseLayeredAnswer, serializeLayeredAnswer } from "./layeredAnswer.ts";
 
 export interface SplitChildSpec {
   question: string;
@@ -86,23 +85,7 @@ export function suggestCardSplit(card: Card): SplitChildSpec[] {
 
   if (fallbackQs.length < 2) return [{ question: card.question, answer: fullAns, type }];
 
-  // 分层问答卡且得分点数恰好等于问题数：一一配对，总纲放首卡、补充放末卡，全部信息完整保留不重复
-  if (type === "basic" && isLayeredAnswerText(card.answer)) {
-    const layers = parseLayeredAnswer(card.answer)!;
-    if (layers.points.length === fallbackQs.length) {
-      return fallbackQs.map((q, i) => ({
-        question: q,
-        answer: serializeLayeredAnswer({
-          summary: i === 0 ? layers.summary : "",
-          points: [layers.points[i]!],
-          extra: i === layers.points.length - 1 ? layers.extra : "",
-        }),
-        type,
-      }));
-    }
-  }
-
-  // 普通编号要点且块数等于问题数：按顺序配对（剥不剥编号都保留原文，这里保留编号以外的块原文）
+  // 纯原文按编号要点块切分：块数与问题数相等时按顺序配对（保留块原文）
   if (type === "basic") {
     const blocks = plainAnswerBlocks(card.answer);
     if (blocks.length === fallbackQs.length) {

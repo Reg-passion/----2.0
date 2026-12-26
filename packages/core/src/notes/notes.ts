@@ -20,6 +20,7 @@
 import type { Card, CardType, Note, NoteChapter, Subject } from "../model/db.ts";
 import { makeBlockId, makeNoteChapterId, makeNoteId } from "../model/ids.ts";
 import { countHoles, toPlainText } from "../cloze/parse.ts";
+import { cloneCardMap } from "./cardMapTree.ts";
 
 // ─────────────────────────── 随身记定位 ───────────────────────────
 
@@ -183,6 +184,10 @@ export function removeCard(note: Note, cardId: string): boolean {
   const idx = note.cards.findIndex((c) => c.id === cardId);
   if (idx < 0) return false;
   note.cards.splice(idx, 1);
+  if (note.cardMaps && Object.prototype.hasOwnProperty.call(note.cardMaps, cardId)) {
+    delete note.cardMaps[cardId];
+    if (Object.keys(note.cardMaps).length === 0) delete note.cardMaps;
+  }
   note.updatedAt = Date.now();
   return true;
 }
@@ -412,13 +417,30 @@ export function transferCards(
   const now = Date.now();
   if (mode === "move") {
     source.cards = source.cards.filter((card) => !ids.has(card.id));
+    for (const id of ids) {
+      if (source.cardMaps && Object.prototype.hasOwnProperty.call(source.cardMaps, id)) {
+        const map = source.cardMaps[id];
+        if (map) {
+          if (!target.cardMaps) target.cardMaps = {};
+          target.cardMaps[id] = map;
+        }
+        delete source.cardMaps[id];
+      }
+    }
+    if (source.cardMaps && Object.keys(source.cardMaps).length === 0) delete source.cardMaps;
     source.updatedAt = now;
     target.cards.push(...picked.map(cardForTransfer));
   } else {
     // copy 不改源笔记：源内容一字未动，updatedAt 也不该动
-    target.cards.push(
-      ...picked.map((card) => ({ ...cardForTransfer(card), id: makeBlockId() })),
-    );
+    for (const card of picked) {
+      const newId = makeBlockId();
+      const map = source.cardMaps?.[card.id];
+      if (map) {
+        if (!target.cardMaps) target.cardMaps = {};
+        target.cardMaps[newId] = cloneCardMap(map);
+      }
+      target.cards.push({ ...cardForTransfer(card), id: newId });
+    }
   }
   target.updatedAt = now;
   return picked.length;

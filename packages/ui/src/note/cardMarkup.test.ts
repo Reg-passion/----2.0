@@ -68,7 +68,7 @@ describe("隐藏段〖〗与关键词【】的遮罩 / 点击分开控制", () =
     const hide = spans.find((s) => s.className.includes("hide"))!;
     const kw = spans.find((s) => s.className.includes("mm-kw") && !s.className.includes("hide"))!;
     expect(hide.className).toBe("mm-kw hide masked can-click");
-    expect(hide.textContent).toBe("▢▢▢▢▢");
+    expect(hide.textContent).toBe("……");
     expect(hide.title).toBe("点击揭示");
     expect(hide.click()).toBe(true);
     expect(hides).toEqual([0]);

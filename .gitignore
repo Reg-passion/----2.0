@@ -37,3 +37,12 @@ tsc-out.txt
 # capacitor-cordova-android-plugins/ 与 assets 里两个手工 JSON 的「反忽略」
 # 写在 android-app/android/.gitignore 末尾：子目录的规则会盖过根目录的。
 .mimosa/
+
+# 本地 AI 协作工具与过程产物（个人环境，不进库）
+.workbuddy/
+.workbuddy-ai/
+deliverables/
+tmp_politics/
+
+# 根目录手工打出的 debug APK（可再生成）
+/android-app/*.apk

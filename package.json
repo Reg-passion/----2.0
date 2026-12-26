@@ -13,6 +13,7 @@
     "icons": "node scripts/python.mjs scripts/make-icons.py",
     "splash": "node scripts/python.mjs scripts/make-splash.py",
     "app-images": "npm run icons && npm run splash",
+    "clean:backup": "node --experimental-strip-types --no-warnings scripts/clean-empty-cloze-backup.mjs",
     "serve": "node scripts/serve.mjs"
   },
   "devDependencies": {

@@ -111,6 +111,8 @@ export function normalizeSettings(input: unknown): Settings {
   return {
     theme: pickEnum<Settings["theme"]>(raw.theme, ["light", "dark"], d.theme),
     fontSize: pickEnum<Settings["fontSize"]>(raw.fontSize, ["sm", "md", "lg"], d.fontSize),
+    // 卡库隐藏段默认收成「……」；只有明确存了 true（用户自己打开「显示内容」）才直接露原文
+    libShowHidden: raw.libShowHidden === true,
   };
 }
 

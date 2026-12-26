@@ -82,4 +82,33 @@ describe("normalizeCards 单问题卡", () => {
     const cards = normalizeCards([null, 42, { question: "有效", answer: "" }]);
     expect(cards).toHaveLength(1);
   });
+
+  it("★ 骨架卡旧写法读入即规整：要点后的非编号补充行并成句尾 〖…〗 隐藏段", () => {
+    const cards = normalizeCards([
+      {
+        id: "c1",
+        question: "为什么要中国化？",
+        answer: "总起一句话。\n①第一点。\n第一点的补充甲\n第一点的补充乙\n②第二点。\n第二点的补充",
+      },
+    ]);
+    expect(cards[0]!.answer).toBe(
+      "总起一句话。\n①第一点。 〖第一点的补充甲 第一点的补充乙〗\n②第二点。 〖第二点的补充〗",
+    );
+    // 再归一一次不变（幂等），编辑框里的「……」视图才稳定
+    const again = normalizeCards([{ id: "c1", question: cards[0]!.question, answer: cards[0]!.answer }]);
+    expect(again[0]!.answer).toBe(cards[0]!.answer);
+  });
+
+  it("非骨架卡（<2 条编号要点）的答案不被改动", () => {
+    const plain = "只有一段话。\n没有编号。";
+    const one = "①只有一条要点。\n后面一行";
+    const cards = normalizeCards([
+      { id: "c1", question: "q", answer: plain },
+      { id: "c2", question: "q", answer: one },
+      { id: "c3", question: "挖空", answer: "（甲）和（乙）", type: "cloze" },
+    ]);
+    expect(cards[0]!.answer).toBe(plain);
+    expect(cards[1]!.answer).toBe(one);
+    expect(cards[2]!.answer).toBe("（甲）和（乙）");
+  });
 });

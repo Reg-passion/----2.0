@@ -7,19 +7,19 @@
  *   桌面：左侧学科导轨选科（main 管），这里只放当前科目的卡库；造卡台只在手机出现
  *
  * 两种卡：
- *   问答卡  正面问题 → 翻面看答案；答案里的（）和〖〗默认收成 ▢ 可单点揭示，【关键词】高亮（可一键遮）
+ *   问答卡  正面问题 → 翻面看答案；答案里的（）默认收成 ▢、〖〗收成 …… 可单点揭示，【关键词】高亮（可一键遮）
  *   挖空卡  只有一面：原文遮洞，点洞逐个揭示，点空白 / 空格 一次全揭示
  *           ——没标（）洞的空挖空卡背诵时按问答卡兜底，绝不把答案全文直接亮出来
  *
  * 标记分工：（）是要背出的洞（背面默认遮住），【】是关键词（背时盯住哪个词），
- * 〖〗是隐藏段：背诵时默认收成 ▢（正面问题、背面答案、背面回显的问题都一样），
- * 点 ▢ 单独揭晓；【关键词】默认高亮，按「📌 遮住标记」才收成 ▢。
+ * 〖〗是隐藏段：背诵时默认收成 ……（正面问题、背面答案、背面回显的问题都一样），
+ * 点 …… 单独揭晓；【关键词】默认高亮，按「📌 遮住标记」才收成 ▢。
  *
  * 背诵不记进度、不排复习计划——用户明确不要「掌握度」那套。
  * 只保留最基本的：上一张 / 下一张 / 翻面（问答卡）/ 全部揭示（挖空卡）/ 遮住标记 / 打乱 / 只看星标 / 只看双星。
  */
 
-import type { Card, CardType, Note, NoteChapter, Subject } from "../../../core/src/model/db.ts";
+import type { Card, CardType, MapDoc, Note, NoteChapter, Subject } from "../../../core/src/model/db.ts";
 import { replaceChildren } from "../util/dom.ts";
 import {
   cardHaystack,
@@ -33,15 +33,6 @@ import {
   studyCards,
 } from "../../../core/src/notes/notes.ts";
 import { countHoles, findHoles, toPlainText } from "../../../core/src/cloze/parse.ts";
-import {
-  isLayeredAnswerText,
-  layeredSummaryText,
-  parseLayeredAnswer,
-  selfTestCountOf,
-  serializeLayeredAnswer,
-  suggestLayeredDraft,
-  type LayeredAnswer,
-} from "../../../core/src/notes/layeredAnswer.ts";
 import { detectMultiQuestions, suggestCardSplit, type SplitChildSpec } from "../../../core/src/notes/splitCard.ts";
 import { DEFAULT_DAILY_NEW_CARDS } from "../../../core/src/notes/reviewSchedule.ts";
 import {
@@ -66,6 +57,35 @@ import {
   type ReviewQueueState,
 } from "../../../core/src/notes/studySession.ts";
 import { countHides, countMarks, findHides, stripHiddenMarks } from "../../../core/src/cloze/keywords.ts";
+import {
+  countSkeletonHides,
+  evaluateSwipeGesture,
+  findSkeletonHides,
+  isCircleGesture,
+  isCurvingStrokePrefix,
+  normalizeSkeletonAnswer,
+  parseSkeletonAnswer,
+  stripSkeletonHides,
+  type ParsedSkeleton,
+  type Pt,
+} from "../../../core/src/notes/skeletonAnswer.ts";
+import {
+  hideEditAfterInput,
+  hideEditClosedSpanAt,
+  hideEditCollapse,
+  hideEditDeleteTarget,
+  hideEditExpand,
+  hideEditView,
+  hideEditWrapSelection,
+  type HideEditState,
+  type HideEditView,
+  type HideScan,
+} from "../../../core/src/notes/hideEdit.ts";
+import {
+  derivePreviewCardMap,
+  openCardMapEditorDialog,
+  openCardMapSpace,
+} from "./cardMapSpace.ts";
 import {
   alertDialog,
   askText,
@@ -100,21 +120,35 @@ function plainPreview(text: string): string {
     .trim();
 }
 
-/** 纯文本段里把合法〖隐藏〗包成高亮（括号隐形占位），其余按原样转义 */
-function hideMarkup(text: string): string {
-  const hides = findHides(text);
-  if (hides.length === 0) return escapeHtml(text);
-  let html = "";
-  let at = 0;
-  for (const h of hides) {
-    html += escapeHtml(text.slice(at, h.start));
-    html +=
-      `<span class="mm-kw-edit hide"><span class="mm-kw-bracket">〖</span>` +
-      `${escapeHtml(h.text)}<span class="mm-kw-bracket">〗</span></span>`;
-    at = h.end;
+/**
+ * 隐藏编辑态的显示层 HTML：严格按 hView.spans 切区间，保证字符与 textarea 视图一一对齐
+ * （不加 padding/字重；收起的「……」画成蓝灰胶囊，展开的原文字直接按普通正文渲染、不带底色）。
+ */
+function hideEditMarkup(view: string, hView: HideEditView | null): string {
+  if (!hView || hView.spans.length === 0) return keywordMarkup(view);
+  const cuts = new Set<number>([0, view.length]);
+  for (const sp of hView.spans) {
+    if (sp.start >= 0 && sp.end <= view.length && sp.end > sp.start) {
+      cuts.add(sp.start);
+      cuts.add(sp.end);
+    }
   }
-  html += escapeHtml(text.slice(at));
-  return html;
+  const pts = [...cuts].sort((a, b) => a - b);
+  const segKw = (t: string): string => {
+    const h = keywordMarkup(t);
+    return t.endsWith("\n") ? h.slice(0, -1) : h;
+  };
+  let html = "";
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    if (b <= a) continue;
+    const sp = hView.spans.find((s) => s.start === a && s.end === b);
+    const text = view.slice(a, b);
+    if (sp && !sp.open) html += `<span class="mm-edit-mask-closed">${escapeHtml(text)}</span>`;
+    else html += segKw(text);
+  }
+  return html + (view.endsWith("\n") ? "\u200b" : "");
 }
 
 export interface NoteViewCallbacks {
@@ -151,6 +185,9 @@ export interface NoteViewCallbacks {
     patch: { question?: string; answer?: string },
     subjectId: string,
   ) => void;
+  onSaveCardMap?: (cardId: string, map: MapDoc | null, subjectId: string) => void;
+  /** 卡库阅读卡答案里的隐藏段（〖〗）是否直接露原文（默认 false：收成「……」，点一下展开） */
+  getLibShowHidden?: () => boolean;
   onSetCardType?: (cardId: string, type: CardType, subjectId: string) => void;
   /** 开启后普通中文括号（）在问答卡背面不自动当洞遮；自测遮词用〖〗 */
   onSetParenOpen?: (cardId: string, parenOpen: boolean, subjectId: string) => void;
@@ -246,6 +283,14 @@ interface KeywordArea {
   applyInset: (px: number) => void;
   /** 上次量的布局代号：跟当前代号对不上，这一张的缓存就过期了 */
   geoStamp: number;
+  /** 落库文本：普通框 = ta.value；骨架答案框 = 隐藏编辑态里带〖〗的真身（ta.value 只是「……」视图） */
+  stored: () => string;
+  /** 外部改了库里的文本：重设输入框（骨架答案会重新收成「……」） */
+  setStored: (text: string) => void;
+  /** 骨架答案的隐藏编辑态：把选区包成隐藏段；返回 false = 不在该态（调用方走普通写法） */
+  wrapSkelHide: () => boolean;
+  /** 直接改过 ta.value 后（包【关键词】等）：隐藏态下把改动折回 stored 并排保存 */
+  commitView: () => void;
 }
 
 interface StudySession {
@@ -280,8 +325,6 @@ interface StudySession {
   reviewLabel?: string;
   /** 本轮卡壳重考间隔：-1 回队尾（默认），0..N 隔 N 张重考 */
   reviewRetryGap?: number;
-  /** 分层问答卡揭示档位：0 正面题干，1 骨架层（总纲+标签与核心句），2 完整展开；非分层卡恒为 0 */
-  layerStage: number;
   /** 开启 parenOpen 的卡片背面：一键全揭/收起〖自测遮词〗 */
   backHidesAll: boolean;
   /** 挖空卡背诵：遮住时只露首字作线索（纯会话状态，换卡/退出自动复位） */
@@ -400,6 +443,10 @@ export class NoteView {
   #sheetOpener: HTMLElement | null = null;
   /** 统一浮层栈里的层号：Esc / 返回键靠它知道该关哪一层 */
   #sheetLayerId: number | null = null;
+  /** 当前打开的「思维导图空间」关闭函数（退出背诵/换科时一并收掉） */
+  #mapSpaceCloser: (() => void) | null = null;
+  /** 画圈 / 横滑结束后短暂吞掉随之而来的合成 click，防止画完圈误翻面 */
+  #suppressCardClickUntil = 0;
   #sheetCloseBtn: HTMLButtonElement | null = null;
   #titleEl: HTMLElement | null = null;
   #metaEl: HTMLElement | null = null;
@@ -415,14 +462,25 @@ export class NoteView {
   #clozeReaderSelfTest = new Set<string>();
   /** 阅读卡就地自测里已被单揭的全局洞序号（card.id → Set<全局洞序号>） */
   #clozeReaderOpened = new Map<string, Set<number>>();
-  /** 编辑态下每张卡「分层编辑 / 原文编辑」的手动覆盖选择；不设则按当前文本是否规范分层自动决定 */
-  #structuredEditCards = new Map<string, boolean>();
-  /** 分层编辑器实例的外部同步回调（WeakMap 以行元素为键，行被换掉自动回收） */
-  #layerSyncers = new WeakMap<HTMLElement, (answerText: string) => void>();
   /** 回炉判分前的队列快照（O(1) 引用，上限 50 步）：配合 main 的排期快照做双向撤销 */
   #reviewUndo: Array<{ cardId: string; queue: ReviewQueueState }> = [];
   /** 「查重 (N)」轻量计数缓存：卡内容没变（按 updatedAt + 卡数认）不重复全库分组 */
   #dupCountMemo: { updatedAt: number; length: number; count: number } | null = null;
+  /** 骨架解析单条记忆：同一段 answer 只解析一次（touchmove 每帧也会问） */
+  #skelMemo: { answer: string; parsed: ParsedSkeleton | null } | null = null;
+  /** 当前背诵卡按 id 的索引缓存：库引用或卡数变了才重建 */
+  #studyCardIndex: { note: Note; count: number; map: Map<string, Card> } | null = null;
+  /** 背诵底栏/卡片上的控件引用缓存：避免每次同步都 querySelector 全屏 */
+  #studyUi: {
+    eyeBtn: HTMLButtonElement | null;
+    flipBtn: HTMLButtonElement | null;
+    kwBtn: HTMLButtonElement | null;
+    skelAllBtn: HTMLButtonElement | null;
+    mapBtn: HTMLButtonElement | null;
+    inner: HTMLElement | null;
+  } | null = null;
+  /** 纯计数单条缓存：同一段文本反复数洞 / 标记 / 隐藏段 */
+  #countMemo = new Map<string, number>();
   #pending = new Map<string, PendingEdit>();
   /** 上一次已经同步进输入框的文本：只有变过的卡才去查 DOM */
   #syncedFields = new Map<string, { question: string; answer: string }>();
@@ -838,6 +896,8 @@ export class NoteView {
     if (changed) {
       this.#flushAll();
       this.#study = null;
+      this.#mapSpaceCloser?.();
+      this.#mapSpaceCloser = null;
       this.#resetReviewUndo();
       if (this.#deckTimer !== null) window.clearTimeout(this.#deckTimer);
       this.#deckTimer = null;
@@ -861,7 +921,6 @@ export class NoteView {
       this.#feedIds = [];
       this.#feedEditing.clear();
       this.#editingCards.clear();
-      this.#structuredEditCards.clear();
     }
 
     if (flags.home !== this.#home) {
@@ -923,6 +982,27 @@ export class NoteView {
     return book ? this.#activeChapter(book)?.id ?? null : null;
   }
 
+  /** 打开「选择背诵范围」弹窗（整科或选某一章），等同卡库顶部的「▶ 背诵」按钮 */
+  openStudyModal(): void {
+    const book = this.#notebook();
+    if (!book) return;
+    this.flush();
+    void this.#pickStudyScope(book);
+  }
+
+  /** 直接开始背指定章节（不弹范围选择框）；chapterId 为 null 时背整科 */
+  startStudyChapter(chapterId: string | null): void {
+    const book = this.#notebook();
+    if (!book) return;
+    void this.#startStudy(book, chapterId);
+  }
+
+  /** 设置卡库章节筛选（null = 全部章节），复用章节芯片的同一套切换逻辑 */
+  selectLibraryChapter(chapterId: string | null): void {
+    if (chapterId && !this.hasChapter(chapterId)) return;
+    this.#setChapterFilter(chapterId);
+  }
+
   /** 当前科里这个章节还在不在（章节可能是别处删了，跳转前先用它兜底） */
   hasChapter(chapterId: string): boolean {
     const book = this.#notebook();
@@ -975,6 +1055,55 @@ export class NoteView {
       },
       { once: true },
     );
+    return true;
+  }
+
+  /**
+   * 跳到卡库并把某张卡直接切进编辑态（新建卡片后用，不再靠双 rAF 点 DOM 按钮）。
+   * 清掉页内搜索；若当前章节筛选挡住了这张卡就退回「全部章节」，
+   * 传了 chapterId 且卡确实在该章里则直接筛到那一章。
+   * 调用方要先切好科目、让卡库页可见（与 locateCard 同一前提）。
+   */
+  openCardEditorInLibrary(cardId: string, chapterId?: string): boolean {
+    const book = this.#notebook();
+    if (!book || !book.cards.some((card) => card.id === cardId)) return false;
+    const card = book.cards.find((c) => c.id === cardId)!;
+    this.flush();
+    this.#libQuery = "";
+    if (this.#libInput) this.#libInput.value = "";
+    if (
+      chapterId &&
+      card.chapterId === chapterId &&
+      chaptersOf(book).some((ch) => ch.id === chapterId)
+    ) {
+      this.#libChapter = chapterId;
+    } else if (this.#libChapter && card.chapterId !== this.#libChapter) {
+      this.#libChapter = null;
+    }
+    this.#renderContent(true);
+    const focusEditor = (): void => {
+      const feeding = this.pane.classList.contains("feeding");
+      const root = feeding && this.#feedScroller ? this.#feedScroller : this.#libList;
+      const row = root?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${cardId}"]`);
+      if (!row) return;
+      row.scrollIntoView({ block: "center", inline: "nearest" });
+      row.querySelector<HTMLElement>("textarea.mm-kw-input, textarea.mm-layer-grow, input.mm-field-input")?.focus();
+    };
+    if (isPhone()) {
+      this.#feedEditing.add(cardId);
+      this.#refreshFeed();
+      const idx = this.#feedIds.indexOf(cardId);
+      if (idx >= 0) {
+        this.#feedIndex = idx;
+        this.#syncFeedCount();
+        this.#feedHintEl?.classList.add("gone");
+      }
+      requestAnimationFrame(focusEditor);
+    } else {
+      this.#editingCards.add(cardId);
+      this.#renderLibraryListNow();
+      focusEditor();
+    }
     return true;
   }
 
@@ -1904,21 +2033,22 @@ export class NoteView {
       this.#syncedFields.set(card.id, { question: card.question, answer: card.answer });
       if (!row) continue;
       for (const field of ["question", "answer"] as const) {
-        if (field === "answer" && row.dataset.answerMode === "layered") {
-          this.#layerSyncers.get(row)?.(card.answer);
-          continue;
-        }
         const el = row.querySelector(`[data-field="${field}"]`);
         if (!(el instanceof HTMLTextAreaElement) && !(el instanceof HTMLInputElement)) continue;
-        if (el.value === card[field]) continue;
-        el.value = card[field];
         const area = el instanceof HTMLTextAreaElement ? this.#kwAreas.get(el) : undefined;
+        // 隐藏编辑态里 el.value 只是「……」视图，得拿 stored（带〖〗的真身）跟库里比
+        const current = area ? area.stored() : el.value;
+        if (current === card[field]) continue;
         if (area) {
+          area.setStored(card[field]);
           area.sync();
           area.refresh();
-        } else if (field === "answer") {
-          const countEl = row.querySelector(".mm-cloze-count");
-          if (countEl) countEl.textContent = `${countHoles(el.value)} 处挖空`;
+        } else {
+          el.value = card[field];
+          if (field === "answer") {
+            const countEl = row.querySelector(".mm-cloze-count");
+            if (countEl) countEl.textContent = `${countHoles(el.value)} 处挖空`;
+          }
         }
       }
     }
@@ -2371,7 +2501,6 @@ export class NoteView {
       reviewKind: kind,
       reviewLabel: label,
       reviewRetryGap: this.#cb.onGetReviewRetryGap?.() ?? -1,
-      layerStage: 0,
       backHidesAll: false,
     };
     this.#renderContent();
@@ -2557,7 +2686,7 @@ export class NoteView {
 
     const hint = document.createElement("span");
     hint.className = "mm-note-toolbar-hint";
-    hint.textContent = "遮洞（关键词）背面自动遮 · 关键词【】 · 隐藏〖〗";
+    hint.textContent = "纯原文背诵：【】原位高亮 · （）/〖〗 原位自测";
 
     toolbar.append(addBasic, addCloze, sortBtn, repairBtn, dedupeBtn, hint);
     this.#syncSortTools();
@@ -3182,11 +3311,10 @@ export class NoteView {
     const nextRows: HTMLElement[] = [];
     for (const entry of shown) {
       const editing = !this.#selecting && this.#editingCards.has(entry.card.id);
-      const modeOverride = this.#structuredEditCards.get(entry.card.id);
       const sig = `${entry.card.question}\u0001${entry.card.answer}\u0001${entry.card.type}\u0001${
         entry.card.star ?? 0
-      }\u0001${this.#selecting ? 1 : 0}\u0001${editing ? 1 : 0}\u0001${entry.card.parenOpen ? 1 : 0}\u0001${
-        modeOverride === undefined ? "auto" : modeOverride ? "L" : "P"
+      }\u0001${this.#selecting ? 1 : 0}\u0001${editing ? 1 : 0}\u0001${entry.card.parenOpen ? 1 : 0} ${
+        this.#cb.getLibShowHidden?.() ? 1 : 0
       }`;
       const cached = oldRows.get(entry.card.id);
       if (cached && cached.sig === sig) {
@@ -3589,15 +3717,8 @@ export class NoteView {
       }
       const a = document.createElement("div");
       a.className = "mm-feed-a";
-      const layers =
-        card.answer.trim() && isLayeredAnswerText(card.answer)
-          ? parseLayeredAnswer(card.answer)
-          : null;
-      if (layers) {
-        a.classList.add("mm-feed-layered");
-        this.#appendLayeredView(a, card, layers, false, false);
-      } else if (card.answer.trim()) {
-        // 阅读态按原文显示（含普通（）），不走 #study 的背诵遮洞（否则未进背诵时 s 为空会永远点不开）
+      if (card.answer.trim()) {
+        // 阅读态直接摊开纯原文（【】原位高亮、普通（）不遮）
         this.#appendMarks(a, card, "answer", { maskKw: false, maskHide: false, holes: false });
       } else {
         a.textContent = "（这张卡还没有写答案）";
@@ -3867,7 +3988,7 @@ export class NoteView {
     // 星标占比超过七成时默认建议清空重标（全标星等于没筛），其余情况默认不动星标
     cb.checked = starredInScope > 0 && starredInScope / Math.max(1, totalInScope) >= 0.7;
     const starText = document.createElement("span");
-    starText.textContent = `同时清空${scopeText}的星标（现有 ${starredInScope} / ${totalInScope} 张带星；全标星筛不出重点，清空后可按 2027 大纲应用层考点重新分层）`;
+    starText.textContent = `同时清空${scopeText}的星标（现有 ${starredInScope} / ${totalInScope} 张带星；全标星筛不出重点，清空后可按 2027 大纲应用层考点重新筛重点）`;
     starLabel.append(cb, starText);
     box.append(p1, p2, starLabel);
 
@@ -4172,181 +4293,187 @@ export class NoteView {
     fields.className = "mm-note-card-fields";
 
     if (type === "basic") {
-      const layerOverride = this.#structuredEditCards.get(card.id);
-      const useLayered = layerOverride !== undefined ? layerOverride : isLayeredAnswerText(card.answer);
-      if (useLayered) {
-        this.#buildLayeredAnswerEditor(card, row, fields);
-      } else {
-      row.dataset.answerMode = "plain";
-      // 输入框先建，计数文案要引用它们；refreshCount 用一层闭包绕开先后顺序
-      let refreshCount = (): void => {};
-      const qArea = this.#keywordArea(
-        card,
-        "question",
-        2,
-        "输入问题，例如：为什么要马克思主义中国化时代化？",
-        () => refreshCount(),
-      );
-      const aArea = this.#keywordArea(
-        card,
-        "answer",
-        5,
-        "输入要点。选中想盯住的词 → 点「标记」；想遮住时才揭晓的内容用〖〗包起来。",
-        () => refreshCount(),
-      );
-      const qTa = qArea.ta;
-      const aTa = aArea.ta;
+    row.dataset.answerMode = "plain";
+    // 输入框先建，计数文案要引用它们；refreshCount 用一层闭包绕开先后顺序
+    let refreshCount = (): void => {};
+    const qArea = this.#keywordArea(
+      card,
+      "question",
+      2,
+      "输入问题，例如：为什么要马克思主义中国化时代化？",
+      () => refreshCount(),
+    );
+    // 骨架卡（≥2 条①②③要点）的隐藏段一律按 〖…〗 认，不受「普通（）不自动遮」开关影响：
+    // 背面走骨架渲染，本来就不把 （） 当洞；「遮住考一考」也必须包成 〖〗 才收得成「……」。
+    const skelCard = parseSkeletonAnswer(card.answer) !== null;
+    const aArea = this.#keywordArea(
+      card,
+      "answer",
+      5,
+      "输入要点。选中想盯住的词 → 点「标记」；想遮住时才揭晓的内容点「遮住考一考」：编辑时收成蓝灰「……」，点一下展开成原文（可同时开多处），点到别处收回。",
+      () => refreshCount(),
+      skelCard ? findSkeletonHides : findHides,
+    );
+    const qTa = qArea.ta;
+    const aTa = aArea.ta;
 
-      fields.append(
-        this.#fieldLabel("正面 · 问题"),
-        qArea.wrap,
-        this.#fieldLabel("背面 · 答案"),
-        aArea.wrap,
-      );
+    fields.append(
+      this.#fieldLabel("正面 · 问题"),
+      qArea.wrap,
+      this.#fieldLabel("背面 · 答案"),
+      aArea.wrap,
+    );
 
-      // 标的是最后一次聚焦的那个框：题干里的限定词同样值得盯
-      let target: HTMLTextAreaElement = aTa;
-      qTa.addEventListener("focus", () => {
-        target = qTa;
-      });
-      aTa.addEventListener("focus", () => {
-        target = aTa;
-      });
+    // 标的是最后一次聚焦的那个框：题干里的限定词同样值得盯
+    let target: HTMLTextAreaElement = aTa;
+    qTa.addEventListener("focus", () => {
+      target = qTa;
+    });
+    aTa.addEventListener("focus", () => {
+      target = aTa;
+    });
 
-      const tools = document.createElement("div");
-      tools.className = "mm-cloze-tools";
+    const tools = document.createElement("div");
+    tools.className = "mm-cloze-tools";
 
-      let parenOpenNow = Boolean(card.parenOpen);
-      const selfTestLabel = (raw: string): number => {
-        const h = countHides(raw);
-        return parenOpenNow ? h : countHoles(raw);
-      };
-      const selfToggleLabel = document.createElement("label");
-      selfToggleLabel.className = "mm-paren-open-toggle";
-      selfToggleLabel.title = "开启后，背面普通中文括号（如（效率））保持原文露出，不再自动遮成洞；自测遮词由下方「遮住考一考」按钮添加";
-      const selfToggleCb = document.createElement("input");
-      selfToggleCb.type = "checkbox";
-      selfToggleCb.dataset.role = "paren-open-cb";
-      selfToggleCb.checked = parenOpenNow;
-      selfToggleCb.addEventListener("change", () => {
-        parenOpenNow = selfToggleCb.checked;
-        this.#flushCard(card.id);
-        this.#cb.onSetParenOpen?.(card.id, parenOpenNow, this.#owningSid());
-        refreshCount();
-      });
-      selfToggleLabel.append(selfToggleCb, document.createTextNode("普通（）不自动遮"));
-
-      const selfTestBtn = document.createElement("button");
-      selfTestBtn.type = "button";
-      selfTestBtn.className = "mm-btn mm-btn-sm mm-self-test-btn";
-      selfTestBtn.textContent = "遮住考一考";
-      selfTestBtn.title = "把选中的词标成自测遮词（默认遮住、点一下揭晓）";
-      selfTestBtn.addEventListener("mousedown", (e) => e.preventDefault());
-      selfTestBtn.addEventListener("click", () => {
-        const ta = target;
-        const start = ta.selectionStart ?? ta.value.length;
-        const end = ta.selectionEnd ?? start;
-        const selected = ta.value.slice(start, end);
-        const [open, close] = parenOpenNow ? ["〖", "〗"] : ["（", "）"];
-        const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
-        ta.setRangeText(inserted, start, end, "end");
-        ta.focus();
-        ta.setSelectionRange(selected ? start + inserted.length - 1 : start + open.length, selected ? start + inserted.length - 1 : start + open.length);
-        this.#queueUpdate(card.id, { [ta === qTa ? "question" : "answer"]: ta.value });
-        refreshCount();
-        if (ta === qTa) qArea.sync();
-        else aArea.sync();
-      });
-
-      const splitBtn = document.createElement("button");
-      splitBtn.type = "button";
-      splitBtn.className = "mm-btn mm-btn-sm mm-split-card-btn";
-      splitBtn.dataset.role = "split-card";
-      splitBtn.textContent = "拆成多卡";
-      splitBtn.title = "把一题多问拆成几张单考点小卡（先出预览，可改再确认；一步撤销）";
-      splitBtn.addEventListener("click", () => void this.#openCardSplitDialog(card.id, qTa.value));
-
-      // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留。
-      // 下拉选标成哪一类：关键词【】（盯住的词）或 隐藏〖〗（遮罩时才收成 ▢、点一下揭晓）。
-      const markKind = document.createElement("select");
-      markKind.className = "mm-btn mm-btn-sm mm-kw-bottom-mark";
-      markKind.title = "先选中文字，再选包成哪类标记";
-      const optKw = document.createElement("option");
-      optKw.value = "kw";
-      optKw.textContent = "标为得分词（翻面高亮）";
-      const optHide = document.createElement("option");
-      optHide.value = "hide";
-      optHide.textContent = "隐藏短口诀（点按揭晓）";
-      markKind.append(optKw, optHide);
-
-      const kwCount = document.createElement("span");
-      kwCount.className = "mm-cloze-count";
-      refreshCount = (): void => {
-        const n = countMarks(qTa.value) + countMarks(aTa.value);
-        const st = selfTestLabel(aTa.value);
-        const parts: string[] = [];
-        if (n > 0) parts.push(`${n} 处得分词`);
-        if (st > 0) parts.push(`${st} 个自测点`);
-        kwCount.textContent = parts.length > 0 ? parts.join(" · ") : "未加自测点（选中文字点「遮住考一考」）";
-      };
-
-      const insertMark = (kind: "kw" | "hide"): void => {
-        const ta = target;
-        const start = ta.selectionStart ?? ta.value.length;
-        const end = ta.selectionEnd ?? start;
-        const selected = ta.value.slice(start, end);
-        const [open, close] = kind === "hide" ? ["〖", "〗"] : ["【", "】"];
-        const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
-        ta.setRangeText(inserted, start, end, "end");
-        const caret = selected ? start + inserted.length - 1 : start + 1;
-        ta.focus();
-        ta.setSelectionRange(caret, caret);
-        const field = ta === qTa ? "question" : "answer";
-        this.#queueUpdate(card.id, { [field]: ta.value });
-        refreshCount();
-        if (field === "question") qArea.sync();
-        else aArea.sync();
-      };
-
-      // 用 mousedown 阻止默认，别让下拉抢走 textarea 的选区
-      markKind.addEventListener("mousedown", (e) => e.preventDefault());
-      // 手机下拉菜单里点回「当前已选中」的项不会触发 change，所以连 click 一起听；
-      // 一次选择里两者可能先后都到，用时间戳去重，保证只标一次
-      let lastApplyAt = 0;
-      const applyKind = (): void => {
-        const now = Date.now();
-        if (now - lastApplyAt < 80) return;
-        lastApplyAt = now;
-        insertMark(markKind.value === "hide" ? "hide" : "kw");
-      };
-      markKind.addEventListener("change", applyKind);
-      markKind.addEventListener("click", applyKind);
-
-      const draftLayerBtn = document.createElement("button");
-      draftLayerBtn.type = "button";
-      draftLayerBtn.className = "mm-btn mm-btn-sm mm-layer-draft-btn";
-      draftLayerBtn.textContent = "整理分层草稿";
-      draftLayerBtn.title = "把「一句话 / ①编号 / 补充」整理成总纲、得分点与补充三层，预览确认后才写入";
-      draftLayerBtn.addEventListener("click", () => void this.#openLayerDraftPreview(card.id));
-      const toLayerBtn = document.createElement("button");
-      toLayerBtn.type = "button";
-      toLayerBtn.className = "mm-btn mm-btn-sm";
-      toLayerBtn.textContent = "切到分层框";
-      toLayerBtn.title = "切到「总纲 + 得分点」分区输入框；不改已有文字格式";
-      // mousedown 先拦住默认抢焦点：否则先触发 row focusout 保存并重建行，本按钮在 click 前被换掉导致第一次点不动
-      toLayerBtn.addEventListener("mousedown", (e) => e.preventDefault());
-      toLayerBtn.addEventListener("click", () => {
-        this.#flushCard(card.id);
-        this.#structuredEditCards.set(card.id, true);
-        this.#renderLibraryListNow();
-      });
-
-      tools.append(draftLayerBtn, toLayerBtn, selfTestBtn, selfToggleLabel, markKind, kwCount, splitBtn);
-      fields.append(tools);
-      qTa.addEventListener("input", refreshCount);
-      aTa.addEventListener("input", refreshCount);
-      refreshCount();
+    let parenOpenNow = Boolean(card.parenOpen);
+    const selfTestLabel = (raw: string): number => {
+      if (skelCard) {
+        const parsed = parseSkeletonAnswer(raw);
+        return parsed ? countSkeletonHides(parsed) : 0;
       }
+      return this.#memoCount(parenOpenNow ? "hides" : "holes", raw);
+    };
+    const selfToggleLabel = document.createElement("label");
+    selfToggleLabel.className = "mm-paren-open-toggle";
+    selfToggleLabel.title = "开启后，背面普通中文括号（如（效率））保持原文露出，不再自动遮成洞；自测遮词由下方「遮住考一考」按钮添加";
+    const selfToggleCb = document.createElement("input");
+    selfToggleCb.type = "checkbox";
+    selfToggleCb.dataset.role = "paren-open-cb";
+    selfToggleCb.checked = parenOpenNow;
+    selfToggleCb.addEventListener("change", () => {
+      parenOpenNow = selfToggleCb.checked;
+      this.#flushCard(card.id);
+      this.#cb.onSetParenOpen?.(card.id, parenOpenNow, this.#owningSid());
+      refreshCount();
+    });
+    selfToggleLabel.append(selfToggleCb, document.createTextNode("普通（）不自动遮"));
+    // 骨架卡背面不遮 （），这个开关对它没有意义
+    if (skelCard) selfToggleLabel.style.display = "none";
+
+    const selfTestBtn = document.createElement("button");
+    selfTestBtn.type = "button";
+    selfTestBtn.className = "mm-btn mm-btn-sm mm-self-test-btn";
+    selfTestBtn.textContent = "遮住考一考";
+    selfTestBtn.title = "把选中的词标成自测遮词（默认遮住、点一下揭晓）";
+    selfTestBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    selfTestBtn.addEventListener("click", () => {
+      const ta = target;
+      // 答案框的隐藏段（〖〗）：包上就收成「……」，点开才改原文
+      if (ta === aTa && (parenOpenNow || skelCard) && aArea.wrapSkelHide()) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? start;
+      const selected = ta.value.slice(start, end);
+      const [open, close] = parenOpenNow ? ["〖", "〗"] : ["（", "）"];
+      const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
+      ta.setRangeText(inserted, start, end, "end");
+      ta.focus();
+      ta.setSelectionRange(selected ? start + inserted.length - 1 : start + open.length, selected ? start + inserted.length - 1 : start + open.length);
+      if (ta === aTa) {
+        // 隐藏编辑态：视图改动折回带〖〗的 stored 再落库
+        aArea.commitView();
+      } else {
+        this.#queueUpdate(card.id, { question: ta.value });
+        qArea.sync();
+        refreshCount();
+      }
+    });
+
+    const splitBtn = document.createElement("button");
+    splitBtn.type = "button";
+    splitBtn.className = "mm-btn mm-btn-sm mm-split-card-btn";
+    splitBtn.dataset.role = "split-card";
+    splitBtn.textContent = "拆成多卡";
+    splitBtn.title = "把一题多问拆成几张单考点小卡（先出预览，可改再确认；一步撤销）";
+    splitBtn.addEventListener("click", () => void this.#openCardSplitDialog(card.id, qTa.value));
+
+    // 桌面端用选区旁浮出的「标记」，这里只留给手机；计数两边都留。
+    // 下拉选标成哪一类：关键词【】（盯住的词）或 隐藏〖〗（遮罩时才收成 ▢、点一下揭晓）。
+    const markKind = document.createElement("select");
+    markKind.className = "mm-btn mm-btn-sm mm-kw-bottom-mark";
+    markKind.title = "先选中文字，再选包成哪类标记";
+    const optKw = document.createElement("option");
+    optKw.value = "kw";
+    optKw.textContent = "标为得分词（翻面高亮）";
+    const optHide = document.createElement("option");
+    optHide.value = "hide";
+    optHide.textContent = "隐藏段（背时收成……，点按揭晓）";
+    markKind.append(optKw, optHide);
+
+    const kwCount = document.createElement("span");
+    kwCount.className = "mm-cloze-count";
+    refreshCount = (): void => {
+      // 计数读 stored（带〖〗的真身），不能读输入框里的「……」视图
+      const qRaw = qArea.stored();
+      const aRaw = aArea.stored();
+      const n = this.#memoCount("marks", qRaw) + this.#memoCount("marks", aRaw);
+      const st = selfTestLabel(aRaw);
+      const parts: string[] = [];
+      if (n > 0) parts.push(`${n} 处得分词`);
+      if (st > 0) parts.push(`${st} 个自测点`);
+      kwCount.textContent = parts.length > 0 ? parts.join(" · ") : "未加自测点（选中文字点「遮住考一考」）";
+    };
+
+    const insertMark = (kind: "kw" | "hide"): void => {
+      const ta = target;
+      // 答案框的隐藏段：包上立刻收成「……」（空选区会插一对空括号并展开）
+      if (kind === "hide" && ta === aTa && aArea.wrapSkelHide()) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? start;
+      const selected = ta.value.slice(start, end);
+      const [open, close] = kind === "hide" ? ["〖", "〗"] : ["【", "】"];
+      const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
+      ta.setRangeText(inserted, start, end, "end");
+      const caret = selected ? start + inserted.length - 1 : start + 1;
+      ta.focus();
+      ta.setSelectionRange(caret, caret);
+      if (ta === aTa) {
+        aArea.commitView();
+      } else {
+        this.#queueUpdate(card.id, { question: ta.value });
+        qArea.sync();
+        refreshCount();
+      }
+    };
+
+    // 用 mousedown 阻止默认，别让下拉抢走 textarea 的选区
+    markKind.addEventListener("mousedown", (e) => e.preventDefault());
+    // 手机下拉菜单里点回「当前已选中」的项不会触发 change，所以连 click 一起听；
+    // 一次选择里两者可能先后都到，用时间戳去重，保证只标一次
+    let lastApplyAt = 0;
+    const applyKind = (): void => {
+      const now = Date.now();
+      if (now - lastApplyAt < 80) return;
+      lastApplyAt = now;
+      insertMark(markKind.value === "hide" ? "hide" : "kw");
+    };
+    markKind.addEventListener("change", applyKind);
+    markKind.addEventListener("click", applyKind);
+
+    const mapEditBtn = document.createElement("button");
+    mapEditBtn.type = "button";
+    mapEditBtn.className = "mm-btn mm-btn-sm mm-card-map-edit-btn";
+    mapEditBtn.dataset.role = "edit-card-map";
+    mapEditBtn.textContent = "🧠 助记导图";
+    mapEditBtn.title = "查看 / 手改这张卡的小导图（助记钩子 + 得分词，不占位改卡）";
+    mapEditBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    mapEditBtn.addEventListener("click", () => {
+      void this.#openCardMapEditorFor(card.id);
+    });
+    tools.append(selfTestBtn, selfToggleLabel, markKind, kwCount, splitBtn, mapEditBtn);
+    fields.append(tools);
+    // #keywordArea 的 input 监听里已经调用 refresh()（即 refreshCount），这里不再重复挂
+    refreshCount();
     } else {
       const qInput = this.#textInput(card, "question", "这张卡在问什么？不填也行");
       fields.append(
@@ -4470,10 +4597,10 @@ export class NoteView {
       holeList.addEventListener("toggle", renderHoleList);
 
       const refreshCount = (): void => {
-        const n = countHoles(answerTa.value);
+        const n = this.#memoCount("holes", answerTa.value);
         countEl.textContent = n > 0 ? `${n} 处挖空` : "0 处挖空（背诵将按问答卡遮住答案）";
         toBasicBtn.style.display = n === 0 ? "" : "none";
-        renderHoleList();
+        if (holeList.open) renderHoleList();
       };
 
       // 用 mousedown 阻止默认，别让按钮抢走 textarea 的选区/光标
@@ -4843,7 +4970,7 @@ export class NoteView {
     this.#editingCards.add(cardId);
     this.#renderLibraryListNow();
     const row = this.#libList?.querySelector<HTMLElement>(`.mm-note-card[data-card-id="${cardId}"]`);
-    const first = row?.querySelector<HTMLElement>("textarea.mm-kw-input, .mm-layer-label-input, textarea.mm-layer-grow, input.mm-field-input");
+    const first = row?.querySelector<HTMLElement>("textarea.mm-kw-input, textarea.mm-layer-grow, input.mm-field-input");
     first?.focus();
   }
 
@@ -4883,13 +5010,6 @@ export class NoteView {
       head.append(holeTag);
     }
 
-    const layers = type === "basic" && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
-    if (layers) {
-      const tag = document.createElement("span");
-      tag.className = "mm-layer-tag";
-      tag.textContent = `${layers.points.length} 点分层`;
-      head.append(tag);
-    }
 
     const spacer = document.createElement("span");
     spacer.className = "mm-spacer";
@@ -4947,15 +5067,11 @@ export class NoteView {
     }
 
     if (type === "basic") {
-      if (layers) {
-        this.#appendLayeredView(body, card, layers, false, false);
-      } else {
-        const a = document.createElement("div");
-        a.className = "mm-lib-reader-a";
-        // 阅读卡把【】和〖〗的外壳收掉，正文原样显示，不把答案藏成洞
-        appendKeywordText(a, stripHiddenMarks(card.answer));
-        body.append(a);
-      }
+      const a = document.createElement("div");
+      a.className = "mm-lib-reader-a";
+      // 【关键词】照常高亮；〖隐藏段〗默认收成「……」，设置里可选「显示内容」直接露原文
+      this.#appendLibAnswer(a, card);
+      body.append(a);
     } else {
       this.#appendClozeReaderSection(body, card, "mm-lib-reader-a mm-lib-cloze-text");
     }
@@ -4969,512 +5085,6 @@ export class NoteView {
       this.#openCardEditor(card.id);
     });
     return row;
-  }
-
-  /** 分层结构视图（阅读卡全展开、背诵骨架/全展共用一套版式类名） */
-  #appendLayeredView(container: HTMLElement, card: Card, layers: LayeredAnswer, study: boolean, skeleton: boolean): void {
-    const maskKw = study ? Boolean(this.#study?.kwHidden) : false;
-    const maskHide = study ? Boolean(this.#study?.hideMasked) : false;
-    const appendBlockText = (parent: HTMLElement, text: string, holes: boolean, keyPrefix: string): void => {
-      this.#appendMarks(parent, { ...card, answer: text }, "answer", { maskKw, maskHide, holes, keyPrefix });
-    };
-
-    if (layers.summary.trim()) {
-      const box = document.createElement("div");
-      box.className = "mm-layer-summary";
-      const cap = document.createElement("span");
-      cap.className = "mm-layer-cap";
-      cap.textContent = "一句话总纲";
-      const body = document.createElement("span");
-      body.className = "mm-layer-body";
-      appendBlockText(body, layers.summary, study && !card.parenOpen, "sum");
-      box.append(cap, body);
-      container.append(box);
-    }
-
-    const list = document.createElement("div");
-    list.className = "mm-layer-points";
-    layers.points.forEach((point, i) => {
-      const item = document.createElement("div");
-      item.className = "mm-layer-point";
-      item.dataset.pointIdx = String(i);
-      const head = document.createElement("div");
-      head.className = "mm-layer-point-head";
-      const no = document.createElement("span");
-      no.className = "mm-layer-point-no";
-      no.textContent = String(i + 1);
-      const main = document.createElement("div");
-      main.className = "mm-layer-point-main";
-      if (point.label.trim()) {
-        const label = document.createElement("strong");
-        label.className = "mm-layer-point-label";
-        label.textContent = point.label;
-        main.append(label);
-      }
-      const core = document.createElement("span");
-      core.className = "mm-layer-point-core";
-      appendBlockText(core, point.core, study && !card.parenOpen, `p${i}core`);
-      main.append(core);
-      head.append(no, main);
-      item.append(head);
-
-      if (point.detail.trim()) {
-        const detailBox = document.createElement("div");
-        detailBox.className = "mm-layer-point-detail";
-        appendBlockText(detailBox, point.detail, study && !card.parenOpen, `p${i}detail`);
-        if (skeleton) {
-          detailBox.style.display = "none";
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "mm-btn mm-btn-sm mm-layer-detail-toggle";
-          btn.dataset.role = "layer-detail-toggle";
-          btn.textContent = "展开本点";
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            const willShow = detailBox.style.display === "none";
-            detailBox.style.display = willShow ? "block" : "none";
-            btn.textContent = willShow ? "收起本点" : "展开本点";
-          });
-          item.append(btn);
-        }
-        item.append(detailBox);
-      }
-      list.append(item);
-    });
-    container.append(list);
-
-    if (layers.extra.trim()) {
-      const wrap = document.createElement("div");
-      wrap.className = "mm-layer-extra-wrap";
-      const box = document.createElement("div");
-      box.className = "mm-layer-extra";
-      const cap = document.createElement("span");
-      cap.className = "mm-layer-cap";
-      cap.textContent = "补充";
-      const body = document.createElement("span");
-      body.className = "mm-layer-body";
-      appendBlockText(body, layers.extra, study && !card.parenOpen, "extra");
-      box.append(cap, body);
-      if (skeleton) {
-        box.style.display = "none";
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "mm-btn mm-btn-sm mm-layer-extra-toggle";
-        btn.dataset.role = "layer-extra-toggle";
-        btn.textContent = "查看补充（不计必踩点）";
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          const willShow = box.style.display === "none";
-          box.style.display = willShow ? "block" : "none";
-          btn.textContent = willShow ? "收起补充" : "查看补充（不计必踩点）";
-        });
-        wrap.append(btn);
-      }
-      wrap.append(box);
-      container.append(wrap);
-    }
-  }
-
-  #buildLayeredAnswerEditor(card: Card, row: HTMLElement, fields: HTMLElement): void {
-    row.dataset.answerMode = "layered";
-    const initial = parseLayeredAnswer(card.answer) ?? suggestLayeredDraft(card.answer).draft;
-    let working: LayeredAnswer = {
-      summary: initial.summary,
-      points: initial.points.map((p) => ({ ...p })),
-      extra: initial.extra,
-    };
-
-    // 题干继续用带【得分词】高亮的输入框
-    const qArea = this.#keywordArea(card, "question", 2, "输入一个核心考点问题（题型用右上角下拉选，不用手打【填空】）", () => {});
-    fields.append(this.#fieldLabel("正面 · 题干"), qArea.wrap);
-
-    const bar = document.createElement("div");
-    bar.className = "mm-layer-editor-bar";
-    const cap = document.createElement("span");
-    cap.className = "mm-field-label";
-    cap.textContent = "背面 · 分层要点";
-    const modeBtns = document.createElement("div");
-    modeBtns.className = "mm-layer-mode-btns";
-    const layeredOn = document.createElement("button");
-    layeredOn.type = "button";
-    layeredOn.className = "mm-btn mm-btn-sm on";
-    layeredOn.textContent = "分层框";
-    // 不用 disabled 标当前态：通用 :disabled 会把透明度压到 0.4，看着像「不可用/坏了」
-    layeredOn.setAttribute("aria-pressed", "true");
-    layeredOn.title = "当前正在使用分层框（总纲 + 得分点分区编辑）";
-    const plainBtn = document.createElement("button");
-    plainBtn.type = "button";
-    plainBtn.className = "mm-btn mm-btn-sm";
-    plainBtn.setAttribute("aria-pressed", "false");
-    plainBtn.dataset.role = "to-plain-editor";
-    plainBtn.textContent = "原文框";
-    plainBtn.title = "回到一个大文本框编辑（已写入的分层文字原样保留）";
-    // 同上：阻止 mousedown 抢焦点触发 focusout 重绘把按钮换掉
-    plainBtn.addEventListener("mousedown", (e) => e.preventDefault());
-    plainBtn.addEventListener("click", () => {
-      this.#flushCard(card.id);
-      this.#structuredEditCards.set(card.id, false);
-      this.#renderLibraryListNow();
-    });
-    modeBtns.append(layeredOn, plainBtn);
-    bar.append(cap, modeBtns);
-    fields.append(bar);
-
-    const host = document.createElement("div");
-    host.className = "mm-layer-editor";
-    host.dataset.layerEditorHost = "1";
-
-    const summaryCap = document.createElement("div");
-    summaryCap.className = "mm-layer-field-cap";
-    summaryCap.textContent = "一句话总纲（可选，骨架层最先露出）";
-    const summaryTa = document.createElement("textarea");
-    summaryTa.className = "mm-field-input mm-grow-ta mm-layer-grow";
-    summaryTa.dataset.layerField = "summary";
-    summaryTa.rows = 1;
-    summaryTa.value = working.summary;
-    summaryTa.placeholder = "一句话定性，例如：人民是阅卷人，党的工作只能由人民评判";
-
-    const pointsHost = document.createElement("div");
-    pointsHost.className = "mm-layer-points-edit";
-
-    const addPointBtn = document.createElement("button");
-    addPointBtn.type = "button";
-    addPointBtn.className = "mm-btn mm-btn-sm mm-layer-add-point";
-    addPointBtn.dataset.role = "add-layer-point";
-    addPointBtn.textContent = "＋ 加一个得分点（核心句里按 Enter 也能加下一点）";
-
-    const extraBox = document.createElement("details");
-    extraBox.className = "mm-layer-extra-box";
-    extraBox.open = Boolean(working.extra.trim());
-    const extraSummary = document.createElement("summary");
-    const extraTa = document.createElement("textarea");
-    extraTa.className = "mm-field-input mm-grow-ta mm-layer-grow";
-    extraTa.dataset.layerField = "extra";
-    extraTa.rows = 2;
-    extraTa.value = working.extra;
-    extraTa.placeholder = "补充例子、易混提示或答题模板（完整展开时最后显示，忘了不判卡壳）";
-    const syncExtraCap = (): void => {
-      extraSummary.textContent = working.extra.trim() ? "补充 / 易混旁注（已填 · 不计必踩点）" : "补充 / 易混旁注（可选，不计必踩点）";
-    };
-    extraTa.addEventListener("input", () => {
-      working.extra = extraTa.value;
-      emit();
-      syncExtraCap();
-      this.#scheduleGrow(extraTa);
-    });
-    syncExtraCap();
-    extraBox.append(extraSummary, extraTa);
-
-    host.append(summaryCap, summaryTa, pointsHost, addPointBtn, extraBox);
-
-    const tools = document.createElement("div");
-    tools.className = "mm-cloze-tools mm-layer-tools";
-    let parenOpenNow = Boolean(card.parenOpen);
-    const holeBtn = document.createElement("button");
-    holeBtn.type = "button";
-    holeBtn.className = "mm-btn mm-btn-sm mm-self-test-btn";
-    holeBtn.textContent = "遮住考一考";
-    holeBtn.title = "把选中的词标成自测遮词（背诵时默认遮住、点一下揭晓）";
-    const parenLabel = document.createElement("label");
-    parenLabel.className = "mm-paren-open-toggle";
-    parenLabel.title = "开启后普通中文括号（）保持原文露出；开启时点「遮住考一考」会自动用自测遮词标记而不是普通括号";
-    const parenCb = document.createElement("input");
-    parenCb.type = "checkbox";
-    parenCb.checked = parenOpenNow;
-    parenCb.dataset.role = "paren-open-cb";
-    parenCb.addEventListener("change", () => {
-      parenOpenNow = parenCb.checked;
-      this.#cb.onSetParenOpen?.(card.id, parenOpenNow, this.#owningSid());
-      updateStatus();
-    });
-    parenLabel.append(parenCb, document.createTextNode("普通（）不自动遮"));
-
-    const kwBtn = document.createElement("button");
-    kwBtn.type = "button";
-    kwBtn.className = "mm-btn mm-btn-sm";
-    kwBtn.textContent = "标为得分词";
-    kwBtn.title = "选中要盯住的词标成【得分词】，翻面后高亮显示，方便核对踩分点";
-    const splitBtn = document.createElement("button");
-    splitBtn.type = "button";
-    splitBtn.className = "mm-btn mm-btn-sm mm-split-card-btn";
-    splitBtn.dataset.role = "split-card";
-    splitBtn.textContent = "拆成多卡";
-    splitBtn.title = "把一题多问拆成几张单考点小卡（先出预览，可改再确认；一步撤销）";
-    splitBtn.addEventListener("click", () => void this.#openCardSplitDialog(card.id, qArea.ta.value));
-
-    const statusEl = document.createElement("span");
-    statusEl.className = "mm-cloze-count";
-    tools.append(holeBtn, parenLabel, kwBtn, statusEl, splitBtn);
-
-    fields.append(host, tools);
-
-    let lastTa: HTMLInputElement | HTMLTextAreaElement = qArea.ta;
-    qArea.ta.addEventListener("focus", () => {
-      lastTa = qArea.ta;
-    });
-    summaryTa.addEventListener("focus", () => {
-      lastTa = summaryTa;
-    });
-    extraTa.addEventListener("focus", () => {
-      lastTa = extraTa;
-    });
-
-    const updateStatus = (): void => {
-      const text = serializeLayeredAnswer(working);
-      statusEl.textContent = layeredSummaryText(working, selfTestCountOf(text, parenOpenNow));
-    };
-    const emit = (): void => {
-      const text = serializeLayeredAnswer(working);
-      this.#queueUpdate(card.id, { answer: text });
-      updateStatus();
-    };
-
-    const syncWorkingFromControl = (el: HTMLInputElement | HTMLTextAreaElement): void => {
-      const field = el.dataset.layerField;
-      const idx = Number(el.dataset.idx ?? -1);
-      if (field === "summary") working.summary = el.value;
-      else if (field === "extra") working.extra = el.value;
-      else if (field === "label" && working.points[idx]) working.points[idx]!.label = el.value;
-      else if (field === "core" && working.points[idx]) working.points[idx]!.core = el.value;
-      else if (field === "detail" && working.points[idx]) working.points[idx]!.detail = el.value;
-    };
-
-    const renderPointsDom = (focusTarget?: { kind: "label" | "core"; idx: number }): void => {
-      const nodes = working.points.map((point, i) => {
-        const box = document.createElement("div");
-        box.className = "mm-layer-point-edit";
-        box.dataset.pointEdit = String(i);
-
-        const head = document.createElement("div");
-        head.className = "mm-layer-point-edit-head";
-        const no = document.createElement("span");
-        no.className = "mm-layer-point-no";
-        no.textContent = String(i + 1);
-        const labelInput = document.createElement("input");
-        labelInput.type = "text";
-        labelInput.className = "mm-field-input mm-layer-label-input";
-        labelInput.dataset.layerField = "label";
-        labelInput.dataset.idx = String(i);
-        labelInput.value = point.label;
-        labelInput.placeholder = "要点标签（如：根本标准）";
-        labelInput.setAttribute("aria-label", `第 ${i + 1} 点标签`);
-        labelInput.addEventListener("focus", () => {
-          lastTa = labelInput;
-        });
-        labelInput.addEventListener("input", () => {
-          syncWorkingFromControl(labelInput);
-          emit();
-        });
-
-        const spacer = document.createElement("span");
-        spacer.className = "mm-spacer";
-        const smallBtn = (txt: string, title: string, fn: () => void): HTMLButtonElement => {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.className = "mm-card-icon-btn";
-          b.textContent = txt;
-          b.title = title;
-          b.setAttribute("aria-label", title);
-          b.addEventListener("click", fn);
-          return b;
-        };
-        const upB = smallBtn("↑", `上移第 ${i + 1} 个要点`, () => {
-          if (i === 0) return;
-          this.#flushCard(card.id);
-          const arr = working.points;
-          const [p] = arr.splice(i, 1);
-          arr.splice(i - 1, 0, p!);
-          emit();
-          renderPointsDom({ kind: "label", idx: i - 1 });
-        });
-        const downB = smallBtn("↓", `下移第 ${i + 1} 个要点`, () => {
-          if (i >= working.points.length - 1) return;
-          this.#flushCard(card.id);
-          const arr = working.points;
-          const [p] = arr.splice(i, 1);
-          arr.splice(i + 1, 0, p!);
-          emit();
-          renderPointsDom({ kind: "label", idx: i + 1 });
-        });
-        const delB = smallBtn("✕", `删除第 ${i + 1} 个要点（可 Ctrl+Z 撤销）`, () => {
-          this.#flushCard(card.id);
-          working.points.splice(i, 1);
-          emit();
-          renderPointsDom();
-        });
-        head.append(no, labelInput, spacer, upB, downB, delB);
-
-        const coreTa = document.createElement("textarea");
-        coreTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-layer-core";
-        coreTa.dataset.layerField = "core";
-        coreTa.dataset.idx = String(i);
-        coreTa.rows = 1;
-        coreTa.value = point.core;
-        coreTa.placeholder = "核心得分句（骨架层露出的内容；选词点下方「遮选中为洞」）";
-        coreTa.setAttribute("aria-label", `第 ${i + 1} 点核心句`);
-        coreTa.addEventListener("focus", () => {
-          lastTa = coreTa;
-        });
-        coreTa.addEventListener("input", () => {
-          syncWorkingFromControl(coreTa);
-          emit();
-          this.#scheduleGrow(coreTa);
-        });
-        coreTa.addEventListener("keydown", (e) => {
-          if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
-          e.preventDefault();
-          working.points.splice(i + 1, 0, { label: "", core: "", detail: "" });
-          emit();
-          renderPointsDom({ kind: "label", idx: i + 1 });
-        });
-
-        const detBox = document.createElement("details");
-        detBox.className = "mm-layer-detail-box";
-        detBox.open = Boolean(point.detail.trim());
-        const detSum = document.createElement("summary");
-        detSum.textContent = point.detail.trim() ? "展开说明（已填，全展开时显示）" : "展开说明（可选，骨架层收起）";
-        const detTa = document.createElement("textarea");
-        detTa.className = "mm-field-input mm-grow-ta mm-layer-grow mm-layer-detail";
-        detTa.dataset.layerField = "detail";
-        detTa.dataset.idx = String(i);
-        detTa.rows = 2;
-        detTa.value = point.detail;
-        detTa.placeholder = "这一点的长论证、原文依据或解释写在这里（不用包 〖〗）";
-        detTa.addEventListener("focus", () => {
-          lastTa = detTa;
-        });
-        detTa.addEventListener("input", () => {
-          syncWorkingFromControl(detTa);
-          detSum.textContent = detTa.value.trim() ? "展开说明（已填，全展开时显示）" : "展开说明（可选，骨架层收起）";
-          emit();
-          this.#scheduleGrow(detTa);
-        });
-        detBox.append(detSum, detTa);
-        box.append(head, coreTa, detBox);
-        return box;
-      });
-      replaceChildren(pointsHost, ...nodes);
-      for (const ta of pointsHost.querySelectorAll<HTMLTextAreaElement>("textarea.mm-grow-ta")) this.#scheduleGrow(ta);
-
-      if (focusTarget) {
-        const sel =
-          focusTarget.kind === "label"
-            ? `input.mm-layer-label-input[data-idx="${focusTarget.idx}"]`
-            : `textarea.mm-layer-core[data-idx="${focusTarget.idx}"]`;
-        pointsHost.querySelector<HTMLElement>(sel)?.focus();
-      }
-    };
-
-    summaryTa.addEventListener("input", () => {
-      working.summary = summaryTa.value;
-      emit();
-      this.#scheduleGrow(summaryTa);
-    });
-
-    addPointBtn.addEventListener("click", () => {
-      working.points.push({ label: "", core: "", detail: "" });
-      emit();
-      renderPointsDom({ kind: "label", idx: working.points.length - 1 });
-    });
-
-    for (const btn of [holeBtn, kwBtn]) btn.addEventListener("mousedown", (e) => e.preventDefault());
-    const wrapLayerSelection = (open: string, close: string): void => {
-      const ta = lastTa.isConnected ? lastTa : summaryTa;
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? start;
-      const selected = ta.value.slice(start, end);
-      const inserted = selected ? `${open}${selected}${close}` : `${open}${close}`;
-      ta.setRangeText(inserted, start, end, "end");
-      ta.focus();
-      ta.setSelectionRange(selected ? start + inserted.length - 1 : start + open.length, selected ? start + inserted.length - 1 : start + open.length);
-      syncWorkingFromControl(ta);
-      emit();
-      if (ta instanceof HTMLTextAreaElement) this.#scheduleGrow(ta);
-    };
-    holeBtn.addEventListener("click", () =>
-      parenOpenNow ? wrapLayerSelection("〖", "〗") : wrapLayerSelection("（", "）"),
-    );
-    kwBtn.addEventListener("click", () => wrapLayerSelection("【", "】"));
-
-    // 外部撤销 / 导入改动时把最新 answer 同步回各分区框。
-    // ★ 220ms 自动保存回写 store 时也会触发 setSubjects → #syncFields；若内容与本地一致必须原样不动，
-    //   否则每停笔 220ms 就重建一遍要点 DOM，正在打字的输入框焦点会被抽走。
-    this.#layerSyncers.set(row, (answerText: string) => {
-      if (answerText === serializeLayeredAnswer(working)) {
-        updateStatus();
-        return;
-      }
-      const parsed = parseLayeredAnswer(answerText) ?? suggestLayeredDraft(answerText).draft;
-      working = { summary: parsed.summary, points: parsed.points.map((p) => ({ ...p })), extra: parsed.extra };
-      summaryTa.value = working.summary;
-      extraTa.value = working.extra;
-      extraBox.open = Boolean(working.extra.trim());
-      syncExtraCap();
-      renderPointsDom();
-      this.#scheduleGrow(summaryTa);
-      this.#scheduleGrow(extraTa);
-      updateStatus();
-    });
-
-    renderPointsDom();
-    this.#scheduleGrow(summaryTa);
-    updateStatus();
-  }
-
-  /** 「整理分层草稿」弹窗：展示结构化预览 + 可微调的规范文本框，确认后才写进卡 */
-  async #openLayerDraftPreview(cardId: string): Promise<void> {
-    this.#flushCard(cardId);
-    const fresh = this.#notebook()?.cards.find((c) => c.id === cardId);
-    if (!fresh) return;
-    const suggestion = suggestLayeredDraft(fresh.answer);
-    const initialText = serializeLayeredAnswer(suggestion.draft);
-    if (!initialText) {
-      await alertDialog("这张卡还是空的，先在正面或背面写点内容再整理分层。", "没内容可整理");
-      return;
-    }
-
-    const body = document.createElement("div");
-    body.className = "mm-layer-draft-preview";
-    const p = document.createElement("p");
-    p.style.lineHeight = "1.6";
-    p.style.margin = "0 0 8px";
-    p.textContent = suggestion.fromPlain
-      ? "已按原文里的编号和「一句话 / 展开 / 补充」习惯整理成三层。原文的实质句子都保留；你可以在下面框里直接改标签、挪动句子，确认后才会写入这张卡（可用 Ctrl+Z 撤销）。"
-      : "这张卡已经是规范分层文本了。你可以在下方微调后确认；打开「分层框」按钮还能按小框编辑。";
-    body.append(p);
-
-    const summaryBox = document.createElement("div");
-    summaryBox.className = "mm-layer-draft-summary";
-    const ta = document.createElement("textarea");
-    ta.className = "mm-field-input mm-prompt-textarea";
-    ta.value = initialText;
-    ta.rows = 10;
-    ta.setAttribute("aria-label", "分层整理预览文本（可直接修改）");
-
-    const refreshSummaryBox = (): void => {
-      const parsed = parseLayeredAnswer(ta.value) ?? suggestLayeredDraft(ta.value).draft;
-      summaryBox.textContent = `将保存为：${parsed.summary.trim() ? "有总纲 · " : "无总纲 · "}${layeredSummaryText(parsed, countHoles(ta.value))}`;
-    };
-    ta.addEventListener("input", refreshSummaryBox);
-    refreshSummaryBox();
-    body.append(summaryBox, ta);
-
-    const ok = await panelDialog({
-      title: "分层整理预览",
-      body,
-      okText: "采用这份分层",
-      cancelText: "取消",
-      focus: "ok",
-      panelClass: "mm-modal-dedupe",
-    });
-    if (!ok) return;
-    const parsed = parseLayeredAnswer(ta.value) ?? suggestLayeredDraft(ta.value).draft;
-    const finalText = serializeLayeredAnswer(parsed);
-    if (!finalText) return;
-    this.#cb.onUpdateCard?.(cardId, { answer: finalText }, this.#owningSid());
-    this.#structuredEditCards.set(cardId, true);
-    this.#editingCards.add(cardId);
-    this.#renderLibraryListNow();
   }
 
   /** 「拆成多卡」预览：每张子卡都能改题干和答案，确认后一次写库（Ctrl+Z 一步退回） */
@@ -5600,7 +5210,7 @@ export class NoteView {
       this.#queueUpdate(card.id, { [field]: ta.value });
       if (field === "answer") {
         const countEl = ta.closest(".mm-note-card")?.querySelector(".mm-cloze-count");
-        if (countEl) countEl.textContent = `${countHoles(ta.value)} 处挖空`;
+        if (countEl) countEl.textContent = `${this.#memoCount("holes", ta.value)} 处挖空`;
       }
       // 挖空原文同样自适应高度（手机端一屏放不下时整页滚）
       if (ta.classList.contains("mm-grow-ta")) this.#scheduleGrow(ta);
@@ -5632,7 +5242,16 @@ export class NoteView {
     rows: number,
     placeholder: string,
     refresh: () => void,
-  ): { wrap: HTMLElement; ta: HTMLTextAreaElement; sync: () => void } {
+    hideScan?: HideScan | null,
+  ): {
+    wrap: HTMLElement;
+    ta: HTMLTextAreaElement;
+    sync: () => void;
+    stored: () => string;
+    setStored: (text: string) => void;
+    wrapSkelHide: () => boolean;
+    commitView: () => void;
+  } {
     const wrap = document.createElement("div");
     wrap.className = "mm-kw-wrap";
 
@@ -5644,8 +5263,16 @@ export class NoteView {
     ta.className = `mm-field-input ${field} mm-kw-input mm-grow-ta`;
     ta.dataset.field = field;
     ta.rows = rows;
-    ta.value = card[field];
     ta.placeholder = placeholder;
+
+    // 答案框的「隐藏段编辑态」：〖…〗 在编辑框里先收成「……」，点一下才展开原文来改。
+    // 只有调用方给了扫描器（hideScan）才启用；题干框照旧显示原文。
+    // 真身（带〖〗）在 hState.stored 里；ta.value 只是视图，不直接落库。
+    const scan: HideScan | null = hideScan ?? null;
+    let hState: HideEditState | null = scan ? { stored: card[field], open: [] } : null;
+    let hView: HideEditView | null = scan && hState ? hideEditView(hState.stored, hState.open, scan) : null;
+    ta.value = hView ? hView.view : card[field];
+    let composing = false;
 
     // 显示层的正文要跟字立刻变（它就是用户看见的那行字），但「让出滚动条宽度」
     // 要读布局：放到下一帧合一次，别让每一下敲字都同步拉一次重排（老机型打字发黏）
@@ -5680,6 +5307,18 @@ export class NoteView {
 
     const paint = (): void => {
       if (isPhone()) return;
+      // 隐藏编辑态：展开态切换（同一段原文展开/收回时 ta.value 长度可能恰好一样）也要重画胶囊，
+      // htmlToWrite 内部自己按 html 字符串去重，没变不会碰 DOM
+      if (scan && hState && hView) {
+        const next = layer.htmlToWrite(hideEditMarkup(ta.value, hView));
+        if (next !== null) {
+          display.innerHTML = next;
+          queueGeometry();
+        }
+        display.scrollTop = ta.scrollTop;
+        display.scrollLeft = ta.scrollLeft;
+        return;
+      }
       // 正文没变：只同步滚动，不重建显示层。每张卡各有一层高亮，
       // 重建一次就是一次 HTML 解析 + 一次布局 —— 只重建被改的那一张，别的卡一块都不碰
       if (!layer.commit(ta.value)) {
@@ -5687,7 +5326,7 @@ export class NoteView {
         display.scrollLeft = ta.scrollLeft;
         return;
       }
-      const next = layer.htmlToWrite(keywordMarkup(ta.value, hideMarkup));
+      const next = layer.htmlToWrite(keywordMarkup(ta.value));
       if (next !== null) display.innerHTML = next;
       display.scrollTop = ta.scrollTop;
       display.scrollLeft = ta.scrollLeft;
@@ -5709,30 +5348,228 @@ export class NoteView {
       });
     };
 
-    area = { ta, cardId: card.id, field, refresh, sync, measureInset, applyInset, geoStamp: -1 };
+    const regrow = (): void => {
+      if (ta.classList.contains("mm-grow-ta")) this.#scheduleGrow(ta);
+    };
+
+    /** 把 hState 重新渲染成视图（只更新缓存，不碰输入框） */
+    const remask = (): void => {
+      if (!scan || !hState) return;
+      hView = hideEditView(hState.stored, hState.open, scan);
+    };
+
+    /** 点中收起的「……」→ 展开成纯原文（不带〖〗），光标落在原文开头；其它展开段不动 */
+    const expandAt = (pos: number): boolean => {
+      if (!scan || !hState || !hView) return false;
+      const sp = hideEditClosedSpanAt(hView.spans, pos);
+      if (!sp) return false;
+      const res = hideEditExpand(hState, sp.index, scan);
+      if (!res) return false;
+      hState = res.state;
+      hView = { view: res.view, spans: res.spans };
+      ta.value = res.view;
+      ta.focus();
+      ta.setSelectionRange(res.caret, res.caret);
+      sync();
+      regrow();
+      return true;
+    };
+
+    /** 选区离开哪段展开的原文，哪段就自动收回「……」（没离开的全部保留） */
+    const settleSelection = (): void => {
+      if (!scan || !hState || composing) return;
+      if (hState.open.length === 0) return;
+      const res = hideEditCollapse(hState, ta.selectionStart ?? 0, ta.selectionEnd ?? 0, scan);
+      if (!res) return;
+      hState = res.state;
+      hView = { view: res.view, spans: res.spans };
+      ta.value = res.view;
+      ta.setSelectionRange(res.selStart, res.selEnd);
+      sync();
+      regrow();
+    };
+
+    /** 失焦：展开的全部收回，顺手清掉没写字的空 〖〗 壳子 */
+    const collapseAll = (): void => {
+      if (!scan || !hState) return;
+      const cleaned = hState.stored.replace(/〖\s*〗/g, "");
+      const storedChanged = cleaned !== hState.stored;
+      if (!storedChanged && hState.open.length === 0) return;
+      hState = { stored: cleaned, open: [] };
+      hView = hideEditView(hState.stored, hState.open, scan);
+      ta.value = hView.view;
+      sync();
+      regrow();
+      if (storedChanged) this.#queueUpdate(card.id, { [field]: hState.stored });
+    };
+
+    /** 落库用的文本：隐藏编辑态拿 stored（带〖〗），普通框就是输入框的值 */
+    const stored = (): string => (hState ? hState.stored : ta.value);
+
+    /** 外部改了库里的文本（撤销 / 同步）：重设视图，全部收回 */
+    const setStored = (text: string): void => {
+      if (scan) {
+        hState = { stored: text, open: [] };
+        hView = hideEditView(text, [], scan);
+        ta.value = hView.view;
+      } else {
+        ta.value = text;
+      }
+      regrow();
+    };
+
+    /** 调用方直接改过 ta.value（包【关键词】/ 挖了（））：把改动折回 stored 并排保存 */
+    const commitView = (): void => {
+      if (!scan || !hState) {
+        this.#queueUpdate(card.id, { [field]: ta.value });
+        return;
+      }
+      const selS = ta.selectionStart ?? 0;
+      const selE = ta.selectionEnd ?? 0;
+      hState = hideEditAfterInput(hState, ta.value, scan);
+      hView = hideEditView(hState.stored, hState.open, scan);
+      if (hView.view !== ta.value) {
+        ta.value = hView.view;
+        ta.setSelectionRange(Math.min(selS, hView.view.length), Math.min(selE, hView.view.length));
+      }
+      this.#queueUpdate(card.id, { [field]: hState.stored });
+      sync();
+      refresh();
+      regrow();
+    };
+
+    /**
+     * 把答案框里的选区包成隐藏段并立刻收回「……」（空选区 = 插入一对空括号并展开，直接往里写）。
+     * 返回 false 只表示「这个框没有隐藏编辑态」，调用方走原来的普通写法。
+     */
+    const wrapSkelHide = (): boolean => {
+      if (!scan || !hState || !hView) return false;
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? 0;
+      if (end > start) {
+        const res = hideEditWrapSelection(hState, start, end, scan);
+        // 全是空白 / 包不进去：什么也不动（别把原文字改坏）
+        if (!res) return true;
+        hState = res.state;
+        hView = { view: res.view, spans: res.spans };
+        ta.value = res.view;
+        ta.focus();
+        ta.setSelectionRange(res.caret, res.caret);
+      } else {
+        const inserted = "〖〗";
+        ta.setRangeText(inserted, start, end, "end");
+        ta.focus();
+        ta.setSelectionRange(start + 1, start + 1);
+        hState = hideEditAfterInput(hState, ta.value, scan);
+        remask();
+      }
+      this.#queueUpdate(card.id, { [field]: hState.stored });
+      sync();
+      refresh();
+      regrow();
+      return true;
+    };
+
+    area = {
+      ta,
+      cardId: card.id,
+      field,
+      refresh,
+      sync,
+      measureInset,
+      applyInset,
+      geoStamp: -1,
+      stored,
+      setStored,
+      wrapSkelHide,
+      commitView,
+    };
     this.#kwAreas.set(ta, area);
 
     ta.addEventListener("input", () => {
-      this.#queueUpdate(card.id, { [field]: ta.value });
+      if (scan && hState) {
+        // 输入框里的是视图：拿它推回带〖〗的真身，落库只写真身
+        const prevLen = ta.value.length;
+        hState = hideEditAfterInput(hState, ta.value, scan);
+        remask();
+        // 手打全了 〖…〗：括号立刻从视图收掉、转成展开段（长度差补回光标）
+        if (hView && hView.view !== ta.value) {
+          const s0 = ta.selectionStart ?? prevLen;
+          const e0 = ta.selectionEnd ?? prevLen;
+          ta.value = hView.view;
+          ta.setSelectionRange(Math.max(0, s0 - (prevLen - ta.value.length)), Math.max(0, e0 - (prevLen - ta.value.length)));
+        }
+        this.#queueUpdate(card.id, { [field]: hState.stored });
+      } else {
+        this.#queueUpdate(card.id, { [field]: ta.value });
+      }
       sync();
       refresh();
       this.#hideMarkFloat();
       // 编辑卡随内容自适应高度：长卡一屏放不下时整页滚，不再只在框里滚
-      if (ta.classList.contains("mm-grow-ta")) this.#scheduleGrow(ta);
+      regrow();
+    });
+    ta.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    ta.addEventListener("compositionend", () => {
+      composing = false;
+      settleSelection();
     });
     ta.addEventListener("scroll", () => {
       display.scrollTop = ta.scrollTop;
       display.scrollLeft = ta.scrollLeft;
     });
     ta.addEventListener("select", () => {
+      // 只在 select 里刷浮钮，不在这里收回展开段（否则代码里 setSelectionRange 刚把光标放进新展开段，
+      // 就会触发 select 把别的已展开段误收掉）。收回统一交给 click / 方向键 / 失焦。
       if (ta.selectionStart === ta.selectionEnd) this.#hideMarkFloat();
     });
+    // 防误删：光标贴着收起的「……」按 Backspace/Delete → 跳过占位符，不吞隐藏原文
+    ta.addEventListener("keydown", (e) => {
+      if (!scan || !hView || composing || e.isComposing) return;
+      if (e.key !== "Backspace" && e.key !== "Delete") return;
+      const target = hideEditDeleteTarget(hView.spans, ta.selectionStart ?? 0, ta.selectionEnd ?? 0, e.key === "Backspace" ? "backward" : "forward");
+      if (target === null) return;
+      e.preventDefault();
+      ta.setSelectionRange(target, target);
+    });
+    // 安卓软键盘有些删键只发 beforeinput（keydown 已 preventDefault 时浏览器不会再发这里）
+    ta.addEventListener("beforeinput", (e) => {
+      if (!scan || !hView || composing || e.defaultPrevented) return;
+      const it = (e as InputEvent).inputType || "";
+      const dir = it === "deleteContentBackward" ? "backward" : it === "deleteContentForward" ? "forward" : null;
+      if (!dir) return;
+      const target = hideEditDeleteTarget(hView.spans, ta.selectionStart ?? 0, ta.selectionEnd ?? 0, dir);
+      if (target === null) return;
+      e.preventDefault();
+      ta.setSelectionRange(target, target);
+    });
+    ta.addEventListener("keyup", (e) => {
+      // 方向键 / Home / End 把光标移出展开段 → 自动收回；输入法组字中不动
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Home" || e.key === "End") {
+        settleSelection();
+      }
+    });
+    ta.addEventListener("click", () => {
+      if (composing) return;
+      const pos = ta.selectionStart ?? 0;
+      // 点中收起的「……」→ 直接展开这一处，其它已展开的先留着方便对照改；点到别处才收回光标离开的那几段
+      if (ta.selectionStart === ta.selectionEnd && hView && hideEditClosedSpanAt(hView.spans, pos)) {
+        expandAt(pos);
+        return;
+      }
+      settleSelection();
+    });
     ta.addEventListener("focus", sync);
-    ta.addEventListener("blur", () => this.#hideMarkFloat());
+    ta.addEventListener("blur", () => {
+      this.#hideMarkFloat();
+      collapseAll();
+    });
 
     sync();
     wrap.append(display, ta);
-    return { wrap, ta, sync };
+    return { ...area, wrap };
   }
 
   /**
@@ -5880,6 +5717,10 @@ export class NoteView {
       this.#hideMarkFloat();
       return;
     }
+    if (kind === "hide" && ctx.field === "answer" && ctx.wrapSkelHide()) {
+      this.#hideMarkFloat();
+      return;
+    }
     const selected = ta.value.slice(start, end);
     const [open, close] = kind === "hide" ? ["〖", "〗"] : ["【", "】"];
     const inserted = `${open}${selected}${close}`;
@@ -5887,9 +5728,14 @@ export class NoteView {
     const caret = start + inserted.length - 1;
     ta.focus();
     ta.setSelectionRange(caret, caret);
-    this.#queueUpdate(ctx.cardId, { [ctx.field]: ta.value });
-    ctx.sync();
-    ctx.refresh();
+    if (ctx.field === "answer") {
+      // 隐藏编辑态：视图里的改动折回带〖〗的 stored 再落库
+      ctx.commitView();
+    } else {
+      this.#queueUpdate(ctx.cardId, { [ctx.field]: ta.value });
+      ctx.sync();
+      ctx.refresh();
+    }
     this.#hideMarkFloat();
   }
 
@@ -5958,7 +5804,6 @@ export class NoteView {
       chapterId,
       reviewQ: null,
       reviewKind: null,
-      layerStage: 0,
       backHidesAll: false,
     };
     this.#renderContent();
@@ -5970,11 +5815,20 @@ export class NoteView {
       this.#renderContent();
       return;
     }
+    this.#studyUi = {
+      eyeBtn: null,
+      flipBtn: null,
+      kwBtn: null,
+      skelAllBtn: null,
+      mapBtn: null,
+      inner: null,
+    };
 
     // 背诵中数据变化不重绘（setSubjects 早退），闭包里的 note 可能过期；一律以最新库为准
     note = this.#notebook() ?? note;
 
     const byId = new Map(note.cards.map((c) => [c.id, c]));
+    this.#studyCardIndex = { note, count: note.cards.length, map: byId };
     let cards: Card[];
     if (s.reviewQ) {
       // 回炉队列若含中途被删/撤销掉的卡，先从队列里剔除（连同已答前缀里的），
@@ -6175,11 +6029,11 @@ export class NoteView {
     });
 
     const type = studyCardType(card);
-    const holes = countHoles(card.answer);
+    const holes = this.#memoCount("holes", card.answer);
     const eyeBtn = document.createElement("button");
     eyeBtn.className = "mm-btn mm-btn-sm";
     eyeBtn.dataset.role = "eye";
-    const selfTestCount = card.parenOpen ? countHides(card.answer) : holes;
+    const selfTestCount = card.parenOpen ? this.#memoCount("hides", card.answer) : holes;
     eyeBtn.textContent =
       type === "cloze"
         ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
@@ -6192,6 +6046,7 @@ export class NoteView {
       if (studyCardType(card) === "cloze") this.#toggleRevealAll();
       else this.#toggleBasicEyeAll(card);
     });
+    if (this.#studyUi) this.#studyUi.eyeBtn = eyeBtn;
 
     const flipBtn = document.createElement("button");
     flipBtn.className = "mm-btn mm-btn-sm primary";
@@ -6200,9 +6055,13 @@ export class NoteView {
     flipBtn.classList.toggle("primary", !s.reviewQ);
     flipBtn.style.display = type === "cloze" ? "none" : "";
     flipBtn.addEventListener("click", () => this.#toggleFlip());
+    if (this.#studyUi) this.#studyUi.flipBtn = flipBtn;
 
-    const kwCount = type === "basic" ? countMarks(card.answer) : 0;
-    const hideCount = type === "basic" ? countHides(card.question) + countHides(card.answer) : 0;
+    const kwCount = type === "basic" ? this.#memoCount("marks", card.answer) : 0;
+    const hideCount =
+      type === "basic"
+        ? this.#memoCount("hides", card.question) + this.#memoCount("hides", card.answer)
+        : 0;
     const kwBtn = document.createElement("button");
     kwBtn.className = "mm-btn mm-btn-sm";
     kwBtn.dataset.role = "kw";
@@ -6210,6 +6069,17 @@ export class NoteView {
     kwBtn.title = "背的时候把【关键词】和〖隐藏〗收成 ▢，想不起来再点开";
     kwBtn.style.display = (kwCount + hideCount > 0 && s.flipped) ? "" : "none";
     kwBtn.addEventListener("click", () => this.#toggleKwHidden());
+    if (this.#studyUi) this.#studyUi.kwBtn = kwBtn;
+
+    const skelParsedNow = type !== "cloze" ? this.#parseSkel(card.answer) : null;
+    const skelAllBtn = document.createElement("button");
+    skelAllBtn.className = "mm-btn mm-btn-sm";
+    skelAllBtn.dataset.role = "skel-all-hides";
+    skelAllBtn.textContent = "展开隐藏";
+    skelAllBtn.title = "展开或收起全部隐藏段（手机也可在卡片背面画圈展开）";
+    skelAllBtn.style.display = s.flipped && skelParsedNow && countSkeletonHides(skelParsedNow) > 0 ? "" : "none";
+    skelAllBtn.addEventListener("click", () => this.#toggleAllSkeletonHides());
+    if (this.#studyUi) this.#studyUi.skelAllBtn = skelAllBtn;
 
     const hint = document.createElement("span");
     hint.className = "mm-study-hint";
@@ -6277,7 +6147,7 @@ export class NoteView {
         nextBtn.addEventListener("click", () => this.#navStudy(1));
         foot.append(starBtn, eyeBtn, firstCharBtn, flipBtn, nextBtn, hint);
       } else {
-        foot.append(starBtn, eyeBtn, kwBtn, flipBtn, hint);
+        foot.append(starBtn, eyeBtn, kwBtn, skelAllBtn, flipBtn, hint);
       }
     }
 
@@ -6311,6 +6181,7 @@ export class NoteView {
 
       face.append(body, faceHint);
       face.addEventListener("click", (e) => {
+        if (Date.now() < this.#suppressCardClickUntil) return;
         if ((e.target as HTMLElement).closest(".mm-cloze, button, a, input, textarea")) return;
         const sel = window.getSelection();
         if (sel && sel.toString().trim()) return;
@@ -6318,11 +6189,14 @@ export class NoteView {
       });
 
       holder.append(face);
+      // 单面挖空卡同样要能横滑换卡（以前这里提前 return，手势监听根本没挂上）
+      this.#bindStudyCardGestures(holder, card);
       return holder;
     }
 
     const inner = document.createElement("div");
     inner.className = "mm-flip-inner" + (s.flipped ? " flipped" : "");
+    if (this.#studyUi) this.#studyUi.inner = inner;
 
     const front = document.createElement("div");
     front.className = "mm-flip-face mm-flip-front";
@@ -6344,7 +6218,10 @@ export class NoteView {
     frontHint.append(kbdHint, document.createTextNode(" 查看答案"));
 
     front.append(frontBody, frontHint);
-    front.addEventListener("click", () => this.#toggleFlip());
+    front.addEventListener("click", () => {
+      if (Date.now() < this.#suppressCardClickUntil) return;
+      this.#toggleFlip();
+    });
 
     const backBody = document.createElement("div");
     backBody.className = "mm-flip-body";
@@ -6358,8 +6235,10 @@ export class NoteView {
       this.#toggleFlip();
     });
 
+    back.classList.remove("mm-skel-back");
     back.append(backBody, backHint);
     back.addEventListener("click", (e) => {
+      if (Date.now() < this.#suppressCardClickUntil) return;
       const target = e.target as HTMLElement;
       if (target.closest("button")) return;
       this.#toggleFlip();
@@ -6367,6 +6246,22 @@ export class NoteView {
 
     inner.append(front, back);
     holder.append(inner);
+
+    const mapBtn = document.createElement("button");
+    mapBtn.type = "button";
+    mapBtn.className = "mm-btn mm-btn-sm mm-card-map-btn";
+    mapBtn.dataset.role = "study-card-map";
+    mapBtn.textContent = "🧠 助记";
+    mapBtn.title = "进入这张卡的思维导图空间（助记钩子，不是得分整句）";
+    mapBtn.style.display = s.flipped && this.#parseSkel(card.answer) ? "" : "none";
+    mapBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (Date.now() < this.#suppressCardClickUntil) return;
+      this.#openStudyCardMap(card);
+    });
+    if (this.#studyUi) this.#studyUi.mapBtn = mapBtn;
+    holder.append(mapBtn);
+    this.#bindStudyCardGestures(holder, card);
     return holder;
   }
 
@@ -6415,45 +6310,59 @@ export class NoteView {
   }
 
   /** 背面只服务问答卡 —— 挖空卡是单面的 */
-  #fillBackBody(body: HTMLElement, card: Card): void {
-    const s = this.#study;
-    const layeredBack = cardType(card) === "basic" && isLayeredAnswerText(card.answer) ? parseLayeredAnswer(card.answer) : null;
-    replaceChildren(body);
+  /** 设置里改了「卡库答案隐藏内容」后立刻重绘卡库列表（阅读卡实时换显/遮） */
+  refreshLibraryForSettings(): void {
+    this.#renderLibraryListNow();
+  }
 
-    const badge = document.createElement("span");
-    badge.className = "mm-type-badge basic";
-    if (layeredBack && s && s.layerStage > 0) {
-      badge.textContent = s.layerStage === 1 ? "骨架层 · 得分点" : "问答卡 · 完整答案";
-      body.append(badge);
-      if (card.question.trim()) {
-        const context = document.createElement("div");
-        context.className = "mm-study-context";
-        this.#appendMarks(context, card, "question", {
-          maskKw: false,
-          maskHide: Boolean(s.hideMasked),
-          holes: false,
-          keyPrefix: "ctx",
-        });
-        body.append(context);
-      }
-      this.#appendLayeredView(body, card, layeredBack, true, s.layerStage === 1);
+  /**
+   * 卡库阅读卡的答案：【关键词】照常高亮，〖隐藏段〗按设置决定露原文还是收成「……」。
+   * 收成「……」时仍可点一下单独展开原文、再点收回（只改这一小段 DOM，不整页重排也不落库）。
+   */
+  #appendLibAnswer(parent: HTMLElement, card: Card): void {
+    if (this.#cb.getLibShowHidden?.()) {
+      // 用户选了「显示内容」：把【】和〖〗的外壳收掉，正文纯原文原样显示
+      appendKeywordText(parent, stripHiddenMarks(card.answer));
       return;
     }
-
-    badge.textContent = cardType(card) === "cloze" ? "问答卡 · 答案（本卡未标挖空）" : "问答卡 · 答案";
-    body.append(badge);
-
-    if (card.question.trim()) {
-      const context = document.createElement("div");
-      context.className = "mm-study-context";
-      this.#appendMarks(context, card, "question", {
-        maskKw: false,
-        maskHide: Boolean(s?.hideMasked),
-        holes: false,
+    const plainSlice = (text: string): void => {
+      appendKeywordText(parent, text.replace(/[〖〗]/g, ""));
+    };
+    const hides = findSkeletonHides(card.answer);
+    let cursor = 0;
+    for (const h of hides) {
+      if (h.start < cursor) continue;
+      if (h.start > cursor) plainSlice(card.answer.slice(cursor, h.start));
+      const span = document.createElement("span");
+      span.className = "mm-lib-hide masked";
+      span.dataset.role = "lib-hide";
+      span.textContent = "……";
+      span.title = "隐藏段：点一下显示内容，再点收回";
+      span.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const isMasked = span.classList.toggle("masked");
+        if (isMasked) {
+          span.textContent = "……";
+        } else {
+          replaceChildren(span);
+          appendKeywordText(span, h.text);
+        }
       });
-      body.append(context);
+      // 双击「……」不要把整张卡切进编辑态（单击展开后紧接着的第二下会算双击）
+      span.addEventListener("dblclick", (e) => e.stopPropagation());
+      parent.append(span);
+      cursor = h.end;
     }
+    if (cursor < card.answer.length) plainSlice(card.answer.slice(cursor));
+  }
 
+  #fillBackBody(body: HTMLElement, card: Card): void {
+    const s = this.#study;
+    replaceChildren(body);
+    body.classList.remove("mm-skel-body");
+
+    // 背面就是答案原文（有什么显示什么：首行总起「总：…」和 ①②③ 一起显示），
+    // 不摆类型徽标和题干复述；骨架卡（≥2 条①②③）的隐藏段不限长度，用 findSkeletonHides 认。
     const answer = document.createElement("div");
     answer.className = "mm-study-text";
     if (!card.answer.trim()) {
@@ -6465,6 +6374,7 @@ export class NoteView {
         maskHide: Boolean(s?.hideMasked),
         holes: !card.parenOpen,
         keyPrefix: "legacyBack",
+        ...(this.#parseSkel(card.answer) ? { hides: findSkeletonHides } : {}),
       });
     }
     body.append(answer);
@@ -6500,6 +6410,7 @@ export class NoteView {
       shown: (i) => (isStudy ? !s?.kwHidden || Boolean(s.kwRevealed.has(`${keyPrefix}:${i}`)) : true),
       interactive: isStudy ? Boolean(s?.kwHidden) : false,
       onToggle: (i) => {
+        if (Date.now() < this.#suppressCardClickUntil) return;
         if (!s) return;
         const k = `${keyPrefix}:${i}`;
         if (s.kwRevealed.has(k)) s.kwRevealed.delete(k);
@@ -6510,6 +6421,7 @@ export class NoteView {
         isStudy ? !s?.hideMasked || Boolean(s.hideRevealed.has(`${keyPrefix}:h${i}`)) : true,
       hideInteractive: isStudy ? Boolean(s?.hideMasked) : false,
       onToggleHide: (i) => {
+        if (Date.now() < this.#suppressCardClickUntil) return;
         if (!s) return;
         const k = `${keyPrefix}:h${i}`;
         if (s.hideRevealed.has(k)) s.hideRevealed.delete(k);
@@ -6541,6 +6453,7 @@ export class NoteView {
           },
           interactive: opts.mode !== "reader",
           onToggle: (ci) => {
+            if (Date.now() < this.#suppressCardClickUntil) return;
             const h = chunkHoles[ci];
             const gi = h ? globalIndexOf(offset + h.start) : ci;
             const g = gi >= 0 ? gi : ci;
@@ -6658,7 +6571,13 @@ export class NoteView {
     parent: HTMLElement,
     card: Card,
     field: "question" | "answer",
-    opts: { maskKw: boolean; maskHide: boolean; holes: boolean; keyPrefix?: string },
+    opts: {
+      maskKw: boolean;
+      maskHide: boolean;
+      holes: boolean;
+      keyPrefix?: string;
+      hides?: (text: string) => Array<{ start: number; end: number; text: string }>;
+    },
   ): void {
     // 点开/收起之后重建的是「当前渲染的这面」：正面（问答卡问题）or 背面
     const refresh =
@@ -6673,6 +6592,7 @@ export class NoteView {
     appendMarkText(parent, card[field], {
       shown: (i) => !opts.maskKw || Boolean(this.#study?.kwRevealed.has(`${prefix}:${i}`)),
       interactive: opts.maskKw,
+      ...(opts.hides ? { hides: opts.hides } : {}),
       onToggle: (i) => {
         const st = this.#study;
         if (!st) return;
@@ -6776,7 +6696,6 @@ export class NoteView {
     s.hideMasked = true;
     s.kwRevealed.clear();
     s.hideRevealed.clear();
-    s.layerStage = 0;
     s.backHidesAll = false;
     s.clozeFirstChar = false;
   }
@@ -6787,7 +6706,35 @@ export class NoteView {
     if (!s) return null;
     const id = s.reviewQ ? currentReviewCardId(s.reviewQ) : s.ids[s.index];
     if (!id) return null;
-    return this.#notebook()?.cards.find((c) => c.id === id) ?? null;
+    const book = this.#notebook();
+    if (!book) return null;
+    let idx = this.#studyCardIndex;
+    if (!idx || idx.note !== book || idx.count !== book.cards.length) {
+      idx = { note: book, count: book.cards.length, map: new Map(book.cards.map((c) => [c.id, c])) };
+      this.#studyCardIndex = idx;
+    }
+    return idx.map.get(id) ?? null;
+  }
+
+  /** 骨架解析单条记忆：同一段答案只解析一次（手势 touchmove 每帧都会问） */
+  #parseSkel(answer: string): ParsedSkeleton | null {
+    const m = this.#skelMemo;
+    if (m && m.answer === answer) return m.parsed;
+    const parsed = parseSkeletonAnswer(answer);
+    this.#skelMemo = { answer, parsed };
+    return parsed;
+  }
+
+  /** 计数纯函数单条缓存（上限 64 条，超出清空重来） */
+  #memoCount(kind: "marks" | "holes" | "hides", text: string): number {
+    const key = `${kind}\u0001${text}`;
+    const hit = this.#countMemo.get(key);
+    if (hit !== undefined) return hit;
+    const n =
+      kind === "marks" ? countMarks(text) : kind === "holes" ? countHoles(text) : countHides(text);
+    if (this.#countMemo.size > 64) this.#countMemo.clear();
+    this.#countMemo.set(key, n);
+    return n;
   }
 
   /** 挖空卡用这个代替翻面：全部揭示 / 收起。收起时保留先前手动单揭的洞，不一把清空 */
@@ -6821,42 +6768,14 @@ export class NoteView {
       ".mm-study-card .mm-flip-back .mm-flip-body",
     );
     if (!body) return;
-    // 骨架态下单点展开过的细节 / 补充：重渲背面（例如点开一个洞）时保留它们的展开状态与滚动位置
+    // 重绘背面（例如点开一个洞或遮住标记）时保留当前滚动位置
     const scrollHosts = [
       body,
       body.closest<HTMLElement>(".mm-flip-back"),
       body.closest<HTMLElement>(".mm-study-card"),
     ].filter((el): el is HTMLElement => Boolean(el));
     const tops = scrollHosts.map((el) => el.scrollTop);
-    const openDetails = new Set<number>();
-    let extraOpen = false;
-    for (const item of body.querySelectorAll<HTMLElement>(".mm-layer-point[data-point-idx]")) {
-      const detail = item.querySelector<HTMLElement>(".mm-layer-point-detail");
-      if (detail && detail.style.display !== "none" && item.querySelector(".mm-layer-detail-toggle")) {
-        openDetails.add(Number(item.dataset.pointIdx));
-      }
-    }
-    const extraDetail = body.querySelector<HTMLElement>(".mm-layer-extra");
-    if (extraDetail && extraDetail.style.display !== "none" && body.querySelector(".mm-layer-extra-toggle")) extraOpen = true;
-
     this.#fillBackBody(body, card);
-    for (const idx of openDetails) {
-      const item = body.querySelector<HTMLElement>(`.mm-layer-point[data-point-idx="${idx}"]`);
-      const detail = item?.querySelector<HTMLElement>(".mm-layer-point-detail");
-      const btn = item?.querySelector<HTMLElement>(".mm-layer-detail-toggle");
-      if (detail && btn) {
-        detail.style.display = "block";
-        btn.textContent = "收起本点";
-      }
-    }
-    if (extraOpen) {
-      const box = body.querySelector<HTMLElement>(".mm-layer-extra");
-      const btn = body.querySelector<HTMLElement>(".mm-layer-extra-toggle");
-      if (box && btn) {
-        box.style.display = "block";
-        btn.textContent = "收起补充";
-      }
-    }
     for (let i = 0; i < scrollHosts.length; i++) scrollHosts[i]!.scrollTop = tops[i]!;
   }
 
@@ -6900,12 +6819,13 @@ export class NoteView {
     const s = this.#study;
     const card = this.#studyCard();
     if (!s) return;
+    const ui = this.#studyUi;
     const isCloze = card !== null && studyCardType(card) === "cloze";
 
-    const eyeBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="eye"]');
+    const eyeBtn = ui?.eyeBtn ?? this.#content.querySelector<HTMLButtonElement>('[data-role="eye"]');
     if (eyeBtn) {
-      const holes = card ? countHoles(card.answer) : 0;
-      const selfTestCount = card && card.parenOpen ? countHides(card.answer) : holes;
+      const holes = card ? this.#memoCount("holes", card.answer) : 0;
+      const selfTestCount = card && card.parenOpen ? this.#memoCount("hides", card.answer) : holes;
       eyeBtn.style.display = isCloze ? (holes > 0 ? "" : "none") : s.flipped && selfTestCount > 0 ? "" : "none";
       eyeBtn.textContent = isCloze
         ? s.allRevealed ? "👁 收起" : "👁 全部揭示"
@@ -6914,35 +6834,218 @@ export class NoteView {
           : s.backAllHoles ? "👁 收起括号" : "👁 揭示括号";
     }
 
-    const isLayeredBasic = Boolean(card && studyCardType(card) === "basic" && isLayeredAnswerText(card.answer));
-    const flipBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="flip"]');
+    const flipBtn = ui?.flipBtn ?? this.#content.querySelector<HTMLButtonElement>('[data-role="flip"]');
     if (flipBtn) {
       flipBtn.style.display = isCloze ? "none" : "";
-      flipBtn.textContent =
-        isLayeredBasic && s.layerStage === 1 ? "展开细节" : s.flipped ? "翻回正面" : "翻面";
-    }
-    const hint = this.#content.querySelector<HTMLElement>('[data-role="study-hint"]');
-    if (hint && isLayeredBasic) {
-      hint.textContent = s.reviewQ
-        ? "空格：骨架→全展 · 1 想起 · 2 卡壳 · Z 撤销"
-        : s.layerStage === 0
-          ? "空格看骨架得分点 · 点卡片也可"
-          : s.layerStage === 1
-            ? "空格展开全部 · 点「展开本点」单揭 · 点 ▢ 看洞"
-            : "已全展开 · 空格翻回正面 · ← → 换卡 · Esc 退出";
+      flipBtn.textContent = s.flipped ? "翻回正面" : "翻面";
     }
 
-    const kwBtn = this.#content.querySelector<HTMLButtonElement>('[data-role="kw"]');
+    const kwBtn = ui?.kwBtn ?? this.#content.querySelector<HTMLButtonElement>('[data-role="kw"]');
     if (kwBtn) {
-      const kwCount = card && !isCloze ? countMarks(card.answer) : 0;
+      const kwCount = card && !isCloze ? this.#memoCount("marks", card.answer) : 0;
       const hideCount =
-        card && !isCloze ? countHides(card.question) + countHides(card.answer) : 0;
+        card && !isCloze
+          ? this.#memoCount("hides", card.question) + this.#memoCount("hides", card.answer)
+          : 0;
       kwBtn.style.display = (kwCount + hideCount > 0 && s.flipped) ? "" : "none";
       kwBtn.textContent = s.kwHidden ? "📌 放出标记" : "📌 遮住标记";
     }
 
-    const inner = this.#content.querySelector(".mm-flip-inner");
+    const skelAllBtn =
+      ui?.skelAllBtn ?? this.#content.querySelector<HTMLButtonElement>('[data-role="skel-all-hides"]');
+    if (skelAllBtn) {
+      const hideKeys = card && !isCloze ? this.#skelHideKeys(card) : [];
+      const hideTotal = hideKeys.length;
+      let openHides = 0;
+      for (const k of hideKeys) if (s.hideRevealed.has(k)) openHides++;
+      skelAllBtn.style.display = s.flipped && hideTotal > 0 ? "" : "none";
+      skelAllBtn.textContent = hideTotal > 0 && openHides >= hideTotal ? "收起隐藏" : "展开隐藏";
+      skelAllBtn.classList.toggle("on", hideTotal > 0 && openHides >= hideTotal);
+    }
+    const mapBtn =
+      ui?.mapBtn ?? this.#content.querySelector<HTMLButtonElement>('[data-role="study-card-map"]');
+    if (mapBtn) mapBtn.style.display = s.flipped && card && !isCloze && this.#parseSkel(card.answer) ? "" : "none";
+
+    const inner = ui?.inner ?? this.#content.querySelector(".mm-flip-inner");
     inner?.classList.toggle("flipped", s.flipped);
+  }
+
+  /** 背面所有隐藏段的揭示键：和 #appendMarks 背面（keyPrefix = legacyBack）实际渲染的隐藏段一一对应 */
+  #skelHideKeys(card: Card): string[] {
+    const keys: string[] = [];
+    const hides = this.#parseSkel(card.answer)
+      ? findSkeletonHides(card.answer)
+      : findHides(card.answer);
+    hides.forEach((_, i) => {
+      keys.push(`${card.id}:legacyBack:h${i}`);
+    });
+    return keys;
+  }
+
+  #toggleAllSkeletonHides(forceOpen?: boolean): void {
+    const s = this.#study;
+    const card = this.#studyCard();
+    const skel = card && s ? this.#parseSkel(card.answer) : null;
+    if (!s || !card || !skel) return;
+    const keys = this.#skelHideKeys(card);
+    if (keys.length === 0) return;
+    let openCount = 0;
+    for (const k of keys) if (s.hideRevealed.has(k)) openCount++;
+    const shouldOpen = forceOpen !== undefined ? forceOpen : openCount < keys.length;
+    for (const k of keys) {
+      if (shouldOpen) s.hideRevealed.add(k);
+      else s.hideRevealed.delete(k);
+    }
+    this.#refreshBackBody();
+    this.#syncStudyControls();
+  }
+
+  /** 手机骨架背面画圈：一次性展开所有隐藏段（不复原手动收起，直接全展） */
+  #expandAllSkeletonHidesFromCircle(card: Card): boolean {
+    const s = this.#study;
+    const skel = this.#parseSkel(card.answer);
+    if (!s || !s.flipped || !skel) return false;
+    const keys = this.#skelHideKeys(card);
+    if (keys.length === 0) return false;
+    for (const k of keys) s.hideRevealed.add(k);
+    this.#refreshBackBody();
+    this.#syncStudyControls();
+    return true;
+  }
+
+  #openStudyCardMap(card: Card): void {
+    this.#mapSpaceCloser?.();
+    const note = this.#notebook();
+    const saved = note?.cardMaps?.[card.id];
+    const skel = this.#parseSkel(card.answer);
+    const map = saved ?? derivePreviewCardMap(card.question, card.answer, skel);
+    const { close } = openCardMapSpace({
+      question: card.question,
+      preamble: (skel?.preamble ?? []).map((l) => stripSkeletonHides(l)),
+      map,
+      isFallback: !saved,
+      onClosed: () => {
+        this.#mapSpaceCloser = null;
+      },
+    });
+    this.#mapSpaceCloser = close;
+  }
+
+  async #openCardMapEditorFor(cardId: string): Promise<void> {
+    this.#flushCard(cardId);
+    const note = this.#notebook();
+    const card = note?.cards.find((c) => c.id === cardId);
+    if (!card) return;
+    await openCardMapEditorDialog({
+      question: card.question,
+      answer: card.answer,
+      initialMap: note?.cardMaps?.[card.id] ?? null,
+      onSave: (map) => {
+        this.#cb.onSaveCardMap?.(cardId, map, this.#owningSid());
+      },
+    });
+  }
+
+  /** 骨架卡触摸手势：正面/背面左滑下一张、右滑上一张；骨架背面画圈展开全部补充 */
+  #bindStudyCardGestures(holder: HTMLElement, card: Card): void {
+    let tracking = false;
+    let sx = 0, sy = 0, lx = 0, ly = 0, startedAt = 0;
+    let axis: "none" | "h" | "v" = "none";
+    let circleDone = false;
+    const trace: Pt[] = [];
+    const clearDragStyle = () => {
+      holder.style.transform = "";
+      holder.classList.remove("mm-skel-swiping");
+    };
+
+    holder.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) {
+        tracking = false;
+        clearDragStyle();
+        return;
+      }
+      const t = e.touches[0]!;
+      tracking = true;
+      sx = lx = t.clientX;
+      sy = ly = t.clientY;
+      startedAt = Date.now();
+      axis = "none";
+      circleDone = false;
+      trace.length = 0;
+      trace.push({ x: sx, y: sy });
+    }, { passive: true });
+
+    holder.addEventListener("touchmove", (e) => {
+      if (!tracking || e.touches.length !== 1) return;
+      const t = e.touches[0]!;
+      lx = t.clientX;
+      ly = t.clientY;
+      if (trace.length < 200) trace.push({ x: lx, y: ly });
+
+      const s = this.#study;
+      if (!s) return;
+
+      // 画圈判定只在骨架卡背面启用；画圈优先于滚动/横滑，一旦认出立即收圈并切到完成态
+      const skelFlipped = s.flipped && Boolean(this.#parseSkel(card.answer));
+      // 画圈前段像弧线时提前 preventDefault 接管手势，防止手机浏览器当成竖向滚动抢走手指流
+      if (skelFlipped && axis === "none" && isCurvingStrokePrefix(trace)) {
+        if (e.cancelable) e.preventDefault();
+      }
+      if (!circleDone && skelFlipped && isCircleGesture(trace)) {
+        circleDone = true;
+        axis = "v";
+        if (e.cancelable) e.preventDefault();
+        clearDragStyle();
+        this.#expandAllSkeletonHidesFromCircle(card);
+        this.#suppressCardClickUntil = Date.now() + 500;
+        holder.classList.remove("mm-skel-circle-flash");
+        void holder.offsetWidth;
+        holder.classList.add("mm-skel-circle-flash");
+        window.setTimeout(() => holder.classList.remove("mm-skel-circle-flash"), 700);
+        try { navigator.vibrate?.(20); } catch { /* 忽略不支持震动的环境 */ }
+        return;
+      }
+      if (circleDone) {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+
+      const dx = lx - sx;
+      const dy = ly - sy;
+      if (axis === "none") {
+        if (Math.abs(dx) >= 12 && Math.abs(dx) >= Math.abs(dy) * 1.3) axis = "h";
+        else if (Math.abs(dy) >= 18 && !isCurvingStrokePrefix(trace)) axis = "v";
+      }
+      if (axis === "h") {
+        if (e.cancelable) e.preventDefault();
+        holder.classList.add("mm-skel-swiping");
+        holder.style.transform = `translateX(${Math.round(dx * 0.28)}px)`;
+      }
+    }, { passive: false });
+
+    holder.addEventListener("touchend", () => {
+      if (!tracking) return;
+      tracking = false;
+      clearDragStyle();
+      if (circleDone) {
+        circleDone = false;
+        this.#suppressCardClickUntil = Date.now() + 450;
+        return;
+      }
+      const s = this.#study;
+      if (!s || axis !== "h" || s.reviewQ) return;
+      // 回炉队列里只准用「想起来了/卡壳了」翻牌判分，手势不插队换卡
+      const dir = evaluateSwipeGesture(sx, sy, lx, ly, Date.now() - startedAt, holder.clientWidth);
+      if (!dir) return;
+      this.#suppressCardClickUntil = Date.now() + 300;
+      this.#navStudy(dir === "left" ? 1 : -1);
+    }, { passive: true });
+
+    holder.addEventListener("touchcancel", () => {
+      tracking = false;
+      circleDone = false;
+      clearDragStyle();
+    }, { passive: true });
   }
 
   async #rebuildStudy(
@@ -6990,7 +7093,6 @@ export class NoteView {
       chapterId,
       reviewQ: null,
       reviewKind: null,
-      layerStage: 0,
       backHidesAll: false,
     };
     this.#renderStudy(note);
@@ -6999,28 +7101,6 @@ export class NoteView {
   #toggleFlip(): void {
     const s = this.#study;
     if (!s) return;
-    const card = this.#studyCard();
-    if (card && studyCardType(card) === "basic" && isLayeredAnswerText(card.answer)) {
-      if (s.layerStage === 0) {
-        this.#resetReveal();
-        s.layerStage = 1;
-        s.flipped = true;
-        this.#refreshBackBody();
-        this.#syncStudyControls();
-        return;
-      }
-      if (s.layerStage === 1) {
-        s.layerStage = 2;
-        s.flipped = true;
-        this.#refreshBackBody();
-        this.#syncStudyControls();
-        return;
-      }
-      s.flipped = false;
-      this.#resetReveal();
-      this.#syncStudyControls();
-      return;
-    }
     s.flipped = !s.flipped;
     if (!s.flipped) {
       this.#resetReveal();
@@ -7044,6 +7124,8 @@ export class NoteView {
 
   #exitStudy(): void {
     this.#study = null;
+    this.#mapSpaceCloser?.();
+    this.#mapSpaceCloser = null;
     this.#resetReviewUndo();
     this.#renderContent();
   }

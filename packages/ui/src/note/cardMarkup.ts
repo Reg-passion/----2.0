@@ -8,7 +8,7 @@
  * 三类标记可以同时出现在同一段文字里：
  *   （答案）   → 挖空（mm-cloze）
  *   【关键词】 → 关键词高亮（mm-kw），遮罩时收成 ▢
- *   〖隐藏〗   → 隐藏段（mm-kw hide），遮罩时收成 ▢，点一下揭晓
+ *   〖隐藏〗   → 隐藏段（mm-kw hide），遮罩时收成 ……，点一下揭晓
  */
 
 import { findHoles, maskBlocks, maskHole } from "../../../core/src/cloze/parse.ts";
@@ -106,6 +106,11 @@ export interface MarkAppendOptions {
   onToggle?: (index: number) => void;
   /** 普通文本段的渲染（可能还要把其中的（）挖空继续渲染）；默认挂文本节点；offset = 这段在原文中的起始下标 */
   plain?: (parent: HTMLElement, text: string, offset?: number) => void;
+  /**
+   * 隐藏段的扫描器；默认 findHides（有 40/60 字上限的普通〖隐藏〗）。
+   * 骨架卡传 findSkeletonHides：整句、整段扩展都能藏，不限长度。
+   */
+  hides?: (text: string) => Array<{ start: number; end: number; text: string }>;
   /** 第 index 个隐藏段（〖〗）当前是否显示；不给则隐藏段始终显示 */
   hideShown?: (index: number) => boolean;
   /** 隐藏段是否可点：不给时跟 interactive 走（关键词与隐藏段可以分别遮 / 放） */
@@ -132,7 +137,8 @@ function makeMarkSpan(
     (kind === "hide" ? "mm-kw hide" : "mm-kw") +
     (shown ? "" : " masked") +
     (interactive ? " can-click" : "");
-  span.textContent = shown ? text : maskBlocks([...text].length);
+  // 隐藏段收起固定用「……」（跟编辑框占位一致）；关键词遮住时才用 ▢ 方框，两者一眼能区分
+  span.textContent = shown ? text : kind === "hide" ? "……" : maskBlocks([...text].length);
   if (interactive) {
     span.title = shown ? "点击遮住" : "点击揭示";
     span.addEventListener("click", (e) => {
@@ -149,7 +155,7 @@ export function appendMarkText(
   opts: MarkAppendOptions,
 ): void {
   const marks = findMarks(text);
-  const hides = findHides(text);
+  const hides = (opts.hides ?? findHides)(text);
   const plain =
     opts.plain ??
     ((p: HTMLElement, t: string): void => {

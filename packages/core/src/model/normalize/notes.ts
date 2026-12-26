@@ -5,10 +5,12 @@
  */
 
 import { isCardType, looksLikeQuestionText } from "../../notes/notes.ts";
-import type { Card, Note, NoteChapter } from "../db.ts";
+import { normalizeSkeletonAnswer } from "../../notes/skeletonAnswer.ts";
+import type { Card, MapDoc, Note, NoteChapter } from "../db.ts";
 import { makeBlockId, makeNoteChapterId } from "../ids.ts";
 import { CardIndex, sameCard } from "../cardIdentity.ts";
 import { toStringValue } from "./common.ts";
+import { normalizeMap } from "./map.ts";
 
 /** 星标档位归一：2（或更大）→ 双星标，其余真值 → 单星标，假值 → 无星 */
 function normalizeStar(raw: unknown): 1 | 2 | undefined {
@@ -42,7 +44,9 @@ function normalizeCard(item: unknown, index: number, noteKey?: string): Card | n
     const card: Card = {
       id: id as Card["id"],
       question: typeof raw.question === "string" ? raw.question : "",
-      answer: typeof raw.answer === "string" ? raw.answer : "",
+      // 骨架卡旧写法（要点行后紧跟的非编号补充行）读入时就规整成句尾 〖…〗 隐藏段，
+      // 这样编辑框「先收成 ……，点一下再改原文」对老数据一样成立；非骨架卡原样返回。
+      answer: typeof raw.answer === "string" ? normalizeSkeletonAnswer(raw.answer) : "",
     };
     const star = normalizeStar(raw.star);
     if (star) card.star = star;
@@ -162,6 +166,20 @@ export function normalizeNote(id: string, input: unknown): Note | null {
   out.updatedAt = typeof n.updatedAt === "number" && Number.isFinite(n.updatedAt) ? n.updatedAt : now;
   if (Array.isArray(n.tags)) out.tags = n.tags.filter((t) => typeof t === "string");
   else delete out.tags;
+  // 每卡小导图：只保留当前仍存在的卡 id，逐棵过 normalizeMap 清悬空线/重 id；
+  // 一张图连一个节点都不剩就不留空壳
+  const rawCardMaps = (n as { cardMaps?: unknown }).cardMaps;
+  const cleanCardMaps: Record<string, MapDoc> = {};
+  if (rawCardMaps && typeof rawCardMaps === "object" && !Array.isArray(rawCardMaps)) {
+    const cardIds = new Set(cards.map((c) => c.id));
+    for (const key of Object.keys(rawCardMaps as Record<string, unknown>)) {
+      if (!cardIds.has(key)) continue;
+      const map = normalizeMap((rawCardMaps as Record<string, unknown>)[key]);
+      if (map.nodes.length > 0) cleanCardMaps[key] = map;
+    }
+  }
+  if (Object.keys(cleanCardMaps).length > 0) out.cardMaps = cleanCardMaps;
+  else delete out.cardMaps;
   // 旧字段 blocks 已经并进 cards 了，别留一份重复的
   delete (out as unknown as Record<string, unknown>).blocks;
   return out;

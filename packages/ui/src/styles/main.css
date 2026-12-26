@@ -784,11 +784,6 @@ button.mm-crumb-seg:hover {
   box-shadow: var(--ring);
 }
 
-/* 字号只有三档，用不上长名字 */
-.mm-select-font {
-  max-width: 72px;
-}
-
 .mm-icon-btn {
   width: var(--ctl-h);
   height: var(--ctl-h);
@@ -1250,11 +1245,6 @@ body[data-pane="note"] .mm-rail-map-only {
 
 .mm-map-up:active {
   transform: scale(0.96);
-}
-
-/* 章里回总图的第二个出口：叠在「章主图」下面，同一条导轨的延伸 */
-.mm-map-bus {
-  top: calc(var(--s-2) + 34px + 6px);
 }
 
 @keyframes mm-up-in {
@@ -2261,18 +2251,6 @@ body[data-pane="note"] .mm-rail-map-only {
    总图回答的是「这一科各章之间怎么串」，所以画面上的重音换了位置：
    时期卡是墨块（一眼能认出主轴），知识点仍是纸卡，来源只占一截小签。 */
 
-/* 主轴：一段一条直线，末段带箭头。线宽跟屏幕走，缩到两成仍看得见这条轴 */
-.mm-axis-line {
-  fill: none;
-  stroke: var(--line-strong);
-  stroke-width: calc(2px * var(--z-inv, 1));
-  stroke-linecap: round;
-}
-
-.mm-axis-head {
-  fill: var(--line-strong);
-}
-
 /* 时期卡：整张总图唯一的重音，和顶栏实心按钮同一块墨 */
 .mm-node.axis {
   max-width: 300px;
@@ -2326,7 +2304,6 @@ body[data-pane="note"] .mm-rail-map-only {
 .mm-node.ref[data-tone="3"] { --tone: var(--tone-3); --tone-soft: var(--tone-soft-3); }
 .mm-node.ref[data-tone="4"] { --tone: var(--tone-4); --tone-soft: var(--tone-soft-4); }
 .mm-node.ref[data-tone="5"] { --tone: var(--tone-5); --tone-soft: var(--tone-soft-5); }
-
 
 /* 挑选器里当前选中的那一行（跳转是单选，勾了要一眼看出来） */
 .mm-jump-picker-row.picked {
@@ -2526,9 +2503,6 @@ body[data-pane="note"] .mm-rail-map-only {
     min-width: 32px;
   }
 
-  .mm-select-font {
-    max-width: 56px;
-  }
 }
 
 @media (max-width: 520px) {
@@ -2617,18 +2591,6 @@ body[data-pane="note"] .mm-rail-map-only {
   .mm-crumb {
     flex: 1 1 0;
     min-width: 0;
-  }
-
-  .mm-build-badge {
-    position: absolute;
-    top: 48px;
-    right: 4px;
-    font-size: 9px;
-    line-height: 1;
-    max-width: 44px;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
   }
 
   .mm-module-tabs {
@@ -2809,121 +2771,6 @@ body[data-pane="note"] .mm-rail-map-only {
     align-items: flex-end;
     background: rgb(0 0 0 / 0.42);
     animation: mm-scrim-in var(--d-2) var(--ease);
-  }
-
-  .mm-add-sheet {
-    width: 100%;
-    max-height: 82vh;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 0 var(--s-3) calc(var(--s-3) + env(safe-area-inset-bottom, 0px));
-    border-radius: var(--r-4) var(--r-4) 0 0;
-    background: var(--panel);
-    box-shadow: 0 -8px 32px rgb(0 0 0 / 0.18);
-    animation: mm-add-up var(--d-2) var(--ease-pop);
-  }
-
-  @keyframes mm-add-up {
-    from {
-      transform: translateY(100%);
-    }
-  }
-
-  .mm-sheet-grip {
-    width: 36px;
-    height: 4px;
-    margin: 8px auto 4px;
-    border-radius: 2px;
-    background: var(--line-strong);
-  }
-
-  .mm-sheet-tiles {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: var(--s-2);
-    padding: var(--s-2) 0;
-  }
-
-  .mm-sheet-tile {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--s-1);
-    min-height: 88px;
-    justify-content: center;
-    padding: var(--s-2);
-    border: 1px solid var(--line);
-    border-radius: var(--r-3);
-    background: var(--paper);
-    font-family: inherit;
-    cursor: pointer;
-    transition: transform var(--d-1) var(--ease), border-color var(--d-1) var(--ease);
-  }
-
-  .mm-sheet-tile:active {
-    transform: scale(0.96);
-    border-color: var(--line-strong);
-  }
-
-  .mm-tile-dot {
-    width: 44px;
-    height: 44px;
-    display: grid;
-    place-items: center;
-    border: 1px solid var(--line);
-    border-radius: 50%;
-    background: var(--surface);
-    font-size: 21px;
-    line-height: 1;
-    color: var(--ink-2);
-  }
-
-  .mm-tile-label {
-    font-size: var(--fs-small);
-    color: var(--ink-2);
-  }
-
-  .mm-sheet-rows {
-    border-top: 1px solid var(--line);
-    padding-top: var(--s-1);
-  }
-
-  .mm-sheet-row {
-    display: flex;
-    align-items: center;
-    gap: var(--s-2);
-    width: 100%;
-    min-height: 44px;
-    padding: 0 var(--s-1);
-    border: none;
-    border-radius: var(--r-2);
-    background: none;
-    font-family: inherit;
-    font-size: var(--fs-body);
-    color: var(--ink);
-    text-align: left;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .mm-sheet-row:active {
-    background: var(--paper);
-  }
-
-  .mm-sheet-row.danger {
-    color: var(--danger);
-  }
-
-  .mm-row-dot {
-    flex: 0 0 7px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--line-strong);
-  }
-
-  .mm-sheet-row.danger .mm-row-dot {
-    background: var(--danger);
   }
 
   /* ── 导轨：贴在操作条之上的抽屉，条子本身保持可用（再点目录即收起） ── */
@@ -3302,17 +3149,6 @@ body[data-pane="note"] .mm-rail-map-only {
 
 /* ─────────────────────────── 构建指纹 ─────────────────────────── */
 
-.mm-build-badge {
-  flex: none;
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: 0.02em;
-  color: var(--muted, #888);
-  opacity: 0.7;
-  white-space: nowrap;
-  user-select: none;
-}
-
 .mm-build-stale {
   position: fixed;
   left: 50%;
@@ -3340,4 +3176,506 @@ body[data-pane="note"] .mm-rail-map-only {
   color: inherit;
   font: inherit;
   cursor: pointer;
+}
+
+/* ══════════════════════════════════════════════════════════════
+ * 界面布局精简重构（2026-12-26）
+ * 顶栏：手机 = ☰目录 | 导图/文字笔记 | 🔍 ⚙；桌面只多 ⚙，深浅色/字号进设置
+ * 手机底栏：导图 排版/新建/视图/设置；笔记 选章/新建/设置
+ * 画布左上胶囊：返回上一层 + 学科·章节位置；底部悬浮撤销条（手机编辑态）
+ * ══════════════════════════════════════════════════════════════ */
+.mm-phone-top-menu {
+  display: none;
+  flex: none;
+}
+
+.mm-settings-btn {
+  flex: none;
+}
+
+.mm-map-top-left {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.mm-map-top-left > * {
+  pointer-events: auto;
+}
+
+.mm-map-top-left .mm-map-up {
+  position: static;
+  margin: 0;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: var(--r-full);
+  background: var(--paper-float);
+  border: 1px solid var(--line);
+  box-shadow: var(--el-1);
+  font-size: var(--fs-small);
+  flex: none;
+  white-space: nowrap;
+}
+
+.mm-map-place {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 320px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--paper-float);
+  color: var(--ink-2);
+  box-shadow: var(--el-1);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mm-map-place:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.mm-map-place:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@supports selector(:focus-visible) {
+  .mm-map-place:focus:not(:focus-visible) {
+    outline: none;
+  }
+}
+
+.mm-map-place-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mm-canvas-undo-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  background: var(--paper-float);
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  box-shadow: var(--el-2);
+  overflow: hidden;
+}
+
+.mm-canvas-undo-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 38px;
+  padding: 0 15px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: var(--fs-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mm-canvas-undo-btn + .mm-canvas-undo-btn {
+  border-left: 1px solid var(--line-soft);
+}
+
+.mm-canvas-undo-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.mm-canvas-undo-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* 手机底部条：按当前面板用 CSS 决定格数与可见项（不靠 JS 内联 display 打架） */
+body[data-pane="note"] .mm-mobile-btn[data-role="mb-view"] {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .mm-topbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));
+    min-height: calc(50px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  /* 手机顶栏去掉装饰印章、半截面包屑、露出半截的构建圆点和导图复习钮 */
+  .mm-topbar .mm-brand,
+.mm-topbar .mm-crumb,
+.mm-topbar .mm-review-btn,
+.mm-topbar .mm-rail-toggle,
+.mm-topbar .mm-spacer{
+    display: none !important;
+  }
+
+  .mm-topbar .mm-phone-top-menu {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border-radius: var(--r-2);
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--ink);
+    flex: none;
+  }
+
+  .mm-topbar .mm-phone-top-menu.on {
+    background: var(--surface);
+    border-color: var(--line);
+  }
+
+  .mm-topbar .mm-module-tabs {
+    flex: 1 1 auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    padding: 3px;
+    border-left: none;
+    background: var(--surface);
+    border-radius: var(--r-3);
+    min-width: 0;
+  }
+
+  .mm-topbar .mm-tab {
+    flex: 1 1 0;
+    max-width: 132px;
+    min-height: 34px;
+    height: 34px;
+    padding: 0 10px;
+    justify-content: center;
+    border-radius: var(--r-2);
+    font-size: var(--fs-ui);
+    font-weight: 600;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .mm-topbar .mm-tab.active {
+    background: var(--ink);
+    color: var(--on-solid);
+    box-shadow: none;
+  }
+
+  .mm-topbar .mm-search-btn {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border-radius: var(--r-2);
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--ink);
+    flex: none;
+  }
+
+  .mm-topbar .mm-search-btn .mm-btn-label {
+    display: none;
+  }
+
+  .mm-topbar .mm-search-btn svg {
+    width: 19px;
+    height: 19px;
+  }
+
+  .mm-topbar .mm-settings-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border-radius: var(--r-2);
+    flex: none;
+  }
+
+  .mm-topbar .mm-settings-btn svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  /* 平时 hidden 不占位；只有存盘异常才以小药丸冒出 */
+  .mm-topbar .mm-save-state:not([hidden]) {
+    display: inline-flex;
+    max-width: 72px;
+    overflow: hidden;
+    white-space: nowrap;
+    padding: 3px 6px;
+    border-radius: var(--r-2);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--fs-micro);
+    flex: none;
+  }
+
+  .mm-topbar .mm-tools {
+    display: none !important;
+  }
+
+  .mm-map-top-left {
+    left: 10px;
+    top: 10px;
+    gap: 6px;
+    max-width: calc(100% - 20px);
+  }
+
+  .mm-map-top-left .mm-map-up {
+    height: 34px;
+    min-height: 34px;
+    padding: 0 10px;
+  }
+
+  .mm-map-place {
+    height: 34px;
+    max-width: calc(100vw - 132px);
+    padding: 0 11px;
+    font-size: var(--fs-small);
+  }
+
+  .mm-canvas-undo-bar {
+    bottom: 12px;
+  }
+
+  .mm-mobile-bar {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: stretch;
+    height: calc(58px + env(safe-area-inset-bottom, 0px));
+    min-height: calc(58px + env(safe-area-inset-bottom, 0px));
+    padding: 0 4px env(safe-area-inset-bottom, 0px);
+    background: var(--paper);
+    border-top: 1px solid var(--line);
+  }
+
+  body[data-pane="note"] .mm-mobile-bar {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  body[data-pane="map"][data-mode="review"] .mm-mobile-btn[data-role="mb-primary-tool"],
+  body[data-pane="map"][data-mode="review"] .mm-mobile-btn[data-role="mb-view"] {
+    display: none;
+  }
+
+  body[data-pane="map"][data-mode="review"] .mm-mobile-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mm-mobile-bar .mm-mobile-btn {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 0;
+    height: 100%;
+    padding: 5px 2px 4px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--dim);
+    font-size: var(--fs-micro);
+    font-weight: 600;
+    box-shadow: none;
+    transform: none;
+  }
+
+  .mm-mobile-bar .mm-mobile-btn svg {
+    width: 21px;
+    height: 21px;
+  }
+
+  /* 中间「新建」不再凸起大圆饼压住栏边：墨字加粗 + 淡底方章，与整排干净对齐 */
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab {
+    background: transparent;
+    color: var(--ink);
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
+    transform: none;
+  }
+
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab svg {
+    width: 22px;
+    height: 22px;
+    stroke-width: 2.4;
+  }
+
+  .mm-mobile-bar .mm-mobile-btn:disabled {
+    opacity: 0.35;
+  }
+}
+
+/* ── UI 精简第二轮细节打磨（修 FAB 黑圆饼、分段页签太重、卡库底栏被旧规则隐藏） ── */
+@media (max-width: 760px) {
+  /* 手机卡库（翻页列表）也保留底部三格「选章 / 新建 / 设置」，不再一进卡库底栏就消失 */
+  body[data-pane="note"].mm-note-feeding .mm-mobile-bar {
+    display: grid;
+  }
+
+  /* 页签胶囊：细发丝框 + 白底纸卡选中，不用突兀的大黑块 */
+  .mm-topbar .mm-module-tabs {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 3px;
+    gap: 3px;
+  }
+
+  .mm-topbar .mm-tab {
+    border-radius: 8px;
+    font-size: var(--fs-ui);
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .mm-topbar .mm-tab.active {
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  }
+
+  /* 新建键与其他三格完全统一：去掉旧 FAB 画在 <svg> 上的大黑圆饼和阴影 */
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab svg,
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab:active svg,
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab:disabled svg {
+    box-sizing: border-box;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    box-shadow: none;
+    transform: none;
+  }
+
+  .mm-mobile-bar .mm-mobile-btn.mm-mobile-fab:disabled svg {
+    color: var(--dim);
+  }
+
+  /* 底栏 4 格（笔记 3 格）视觉完全对齐 */
+  .mm-mobile-bar .mm-mobile-btn {
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .mm-mobile-bar .mm-mobile-btn .mm-mobile-label {
+    line-height: 1.2;
+  }
+}
+
+@media (max-width: 760px) {
+  /* 过期提示条不压住底部操作条，也不折成四行大块 */
+  .mm-build-stale {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 32px);
+    padding: 7px 10px 7px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+    overflow: hidden;
+    font-size: 12px;
+    gap: 8px;
+  }
+
+  body.mm-note-studying .mm-build-stale {
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .mm-topbar .mm-module-tabs {
+    margin-left: 2px;
+    padding-left: 3px;
+    border-left: none;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .mm-topbar .mm-tab.active::after {
+    display: none;
+  }
+
+  .mm-topbar .mm-tab {
+    padding: 0 12px;
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+
+  .mm-topbar .mm-tab.active {
+    box-shadow: none;
+  }
+}
+
+@media (max-width: 760px) {
+  /* 手机页签胶囊严格收在 44px 顶栏内：固定总高 34px、内边距盒模型、无双层外框 */
+  .mm-topbar .mm-module-tabs {
+    height: 34px;
+    box-sizing: border-box;
+    align-self: center;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin: 0 0 0 2px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--surface);
+    box-shadow: none;
+    gap: 2px;
+    overflow: hidden;
+  }
+
+  .mm-topbar .mm-module-tabs .mm-tab {
+    height: 28px;
+    min-height: 28px;
+    box-sizing: border-box;
+    padding: 0 11px;
+    margin: 0;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    box-shadow: none;
+    line-height: 28px;
+    font-size: 14px;
+  }
+
+  .mm-topbar .mm-module-tabs .mm-tab.active {
+    background: var(--paper);
+    border: none;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
 }

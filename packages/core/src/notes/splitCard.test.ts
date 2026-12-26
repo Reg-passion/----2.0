@@ -32,19 +32,14 @@ describe("detectMultiQuestions 一卡多问检测", () => {
 });
 
 describe("suggestCardSplit 拆卡建议稿", () => {
-  it("点数与问数相等时按顺序一一配对，总纲与补充各保留一次不重复", () => {
+  it("纯原文点数与问数相等时按编号块一一配对", () => {
     const c = {
-      ...createCard("生命线是什么？途径是什么？",
-        "一句话：两者是一体的。\n①核心词：生命线的答案\n②途径词：途径的答案\n补充：共享旁注", "basic"),
+      ...createCard("生命线是什么？途径是什么？", "①生命线的答案\n②途径的答案", "basic"),
     };
     const out = suggestCardSplit(c);
     expect(out).toHaveLength(2);
-    expect(out[0]!.answer).toContain("两者是一体的");
-    expect(out[0]!.answer).toContain("生命线的答案");
-    expect(out[0]!.answer).not.toContain("途径的答案");
-    expect(out[1]!.answer).toContain("途径的答案");
-    expect(out[1]!.answer).toContain("共享旁注");
-    expect(out[1]!.answer).not.toContain("共享旁注\n补充：共享旁注");
+    expect(out[0]!.answer).toBe("①生命线的答案");
+    expect(out[1]!.answer).toBe("②途径的答案");
   });
 
   it("数量对不上时预填完整原答案（不丢内容），由用户预览确认删改", () => {
