@@ -780,9 +780,8 @@ export class NoteView {
       });
       this.#kwSizeRO.observe(this.pane);
     }
-    // 跨断点回桌面要补算：手机端 sync() 早退（镜像层被 CSS 藏了），层里可能还是
-    // 切到手机之前那份旧正文；一旦回到桌面，那层就是用户唯一能看见的字，
-    // 不重算就会「高亮层是旧字、textarea 是新字」错位。切到手机则什么都不用做。
+    // 跨断点（手机 ↔ 桌面）后：镜像层、高亮正文与自适应高度都重算一遍，
+    // 保证「显示层的字 = 输入框的值」。切进手机还要按需补建翻页 DOM。
     this.#listeners.listen(phoneMedia(), "change", (e) => {
       // 跨断点：翻页容器 / 长列表谁上场归 .feeding 说了算。
       // 只有「卡库真的画在屏上」才算：造卡台在手机上也会在后台重画卡库，
@@ -792,11 +791,12 @@ export class NoteView {
         // 桌面切到手机：桌面平时不建翻页 DOM，进断点时按需补上
         const book = this.#notebook();
         if (book) this.#renderFeed(this.#shownEntries(book));
-        return;
       }
       for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
         this.#kwAreas.get(ta)?.sync();
       }
+      this.#invalidateKeywordGeometry();
+      this.#growEditingCards();
     });
     this.#bindKeyboardReveal();
   }
@@ -1524,7 +1524,6 @@ export class NoteView {
 
   /** 编辑卡 textarea 随内容长高后：让高亮镜像层的几何缓存作废，下一帧重量一次 */
   #growCardTextarea(ta: HTMLTextAreaElement): void {
-    if (isPhone()) return;
     const area = this.#kwAreas.get(ta);
     if (!area) return;
     area.geoStamp = -1;
@@ -3559,10 +3558,16 @@ export class NoteView {
     this.#feedHintEl?.classList.toggle("gone", this.#feedHintDone || this.#feedIndex > 0);
     this.#scheduleFeedFit();
 
-    // 恢复滚到当前这张：虚拟模式直接按精确页高定位（不走 CSS 平滑滚动穿过中间未挂载页）
+    // 恢复滚到当前这张：虚拟模式直接按精确页高定位（不走 CSS 平滑滚动穿过中间未挂载页）；
+    // 非虚拟（如翻页编辑态，前面的编辑卡已随内容撑高）按目标页实际 offsetTop 对齐，避免换卡后偏出半屏。
     requestAnimationFrame(() => {
-      if (!scroller.isConnected || !this.#feedVirtual) return;
-      this.#jumpFeedScrollTo(this.#feedIndex * (this.#feedPageH || scroller.clientHeight), this.#feedIndex);
+      if (!scroller.isConnected) return;
+      if (this.#feedVirtual) {
+        this.#jumpFeedScrollTo(this.#feedIndex * (this.#feedPageH || scroller.clientHeight), this.#feedIndex);
+        return;
+      }
+      const target = scroller.children[this.#feedIndex] as HTMLElement | undefined;
+      if (target) this.#jumpFeedScrollTo(target.offsetTop);
     });
     // 编辑态的行是「随内容长高」的，插入文档后先把高度量一遍
     if (!this.#feedVirtual) this.#growEditingCards();
@@ -3718,8 +3723,8 @@ export class NoteView {
       const a = document.createElement("div");
       a.className = "mm-feed-a";
       if (card.answer.trim()) {
-        // 阅读态直接摊开纯原文（【】原位高亮、普通（）不遮）
-        this.#appendMarks(a, card, "answer", { maskKw: false, maskHide: false, holes: false });
+        // 阅读态：【】原位高亮、普通（）不遮；〖隐藏段〗收成可点的「……」（尊重设置里的「显示内容」）
+        this.#appendLibAnswer(a, card);
       } else {
         a.textContent = "（这张卡还没有写答案）";
         a.classList.add("mm-feed-empty");
@@ -4310,7 +4315,7 @@ export class NoteView {
       card,
       "answer",
       5,
-      "输入要点。选中想盯住的词 → 点「标记」；想遮住时才揭晓的内容点「遮住考一考」：编辑时收成蓝灰「……」，点一下展开成原文（可同时开多处），点到别处收回。",
+      "输入要点。选中想盯住的词 → 点「标记」；想遮住时才揭晓的内容点「遮住考一考」：阅读时答案收成可点开的「……」，编辑时也显示「……」，点一下展开成原文（可同时开多处），点到别处收回。",
       () => refreshCount(),
       skelCard ? findSkeletonHides : findHides,
     );
@@ -5282,9 +5287,6 @@ export class NoteView {
 
     /** 量一次让位宽度（纯读）：右边框 + 纵向滚动条占掉的那条 */
     const measureInset = (): number => {
-      // 手机端 .mm-kw-highlight 被 CSS 整个 display:none 掉，算出来的几何没人看得见；
-      // 而这里要 getComputedStyle + 读 offsetWidth/clientWidth，是强制同步布局，白烧
-      if (isPhone()) return -1;
       const cs = getComputedStyle(ta);
       const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
       const borderRight = parseFloat(cs.borderRightWidth) || 0;
@@ -5306,7 +5308,6 @@ export class NoteView {
     };
 
     const paint = (): void => {
-      if (isPhone()) return;
       // 隐藏编辑态：展开态切换（同一段原文展开/收回时 ta.value 长度可能恰好一样）也要重画胶囊，
       // htmlToWrite 内部自己按 html 字符串去重，没变不会碰 DOM
       if (scan && hState && hView) {
@@ -5336,10 +5337,7 @@ export class NoteView {
     };
 
     const sync = (): void => {
-      // 手机端镜像层不可见（CSS display:none），重建它等于每敲一个字白做一次
-      // innerHTML 解析 + 强制布局。早退放在方法内部，这样 #syncFields 等所有调用点
-      // 都一起受益。跨回桌面时由构造函数里 PHONE_MEDIA 的 change 监听补一次。
-      if (isPhone()) return;
+      // 手机和桌面都用这层镜像画「……」胶囊与高亮，手机同样按 rAF 合并重画
       // 同一帧里连续输入 / 外部同步合并成一次；内容没变直接跳过
       if (syncFrame) return;
       syncFrame = requestAnimationFrame(() => {
@@ -5581,15 +5579,10 @@ export class NoteView {
    * 这里只量几何，不碰高亮正文：重建正文是另一件事（见 paint）。
    */
   #syncKeywordGeometry(): void {
-    // 手机端整层镜像被 CSS 藏掉，几何算出来没有任何人用；而这里每个 textarea 都要
-    // 强制同步布局，100 张问答卡 = 200 次查询挤在同一帧。跨回桌面由构造函数里
-    // PHONE_MEDIA 的 change 监听逐个补 sync()（sync 内部会重排几何）。
-    if (isPhone()) return;
-    // 合到下一帧再量：列表刚建完就同步读布局会把整趟渲染卡在强制回流上
+    // 手机和桌面都有高亮镜像层要量让位宽度；合到下一帧批量读布局，避免每张卡各触发一次强制回流
     if (this.#kwScanFrame) return;
     this.#kwScanFrame = requestAnimationFrame(() => {
       this.#kwScanFrame = 0;
-      if (isPhone()) return;
       const areas: KeywordArea[] = [];
       for (const ta of this.#content.querySelectorAll<HTMLTextAreaElement>("textarea.mm-kw-input")) {
         const area = this.#kwAreas.get(ta);
@@ -5616,7 +5609,6 @@ export class NoteView {
 
   /** 合批那一帧：把排队的那些量一遍 */
   #flushKeywordGeometry(): void {
-    if (isPhone()) return;
     const pending = [...this.#kwGeoPending.values()];
     this.#kwGeoPending.clear();
     this.#measureKeywordAreas(pending);
@@ -5631,7 +5623,8 @@ export class NoteView {
    */
   #measureKeywordAreas(areas: KeywordArea[]): void {
     const epoch = this.#kwGeoEpoch.current;
-    const stale = staleAreas(areas, (a) => a.geoStamp, epoch).filter((a) => a.ta.isConnected);
+    // 手机后台藏着的列表（.mm-note-card-list display:none）里的框 offsetWidth 为 0，跳过不白量
+    const stale = staleAreas(areas, (a) => a.geoStamp, epoch).filter((a) => a.ta.isConnected && a.ta.offsetWidth > 0);
     measureThenApply(
       stale,
       (area) => area.measureInset(),

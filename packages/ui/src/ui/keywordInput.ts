@@ -4,7 +4,7 @@
  * 和笔记问答卡编辑器同一套交互（见 NoteView.#keywordArea）：
  *   - 桌面端：textarea 文字透明，下面垫一层排版同步的显示层，把【】括号藏起来只留高亮；
  *     选中文字时旁边浮出「标记」按钮。
- *   - 手机端：由 CSS 关掉显示层、恢复 textarea 自己的正文；框下面出一个「标记关键词」按钮。
+ *   - 手机端：同样走镜像层（高亮与字宽对齐）；框下面出一个「标记关键词」按钮（不弹选区旁浮钮）。
  * 存储格式不变，仍是【】。
  */
 
@@ -68,7 +68,6 @@ export function createKeywordInput(opts: KeywordInputOptions): KeywordInput {
   let floatOn = false;
 
   const paint = (): void => {
-    if (isPhone()) return;
     display.innerHTML = keywordMarkup(ta.value);
     display.scrollTop = ta.scrollTop;
     display.scrollLeft = ta.scrollLeft;
@@ -80,7 +79,6 @@ export function createKeywordInput(opts: KeywordInputOptions): KeywordInput {
   };
 
   const sync = (): void => {
-    if (isPhone()) return;
     if (syncFrame) return;
     syncFrame = requestAnimationFrame(() => {
       syncFrame = 0;

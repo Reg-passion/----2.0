@@ -1222,15 +1222,11 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ─────────────────────── 关键词划线标记（桌面） ───────────────────────
-   textarea 自己的文字透明，显示层负责画「去掉【】、关键词高亮」的正文。
-   两层字体 / 行高 / 内距必须同源，差一点光标就会跑偏。 */
+/* ─────────────────────── 关键词划线标记 + 隐藏段「……」胶囊（手机 / 桌面同源） ───────────────────────
+   textarea 自己的文字透明，下面垫一层排版同步的显示层，把【】画成高亮、〖隐藏段〗画成「……」胶囊。
+   两层字体 / 行高 / 内距必须同源，差一点光标就会跑偏。胶囊与展开原文都严禁 padding/margin/字重/字距。 */
 .mm-kw-wrap {
   position: relative;
-}
-
-.mm-kw-highlight {
-  display: none;
 }
 
 /* 只改底色，不能加 padding / 字重 / 字距，否则和 textarea 的字逐字错位 */
@@ -1282,72 +1278,73 @@
   margin-top: var(--s-2);
 }
 
+.mm-kw-highlight {
+  display: block;
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  left: 1px;
+  padding: var(--s-2) 10px;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: inherit;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  border-radius: var(--r-2);
+}
+
+.mm-kw-highlight.question {
+  font-weight: 600;
+}
+
+.mm-kw-wrap {
+  background: var(--paper);
+  border-radius: var(--r-2);
+  transition: background var(--d-1) var(--ease);
+}
+
+.mm-kw-wrap:focus-within {
+  background: var(--panel);
+}
+
+.mm-kw-wrap > .mm-kw-input {
+  position: relative;
+  display: block;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--accent);
+}
+
+.mm-kw-wrap > .mm-kw-input:focus {
+  background: transparent;
+}
+
+.mm-kw-wrap > .mm-kw-input::placeholder {
+  color: var(--dim);
+}
+
+/* 选中的字要透出底下的显示层，所以用半透明底色、字继续透明 */
+.mm-kw-wrap > .mm-kw-input::selection {
+  color: transparent;
+  /* Chrome 80 兜底：静态半透明色在前，不认 color-mix 的老 WebView 忽略下一行 */
+  background: rgba(91, 50, 217, 0.22);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* 弹窗里的多行框（答案 / 补充文字）：显示层的内边距要跟 .mm-prompt-textarea 一致 */
+.mm-kw-wrap.mm-kw-prompt > .mm-kw-highlight {
+  padding: 10px var(--s-3);
+}
+
 @media (min-width: 761px) {
-  .mm-kw-highlight {
-    display: block;
-    position: absolute;
-    top: 1px;
-    right: 1px;
-    bottom: 1px;
-    left: 1px;
-    padding: var(--s-2) 10px;
-    overflow: hidden;
-    pointer-events: none;
-    font-family: inherit;
-    font-size: var(--fs-body);
-    line-height: var(--lh-body);
-    color: var(--ink);
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
-    word-break: normal;
-    border-radius: var(--r-2);
-  }
-
-  .mm-kw-highlight.question {
-    font-weight: 600;
-  }
-
-  .mm-kw-wrap {
-    background: var(--paper);
-    border-radius: var(--r-2);
-    transition: background var(--d-1) var(--ease);
-  }
-
-  .mm-kw-wrap:focus-within {
-    background: var(--panel);
-  }
-
-  .mm-kw-wrap > .mm-kw-input {
-    position: relative;
-    display: block;
-    background: transparent;
-    color: transparent;
-    caret-color: var(--accent);
-  }
-
-  .mm-kw-wrap > .mm-kw-input:focus {
-    background: transparent;
-  }
-
-  .mm-kw-wrap > .mm-kw-input::placeholder {
-    color: var(--dim);
-  }
-
-  /* 选中的字要透出底下的显示层，所以用半透明底色、字继续透明 */
-  .mm-kw-wrap > .mm-kw-input::selection {
-    color: transparent;
-    /* Chrome 80 兜底：静态半透明色在前，不认 color-mix 的老 WebView 忽略下一行 */
-    background: rgba(91, 50, 217, 0.22);
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-  }
-
+  /* 桌面选区旁有浮钮，藏掉框下常驻的手机标记入口 */
   .mm-kw-bottom-mark {
     display: none;
-  }
-
-  /* 弹窗里的多行框（答案 / 补充文字）：显示层的内边距要跟 .mm-prompt-textarea 一致 */
-  .mm-kw-wrap.mm-kw-prompt > .mm-kw-highlight {
-    padding: 10px var(--s-3);
   }
 }
 
